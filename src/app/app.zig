@@ -21,6 +21,7 @@ const termview = @import("../terminal/termview.zig");
 const programs = @import("../icons/programs.zig");
 const Server = server_mod.Server;
 const Workspace = @import("../ui/workspace.zig").Workspace;
+const block_picker = @import("../ui/block_picker.zig");
 const settings = @import("../settings/settings.zig");
 const themes = @import("../theme/themes.zig");
 const theme = @import("../theme/theme.zig");
@@ -4452,7 +4453,7 @@ pub const App = struct {
             horizontal = tv.widget().getWidth() >= tv.widget().getHeight() * 2;
         } else if (!horizontal and !eql(u8, dir, "down") and !eql(u8, dir, "up")) return false;
         const before = eql(u8, dir, "left") or eql(u8, dir, "up");
-        if (settings.current.split_picker) {
+        if (settings.current.split_picker and block_picker.enabled()) {
             a.workspace.?.pickSplit(horizontal, before);
         } else t[0].newSplit(t[1], t[2], horizontal, before);
         return true;
@@ -5035,11 +5036,70 @@ pub const App = struct {
     }
 
     fn newWindow(a: *App) void {
+        a.chooseWindow(.current);
+    }
+
+    const WindowOrigin = union(enum) { current, sidebar: []const u8, overview };
+    const WindowPicker = struct {
+        app: *App,
+        dialog: *adw.Dialog,
+        origin: WindowOrigin,
+        done: bool = false,
+
+        fn destroy(data: ?*anyopaque) callconv(.c) void {
+            const p: *WindowPicker = @ptrCast(@alignCast(data.?));
+            if (p.origin == .sidebar) gpa.free(p.origin.sidebar);
+            gpa.destroy(p);
+        }
+
+        fn chosen(ctx: *anyopaque, index: ?usize) void {
+            const p: *WindowPicker = @ptrCast(@alignCast(ctx));
+            if (p.done) return;
+            p.done = true;
+            if (index) |i| p.app.createWindowBlock(p.origin, @fromBackingInt(@intCast(i)));
+            _ = p.dialog.close();
+        }
+    };
+
+    /// Decide before asking Rex for a window. Cancel never starts a placeholder
+    /// shell or changes the selected host, session or overview tile.
+    pub fn chooseWindow(a: *App, origin: WindowOrigin) void {
+        if (!settings.current.window_picker or !block_picker.enabled()) return a.createWindowBlock(origin, .terminal);
+        const p = gpa.create(WindowPicker) catch return;
+        var owned = origin;
+        if (origin == .sidebar) owned.sidebar = gpa.dupe(u8, origin.sidebar) catch return gpa.destroy(p);
+        const dialog = adw.Dialog.new();
+        p.* = .{ .app = a, .dialog = dialog, .origin = owned };
+        dialog.as(gobject.Object).setDataFull("renux-new-window", p, &WindowPicker.destroy);
+        dialog.setTitle("New Window");
+        dialog.setContentWidth(464);
+        dialog.setContentHeight(block_picker.windowHeight());
+        const toolbar = adw.ToolbarView.new();
+        toolbar.addTopBar(adw.HeaderBar.new().as(gtk.Widget));
+        const picker = block_picker.create(p, WindowPicker.chosen);
+        picker.removeCssClass("pane-card");
+        toolbar.setContent(picker);
+        dialog.setChild(toolbar.as(gtk.Widget));
+        dialog.present(a.window.as(gtk.Widget));
+        block_picker.focus(picker);
+    }
+
+    fn createWindowBlock(a: *App, origin: WindowOrigin, block: Server.SplitBlock) void {
+        switch (origin) {
+            .overview => return a.overview.newTab(block),
+            .sidebar => |id| {
+                const host = a.hostOfSession(id) orelse return;
+                a.selectHost(host);
+                a.auto_picked = false;
+                setSlot(&a.session_id, id);
+            },
+            .current => {},
+        }
         const s = a.server orelse return;
         const sid = a.session_id orelse return;
-        const shown = a.shownWindow();
+        const shown = if (origin == .current) a.shownWindow() else null;
         setSlot(&a.window_id, null); // follow the new active window
-        s.newWindow(sid, if (shown) |w| w.id else null);
+        s.newWindow(sid, if (shown) |w| w.id else null, block, null);
     }
 
     /// Asks for the new session's name first; left empty, the server picks one.
@@ -5595,14 +5655,7 @@ pub const App = struct {
     }
 
     fn newWindowIn(a: *App, session_id: []const u8) void {
-        // The sidebar lists every host's sessions, so the session may be on another host than
-        // the one shown. Asked of the shown host, its server knows no such session.
-        if (a.hostOfSession(session_id)) |h| a.selectHost(h);
-        const s = a.server orelse return;
-        a.auto_picked = false;
-        setSlot(&a.session_id, session_id);
-        setSlot(&a.window_id, null); // follow the new active window
-        s.newWindow(session_id, null);
+        a.chooseWindow(.{ .sidebar = session_id });
     }
 
     fn toggleSession(a: *App, session_id: []const u8) void {

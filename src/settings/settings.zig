@@ -157,7 +157,18 @@ pub const Settings = struct {
     highlight_color: u32 = 0,
     /// Splits share space evenly after a pane comes or goes.
     autobalance: bool = false,
+    /// Offer a block choice for a split or the first pane of a new window without a command.
     split_picker: bool = false,
+    window_picker: bool = false,
+    /// Visibility in the interactive picker only. Agents and the API can still open any block.
+    picker_terminal: bool = true,
+    picker_yazi: bool = true,
+    picker_nvim: bool = true,
+    picker_lazygit: bool = true,
+    picker_browser: bool = true,
+    picker_viewer: bool = true,
+    picker_markdown: bool = true,
+    picker_system: bool = true,
     /// Panes on remote hosts answer to the keys of the Rex config on this computer, not to
     /// their own host's.
     local_keys: bool = false,
@@ -855,6 +866,7 @@ pub fn reload() bool {
     if (readFile(kf) != .ok) return false;
     var fresh: Settings = undefined;
     readScalars(kf, &fresh);
+    @setEvalBranchQuota(100_000);
     var changed = false;
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (comptime isList(T)) continue;
@@ -1113,6 +1125,24 @@ test "a save keeps what another window wrote, unknown keys and comments" {
     try std.testing.expect(std.mem.indexOf(u8, text, "labels=box;") != null);
     // What this window didn't change isn't written at all.
     try std.testing.expect(std.mem.indexOf(u8, text, "font=") == null);
+}
+
+test "block picker keeps the split preference and saves window and block choices independently" {
+    const root = try testFolder("[renux]\nsplit-picker=true\n");
+    defer removeTestFolder(root);
+    load();
+    try std.testing.expect(current.split_picker and !current.window_picker);
+    try std.testing.expect(current.picker_terminal and current.picker_yazi and current.picker_nvim and current.picker_lazygit);
+    try std.testing.expect(current.picker_browser and current.picker_viewer and current.picker_markdown and current.picker_system);
+    current.split_picker = false;
+    current.window_picker = true;
+    current.picker_terminal = false;
+    current.picker_browser = false;
+    save();
+    flush();
+    load();
+    try std.testing.expect(!current.split_picker and current.window_picker);
+    try std.testing.expect(!current.picker_terminal and !current.picker_browser and current.picker_nvim);
 }
 
 test "collapsing spawned windows is opt-in and independent of grouping" {

@@ -152,11 +152,15 @@ of its own to bind there:
 rex.bind("ctrl+a>shift+o", "client.overview.toggle") -- every tab at once
 ```
 
-To pick what opens in a split, turn on **Settings → Interface → Panes → Choose a block
-when splitting a pane**. Use your usual split binding, then click a block or move with
-`h` `j` `k` `l` or the arrow keys. `Enter` opens the selection (Terminal by default);
-`Esc` cancels without creating a block. Yazi, Nvim and Lazygit run on the Rex host and
-must be installed there. File Browser and Viewer use Rex's own blocks.
+In **Settings → Blocks**, choose whether to pick a block for new splits, the first pane
+of a new window, or both. Use your usual split or new-window binding, then click a block
+or move with `h` `j` `k` `l` or the arrow keys. `Enter` opens the selection and `Esc`
+cancels without creating anything.
+
+The visibility switches only change the picker. Agents, Rex commands and explicit
+launches can still open hidden blocks. Hide everything to skip the picker and open a
+terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
+File Browser and Viewer use Rex's own blocks.
 
 **Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's

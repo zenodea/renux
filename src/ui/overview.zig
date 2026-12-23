@@ -136,19 +136,18 @@ const Group = struct {
     label: *gtk.Widget,
 };
 
-/// A new tab was asked for in a session. It is gone to when the server shows it: the first tab
-/// of that session that isn't one of those it had.
+/// The window list and the reply can arrive in either order. Only follow the
+/// exact window Rex created for this overview, never another client's tab.
 const Awaited = struct {
     host: *app_mod.Host,
-    session_id: []u8,
-    had: std.ArrayList([]u8) = .empty,
+    id: usize,
+    window: ?[]u8 = null,
 
     fn deinit(w: *Awaited) void {
-        gpa.free(w.session_id);
-        for (w.had.items) |id| gpa.free(id);
-        w.had.deinit(gpa);
+        if (w.window) |id| gpa.free(id);
     }
 };
+var next_request: usize = 0;
 
 pub const Overview = struct {
     app: *app_mod.App,
@@ -413,7 +412,7 @@ pub const Overview = struct {
             0xff09 => o.cycle(1), // Tab
             0xfe20 => o.cycle(-1), // Shift+Tab
             'x' => o.closeSelected(),
-            'c' => o.newTab(),
+            'c' => if (o.selected < o.tiles.items.len) o.app.chooseWindow(.overview),
             // None, by session, by host, and round again.
             's' => o.setGrouping(switch (settings.current.overview_grouping) {
                 .none => .session,
@@ -465,27 +464,29 @@ pub const Overview = struct {
 
     /// Opens a new tab in the session of the tab the ring is on, and goes to it once the
     /// server has made it.
-    fn newTab(o: *Overview) void {
-        if (o.selected >= o.tiles.items.len) return;
+    pub fn newTab(o: *Overview, block: @import("../rex/server.zig").Server.SplitBlock) void {
+        if (!o.shown() or o.selected >= o.tiles.items.len) return;
         const t = o.tiles.items[o.selected];
         if (o.awaited) |*old| old.deinit();
-        var w: Awaited = .{ .host = t.host, .session_id = gpa.dupe(u8, t.session_id) catch return };
-        for (o.tiles.items) |other| if (other.host == t.host and std.mem.eql(u8, other.session_id, t.session_id)) {
-            w.had.append(gpa, gpa.dupe(u8, other.window_id) catch continue) catch {};
-        };
-        o.awaited = w;
-        t.host.server.newWindow(t.session_id, t.window_id);
+        next_request +%= 1;
+        o.awaited = .{ .host = t.host, .id = next_request };
+        t.host.server.newWindow(t.session_id, t.window_id, block, .{ .id = next_request, .created = windowCreated });
+    }
+
+    fn windowCreated(id: usize, window: []const u8) void {
+        const o = current orelse return;
+        const w = &(o.awaited orelse return);
+        if (w.id != id) return;
+        w.window = gpa.dupe(u8, window) catch return;
+        o.followNew();
     }
 
     /// Goes to the tab that was asked for, if it is among the tabs now.
     fn followNew(o: *Overview) void {
         const w = &(o.awaited orelse return);
+        const window = w.window orelse return;
         for (o.tiles.items, 0..) |t, i| {
-            if (t.host != w.host or !std.mem.eql(u8, t.session_id, w.session_id)) continue;
-            const old = for (w.had.items) |id| {
-                if (std.mem.eql(u8, id, t.window_id)) break true;
-            } else false;
-            if (old) continue;
+            if (t.host != w.host or !std.mem.eql(u8, t.window_id, window)) continue;
             w.deinit();
             o.awaited = null;
             // The ring goes to the new tab, which is gone to once it has grown into its place.
@@ -706,6 +707,10 @@ pub const Overview = struct {
 
     /// A host is about to go: its tabs leave the grid while its server is still there.
     pub fn dropHost(o: *Overview, h: *app_mod.Host) void {
+        if (o.awaited) |*w| if (w.host == h) {
+            w.deinit();
+            o.awaited = null;
+        };
         inline for (.{ &o.tiles, &o.dead, &o.leaving }) |list| {
             var i: usize = 0;
             while (i < list.items.len) {

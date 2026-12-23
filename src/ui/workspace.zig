@@ -214,6 +214,7 @@ pub const Workspace = struct {
     picker: ?struct {
         widget: *gtk.Widget,
         anchor: []const u8, // borrowed from the pane until it leaves
+        clip: ?[4]f64 = null,
         pending: ?usize = null,
         horizontal: bool,
         before: bool,
@@ -2223,7 +2224,9 @@ pub const Workspace = struct {
         var busy = false;
         for (ws.panes.items, 0..) |*p, i| {
             // A card under the pointer is placed directly, but still fades in if it is new.
-            const still = ws.pinned(i) or springStep(&p.cur, &p.vel, ws.paneRect(p), dt, decay);
+            const opening = if (ws.picker) |pick| pick.anchor.ptr == p.block_id.ptr else false;
+            const step = if (opening) dt * 2.5 else dt;
+            const still = ws.pinned(i) or springStep(&p.cur, &p.vel, ws.paneRect(p), step, if (opening) @exp(-spring * step) else decay);
             p.alpha += (1 - p.alpha) * (1 - @exp(-14 * dt));
             if (p.alpha > 0.995) p.alpha = 1;
             if (!still or p.alpha < 1) busy = true;
@@ -2380,6 +2383,28 @@ fn splitHalf(rect: view.Rect, horizontal: bool, second: bool) view.Rect {
     return r;
 }
 
+// Reveal the picker from the outside edge without reflowing its buttons on every frame.
+fn pickerClip(slot: [4]f64, cur: [4]f64, target: [4]f64, horizontal: bool, before: bool) [4]f64 {
+    const axis: usize = if (horizontal) 0 else 1;
+    var clip = [4]f64{ slot[0], slot[1], slot[0] + slot[2], slot[1] + slot[3] };
+    if (before) {
+        clip[axis + 2] += @min(0, cur[axis] - target[axis]);
+    } else {
+        clip[axis] += @max(0, cur[axis] + cur[axis + 2] - target[axis] - target[axis + 2]);
+    }
+    return clip;
+}
+
+test "picker reveal tracks the moving divider in all four directions" {
+    const first = [4]f64{ 0, 0, 100, 100 };
+    const right = [4]f64{ 108, 0, 100, 100 };
+    const down = [4]f64{ 0, 108, 100, 100 };
+    try std.testing.expectEqual([4]f64{ 158, 0, 208, 100 }, pickerClip(right, .{ 0, 0, 150, 100 }, first, true, false));
+    try std.testing.expectEqual([4]f64{ 0, 0, 50, 100 }, pickerClip(first, .{ 58, 0, 150, 100 }, right, true, true));
+    try std.testing.expectEqual([4]f64{ 0, 158, 100, 208 }, pickerClip(down, .{ 0, 0, 100, 150 }, first, false, false));
+    try std.testing.expectEqual([4]f64{ 0, 0, 100, 50 }, pickerClip(first, .{ 0, 58, 100, 150 }, down, false, true));
+}
+
 fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv(.c) void {
     const ws = Workspace.fromWidget(widget) orelse return;
     // When the window itself changes size, cards keep up with it instead of easing behind.
@@ -2447,8 +2472,10 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
         allocateAt(p.frame, p.cur);
         p.term.presized = false;
         if (p.term.document) |doc| if (doc.clamp.getChild()) |content| @import("cursor_layer.zig").documentChanged(content);
-        if (ws.picker) |pick| if (pick.anchor.ptr == p.block_id.ptr) {
-            allocateAt(pick.widget, ws.pixels(splitHalf(p.rect, pick.horizontal, !pick.before)));
+        if (ws.picker) |*pick| if (pick.anchor.ptr == p.block_id.ptr) {
+            const slot = ws.pixels(splitHalf(p.rect, pick.horizontal, !pick.before));
+            pick.clip = if (settled) null else pickerClip(slot, p.cur, target, pick.horizontal, pick.before);
+            allocateAt(pick.widget, slot);
         };
     }
     for (ws.leaving.items) |l| {
@@ -2540,7 +2567,7 @@ const PaneArea = extern struct {
         const n = if (!cut_floating) 0 else if (ws) |x| x.floatingHoles(w, &cut) else 0;
         if (n == 0) {
             var c = w.getFirstChild();
-            while (c) |child| : (c = child.getNextSibling()) w.snapshotChild(child, sn);
+            while (c) |child| : (c = child.getNextSibling()) drawChild(w, ws, child, sn);
             return;
         }
         // The tiled cards first, cut, then everything else in its own order above them.
@@ -2552,7 +2579,19 @@ const PaneArea = extern struct {
             sn.pop();
         }
         var c = w.getFirstChild();
-        while (c) |child| : (c = child.getNextSibling()) if (!ws.?.isTiledCard(child)) w.snapshotChild(child, sn);
+        while (c) |child| : (c = child.getNextSibling()) if (!ws.?.isTiledCard(child)) drawChild(w, ws, child, sn);
+    }
+
+    fn drawChild(w: *gtk.Widget, ws: ?*Workspace, child: *gtk.Widget, sn: *gtk.Snapshot) void {
+        if (ws) |x| if (x.picker) |pick| if (child == pick.widget) {
+            if (pick.clip) |clip| {
+                if (clip[2] <= clip[0] or clip[3] <= clip[1]) return;
+                sn.pushClip(&rectOf(clip));
+                defer sn.pop();
+                return w.snapshotChild(child, sn);
+            }
+        };
+        w.snapshotChild(child, sn);
     }
 
     fn tiled(w: *gtk.Widget, ws: *Workspace, sn: *gtk.Snapshot) void {

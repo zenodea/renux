@@ -1555,7 +1555,7 @@ pub const Server = struct {
 
     /// Open on the pane's host, falling back to its shell if the creator is absent.
     pub fn openNvim(s: *Server, sid: []const u8, bid: []const u8, window: bool, path: []const u8, line: ?u32, fallback: []const u8) void {
-        const target: ShellTarget = if (window) .{ .window = null } else .{ .split = .{ .anchor = bid, .horizontal = true, .before = false } };
+        const target: ShellTarget = if (window) .{ .window = .{} } else .{ .split = .{ .anchor = bid, .horizontal = true, .before = false } };
         s.newShell(sid, target, .{ .text = fallback, .nvim = .{ .path = path, .line = @min(line orelse 1, std.math.maxInt(i32)) } });
     }
 
@@ -1927,6 +1927,7 @@ pub const Server = struct {
     }
 
     pub const SplitRequest = struct { id: usize, failed: *const fn (usize) void };
+    pub const WindowRequest = struct { id: usize, created: *const fn (usize, []const u8) void };
 
     const MarkdownLink = struct {
         path: []const u8,
@@ -1935,7 +1936,7 @@ pub const Server = struct {
     };
 
     const ShellTarget = union(enum) {
-        window: ?[]const u8,
+        window: struct { source: ?[]const u8 = null, block: SplitBlock = .terminal, request: ?WindowRequest = null },
         split: struct { anchor: []const u8, horizontal: bool, before: bool, block: SplitBlock = .terminal, request: ?SplitRequest = null, follow: bool = false, link: ?MarkdownLink = null },
         floating: struct { window: []const u8, bounds: [4]f64 },
 
@@ -1959,7 +1960,11 @@ pub const Server = struct {
 
         fn kind(p: *const NewShell) SplitBlock {
             if (p.nvim != null) return .nvim;
-            return if (p.target == .split) p.target.split.block else .terminal;
+            return switch (p.target) {
+                .window => |w| w.block,
+                .split => |t| t.block,
+                .floating => .terminal,
+            };
         }
 
         fn fail(p: *NewShell) void {
@@ -1997,7 +2002,7 @@ pub const Server = struct {
             .server = s,
             .session_id = try a.dupe(u8, session_id),
             .target = switch (target) {
-                .window => |id| .{ .window = if (id) |w| try a.dupe(u8, w) else null },
+                .window => |w| .{ .window = .{ .source = if (w.source) |id| try a.dupe(u8, id) else null, .block = w.block, .request = w.request } },
                 .split => |t| blk: {
                     var split = t;
                     split.anchor = try a.dupe(u8, t.anchor);
@@ -2029,7 +2034,7 @@ pub const Server = struct {
         if (r == .ok) p.native_flavor = availableFlavor(r.ok, p.kind());
         if (p.native_flavor == null and p.kind() == .markdown) {
             defer p.fail();
-            if (p.target.split.link) |link| return link.fallback(p.server, p.session_id, p.target.split.anchor, link.path, link.line);
+            if (p.target == .split) if (p.target.split.link) |link| return link.fallback(p.server, p.session_id, p.target.split.anchor, link.path, link.line);
             return p.server.showMessage("Markdown requires the Renux block plugin on this Rex host");
         }
         shellSource(p);
@@ -2038,7 +2043,7 @@ pub const Server = struct {
     fn shellSource(p: *NewShell) void {
         const s = p.server;
         const near = switch (p.target) {
-            .window => |id| s.focusedIn(p.session_id, id),
+            .window => |w| s.focusedIn(p.session_id, w.source),
             .split => |t| t.anchor,
             .floating => |t| s.focusedIn(p.session_id, t.window),
         };
@@ -2106,7 +2111,7 @@ pub const Server = struct {
 
     test "peek opens the host file in an Nvim split or window, or types the fallback into a shell" {
         var s: Server = .{ .url = @constCast("ssh://host"), .client_label = &.{} };
-        const targets = [_]ShellTarget{ .{ .window = null }, .{ .split = .{ .anchor = "source", .horizontal = true, .before = false } } };
+        const targets = [_]ShellTarget{ .{ .window = .{} }, .{ .split = .{ .anchor = "source", .horizontal = true, .before = false } } };
         const launch = Launch{ .text = "nvim +42 'a b.zig'\r", .nvim = .{ .path = "/other/a b.zig", .line = 42 } };
         for (targets) |target| {
             for ([_]?[]const u8{ nvim_flavor, null }) |flavor| {
@@ -2178,6 +2183,9 @@ pub const Server = struct {
                 return p.server.showMessage(message);
             }
         };
+        if (r == .ok and p.target == .window) {
+            if (p.target.window.request) |request| request.created(request.id, json.str(r.ok, "window_id") orelse return);
+        }
         if (r == .ok and p.target == .split) if (p.target.split.link) |link| {
             const ids = json.array(r.ok, "block_ids");
             if (ids.len == 1 and ids[0] == .string) {
@@ -2329,8 +2337,23 @@ pub const Server = struct {
         s.act(session_id, "session.swap_blocks", .{ .session_id = session_id, .block_id = a, .other_block_id = b });
     }
 
-    pub fn newWindow(s: *Server, session_id: []const u8, source_window: ?[]const u8) void {
-        s.newShell(session_id, .{ .window = source_window }, null);
+    pub fn newWindow(s: *Server, session_id: []const u8, source_window: ?[]const u8, block: SplitBlock, request: ?WindowRequest) void {
+        s.newShell(session_id, .{ .window = .{ .source = source_window, .block = block, .request = request } }, null);
+    }
+
+    test "the first block in a window keeps its kind and source directory without a shell launch" {
+        var s: Server = .{ .url = @constCast("unix:///tmp/rex"), .client_label = &.{} };
+        for (std.enums.values(SplitBlock)) |block| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const p = try makeShellRequest(arena.allocator(), &s, "sid", .{ .window = .{ .source = "source", .block = block } }, null);
+            p.native_flavor = pluginFlavor(block);
+            const layout = try prepareLayout(p, "/project");
+            try std.testing.expectEqual(block, layout.kind);
+            try std.testing.expectEqualStrings("source", p.target.window.source.?);
+            try std.testing.expectEqualStrings("/project", layout.shell.block.options.?.cwd.?);
+            try std.testing.expect(p.text == null);
+        }
     }
 
     pub fn renameWindow(s: *Server, session_id: []const u8, window_id: []const u8, label: []const u8) void {
