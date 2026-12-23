@@ -1361,12 +1361,25 @@ pub const App = struct {
         return termview.beginsBinding(s.keyBindings(), name);
     }
 
+    // A newly restored browser can still have focus in the sidebar. Apply the
+    // same shortcut rules there as when WebKit already owns keyboard focus.
+    fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, mods: u4) bool {
+        const b = tv.browser orelse return false;
+        const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();
+        if (!reserved and b.key(keyval, mods)) return true;
+        if (!b.visible() or (!reserved and !a.beginsBinding(keyval, mods))) return false;
+        return tv.handleKey(keyval, mods) != 0;
+    }
+
     fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, _: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {
-        switch (a.routeKey(keyval, keys.modsFromGdk(@bitCast(state)))) {
+        const mods = keys.modsFromGdk(@bitCast(state));
+        switch (a.routeKey(keyval, mods)) {
             .taken => return 1,
             .left => return 0,
             .to_pane => {
-                const pane = ((a.workspace orelse return 0).focusedView() orelse return 0).widget();
+                const tv = (a.workspace orelse return 0).focusedView() orelse return 0;
+                if (a.browserKey(tv, keyval, mods)) return 1;
+                const pane = tv.focusTarget();
                 _ = pane.grabFocus();
                 return ctl.forward(pane);
             },
@@ -1401,6 +1414,15 @@ pub const App = struct {
             if (!chord and a.board.handleKey(keyval, mods)) return .taken;
             if (!keys.isModifier(keyval) and !chord and !a.beginsBinding(keyval, mods)) return .taken;
         }
+        if (tv.browser) |b| if (!a.board.shown() and !a.overview.shown()) {
+            if (a.window.as(gtk.Root).getFocus()) |f| if (f == pane or f.isAncestor(b.root) != 0) {
+                if (a.browserKey(tv, keyval, mods)) return .taken;
+                if (b.visible()) {
+                    if (f == pane) _ = b.focusTarget().grabFocus();
+                    return .left;
+                }
+            };
+        };
         // Find in the pane: Command+F on a Mac, Ctrl+Shift+F elsewhere, as terminals have it.
         const find_mods: u4 = if (builtin.os.tag == .macos) keys.super else keys.ctrl | keys.shift;
         if ((keyval == 'f' or keyval == 'F') and mods == find_mods) {
@@ -4755,7 +4777,7 @@ pub const App = struct {
         };
         const next = ws.panes.items[@intCast(@mod(i + delta, n))];
         ws.focus(next.block_id);
-        _ = next.term.widget().grabFocus();
+        _ = next.term.focusTarget().grabFocus();
         return true;
     }
 
@@ -5052,11 +5074,11 @@ pub const App = struct {
             gpa.destroy(p);
         }
 
-        fn chosen(ctx: *anyopaque, index: ?usize) void {
+        fn chosen(ctx: *anyopaque, block: ?Server.SplitBlock) void {
             const p: *WindowPicker = @ptrCast(@alignCast(ctx));
             if (p.done) return;
             p.done = true;
-            if (index) |i| p.app.createWindowBlock(p.origin, @fromBackingInt(@intCast(i)));
+            if (block) |kind| p.app.createWindowBlock(p.origin, kind);
             _ = p.dialog.close();
         }
     };
@@ -6684,7 +6706,7 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
                         _ = target.handleKey(keyval, mods);
                     },
                     .to_pane => {
-                        _ = target.widget().grabFocus();
+                        _ = target.focusTarget().grabFocus();
                         _ = target.handleKey(keyval, mods);
                     },
                 }

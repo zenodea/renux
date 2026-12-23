@@ -28,6 +28,10 @@
             '';
             nativeBuildInputs = with pkgs; [ zig_0_17 pkg-config wrapGAppsHook4 ];
             buildInputs = with pkgs; [ gtk4 libadwaita librsvg poppler md4c tree-sitter libepoxy fontconfig glib-networking ];
+            # The optional browser loads the GTK4 WebKit ABI on first use.
+            preFixup = ''
+              gappsWrapperArgs+=(--prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.webkitgtk_6_0 ]}")
+            '';
             # Ghostty's package set also provides gobject; build.zig.zon must keep Ghostty's URL and hash.
             zigBuildFlags = [ "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}" "-Doptimize=ReleaseFast" ];
             meta = {

@@ -12,14 +12,17 @@ const programs = @import("../icons/programs.zig");
 const draw = @import("../util/draw.zig");
 const Rgb = @import("../theme/theme.zig").Rgb;
 
-const names = [_][:0]const u8{
+const SplitBlock = @import("../rex/server.zig").Server.SplitBlock;
+const blocks = std.enums.values(SplitBlock);
+const names = [blocks.len][:0]const u8{
     "Terminal",     "Yazi",   "Nvim",     "Lazygit",
     "File Browser", "Viewer", "Markdown", "System",
+    "Browser",
 };
-const Choose = *const fn (*anyopaque, ?usize) void;
+const Choose = *const fn (*anyopaque, ?SplitBlock) void;
 
-// Snapshot the visible order on open. The caller expects the original index,
-// even if preferences change while this picker still has focus.
+// Snapshot the visible order on open. Both window and split pickers return
+// the same block kind, even if preferences change while the picker has focus.
 const Choices = struct {
     indices: [names.len]usize = undefined,
     len: usize = 0,
@@ -34,11 +37,16 @@ const Choices = struct {
         return choices;
     }
 
+    fn blockAt(choices: *const Choices, at: usize) SplitBlock {
+        return blocks[choices.indices[at]];
+    }
+
     fn current() Choices {
         const s = &settings.current;
         return filtered(.{
             s.picker_terminal, s.picker_yazi,   s.picker_nvim,     s.picker_lazygit,
             s.picker_browser,  s.picker_viewer, s.picker_markdown, s.picker_system,
+            s.picker_web,
         });
     }
 };
@@ -52,7 +60,8 @@ fn gridHeight(len: usize) c_int {
         0...2 => 170,
         3, 4 => 330,
         5, 6 => 410,
-        else => 480,
+        7, 8 => 480,
+        else => 550,
     };
 }
 
@@ -73,7 +82,7 @@ const Picker = struct {
 
     fn clicked(button: *gtk.Button, p: *Picker) callconv(.c) void {
         for (p.buttons[0..p.choices.len], 0..) |w, at| {
-            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.indices[at]);
+            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.blockAt(at));
         }
     }
 
@@ -97,7 +106,7 @@ pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
     } else 0;
     switch (keyval) {
         gdk.KEY_Escape => p.choose(p.ctx, null),
-        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.indices[at]),
+        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.blockAt(at)),
         else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
     }
     return true;
@@ -129,11 +138,16 @@ test "picker navigation stays in its column and stops at the edges" {
     try expect(@as(?usize, 7), step(6, 8, 'l'));
     try expect(@as(?usize, 5), step(7, 8, 'k'));
     try expect(@as(?usize, 2), step(4, 8, 'k'));
+    try expect(@as(?usize, 8), step(6, 9, 'j'));
+    try expect(@as(?usize, 8), step(7, 9, gdk.KEY_Down));
+    try expect(@as(?usize, 6), step(8, 9, 'k'));
 }
 
 test "filtered picker keeps original indices and navigates an unpaired last tile" {
-    const choices = Choices.filtered(.{ false, true, false, false, true, false, false, true });
-    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 7 }, choices.indices[0..choices.len]);
+    const choices = Choices.filtered(.{ false, true, false, false, true, false, false, false, true });
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 8 }, choices.indices[0..choices.len]);
+    try std.testing.expectEqual(SplitBlock.browser, choices.blockAt(1));
+    try std.testing.expectEqual(SplitBlock.web, choices.blockAt(2));
     const expect = std.testing.expectEqual;
     try expect(@as(?usize, 2), step(0, choices.len, 'j'));
     try expect(@as(?usize, 2), step(1, choices.len, gdk.KEY_Down));
@@ -294,7 +308,7 @@ fn drawProgram(area: *gtk.DrawingArea, cr: *cairo.Context, _: c_int, _: c_int, d
     area.as(gtk.Widget).getColor(&rgba);
     const ink = Rgb.fromRgba(&rgba);
     const brand = Rgb.of(programs.tileColor(icon, ink.luma() > 0.5, ink.pack()));
-    programs.drawGlyph(cr, icon, 0, 0, 40, brand.mix(ink, 0.18).pack());
+    programs.drawGlyph(cr, icon, 0, 0, @floatFromInt(area.getContentWidth()), brand.mix(ink, 0.18).pack());
 }
 
 fn installCss(display: *gdk.Display) void {
@@ -317,6 +331,7 @@ fn installCss(display: *gdk.Display) void {
         \\.renux-block-picker.arriving button.minor:nth-child(6) { animation-delay: 40ms; }
         \\.renux-block-picker.arriving button.minor:nth-child(7) { animation-delay: 80ms; }
         \\.renux-block-picker.arriving button.minor:nth-child(8) { animation-delay: 120ms; }
+        \\.renux-block-picker.arriving button.minor:nth-child(9) { animation-delay: 160ms; }
         \\@keyframes renux-block-rise { from { opacity: 0.15; transform: translateY(15px); } to { opacity: 1; transform: none; } }
     );
     gtk.StyleContext.addProviderForDisplay(display, css.as(gtk.StyleProvider), gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);

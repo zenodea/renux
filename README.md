@@ -162,6 +162,12 @@ launches can still open hidden blocks. Hide everything to skip the picker and op
 terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
 File Browser and Viewer use Rex's own blocks.
 
+**Browser** opens a [local WebKitGTK pane](docs/blocks/browser.md) above a Rex
+terminal. Install WebKitGTK 6.0 on your desktop (`webkitgtk-6.0` on Arch) and update
+the block plugin on the Rex host. Press `Ctrl+L` to enter an address, `F12` for
+Web Inspector and `Ctrl+Shift+U` to switch between the page and the terminal.
+The terminal can share a link, not the page's cookies, form data or history.
+
 **Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's
 Neovim and configuration. `Ctrl++`, `Ctrl+-` and `Ctrl+0` change only the editor zoom.
@@ -185,7 +191,7 @@ place. Use **Notes** or `Ctrl+Shift+Y` to copy feedback for chat, or `Ctrl+Shift
 to share it on the block. Sharing never types into a pane or edits the source. Use `/` to search, `Ctrl++` / `Ctrl+-`
 to resize text and `Ctrl+0` to reset it. See [reading shortcuts](docs/blocks/markdown.md#reviewing-a-document).
 
-The [Rex block plugin](docs/blocks/README.md#native-blocks) is required for Markdown
+The [Rex block plugin](docs/blocks/README.md#native-blocks) is required for Browser, Markdown
 and for `rex block call` methods such as reading a live Neovim selection, following edits
 in a preview, or querying system metrics. Without the plugin, Nvim, Yazi, Lazygit and
 System launch as ordinary terminal programs.

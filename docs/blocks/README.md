@@ -82,7 +82,7 @@ rex.plugin {
 }
 ```
 
-`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. The picker checks for the requested flavor. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while Markdown reports the missing plugin. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. The picker checks for the requested flavor. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while Browser and Markdown report the missing plugin. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
 
 The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
 
@@ -102,6 +102,7 @@ rex -S "$url" block call -b "$bid" highlight '{"line":42,"count":3}'
 
 For `dev.renux.yazi.browser`, use `selected` for the visible selection and `cd`, `reveal` or `select` for navigation. For `dev.renux.lazygit.repository`, `status`, `staged` and `diff` use Git in the launch repository. `open_diff` uses Lazygit's private socket to request a **commit** diff for a specific line. No method stages, discards or commits changes.
 
+- [Browser and URL handoff](browser.md)
 - [Graphical Neovim](nvim.md)
 - [Markdown](markdown.md)
 

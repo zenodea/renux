@@ -84,8 +84,16 @@ pub const BlockInfo = struct {
 
     drafts: ?*@import("../blocks/markdown/drafts.zig").Store = null,
     markdown_line: ?u32 = null,
+    // A local page belongs to the Rex block, not a temporary workspace card.
+    web_view: ?*@import("gtk").Widget = null,
+
+    fn releasePage(b: *BlockInfo) void {
+        if (b.web_view) |w| w.as(@import("gobject").Object).unref();
+        b.web_view = null;
+    }
 
     fn deinit(b: *BlockInfo) void {
+        b.releasePage();
         if (b.drafts) |drafts| drafts.release();
         b.drafts = null;
         inline for (.{ "status_app", "status_kind", "message", "task", "program", "folder", "title" }) |f| {
@@ -1115,7 +1123,20 @@ pub const Server = struct {
     }
 
     fn dropView(s: *Server, id: []const u8) void {
-        if (s.views.fetchRemove(id)) |e| e.value.destroy();
+        if (s.views.fetchRemove(id)) |e| {
+            s.releaseMissingPages(e.value, null);
+            e.value.destroy();
+        }
+    }
+
+    // A session may vanish, or a block may close while disconnected,
+    // without a block_closed event reaching this client.
+    fn releaseMissingPages(s: *Server, old: *const view.SessionView, next: ?*const view.SessionView) void {
+        for (old.windows) |w| for (w.layers) |layer| for (layer.blocks) |block| {
+            if (!eql(block.flavor, web_flavor)) continue;
+            if (next) |v| if (v.windowOf(block.id) != null) continue;
+            if (s.blockInfo(block.id)) |info| info.releasePage();
+        };
     }
 
     fn dropViewsOfGoneSessions(s: *Server) void {
@@ -1195,6 +1216,7 @@ pub const Server = struct {
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
         if (entry.found_existing) {
             const old = entry.value_ptr.*;
+            s.releaseMissingPages(old, v);
             // Keep local reminders across layout changes, but not after a window closes.
             for (old.windows) |w| if (w.unread) {
                 if (v.window(w.id)) |next| next.unread = true;
@@ -1233,7 +1255,7 @@ pub const Server = struct {
             } else if (pluginProgram(blk.flavor)) |program| {
                 // Plugin blocks have no shell process endpoint to supply the pane icon.
                 const info = s.infoFor(blk.id) orelse continue;
-                if (info.program == null) setStr(&info.program, @tagName(program));
+                if (info.program == null) setStr(&info.program, if (program == .web) program.label() else @tagName(program));
             }
         };
     }
@@ -1713,17 +1735,20 @@ pub const Server = struct {
         viewer,
         markdown,
         system,
+        web,
 
         fn label(kind: SplitBlock) []const u8 {
             return switch (kind) {
                 .system => "System",
                 .markdown => "Markdown",
+                .web => "Browser",
                 else => @tagName(kind),
             };
         }
     };
     pub const nvim_flavor = "dev.renux.nvim.editor";
     pub const markdown_flavor = "dev.renux.markdown.document";
+    pub const web_flavor = "dev.renux.web.browser";
 
     const plugins = [_]struct { kind: SplitBlock, flavor: []const u8 }{
         .{ .kind = .nvim, .flavor = nvim_flavor },
@@ -1731,6 +1756,7 @@ pub const Server = struct {
         .{ .kind = .lazygit, .flavor = "dev.renux.lazygit.repository" },
         .{ .kind = .markdown, .flavor = markdown_flavor },
         .{ .kind = .system, .flavor = "dev.renux.system.monitor" },
+        .{ .kind = .web, .flavor = web_flavor },
     };
 
     fn pluginProgram(flavor: []const u8) ?SplitBlock {
@@ -1794,14 +1820,17 @@ pub const Server = struct {
                 .label = l.kind.label(),
                 .options = file,
             } });
-            if (l.native_flavor) |flavor| return jw.write(.{ .block = .{
-                .flavor = flavor,
-                .label = l.kind.label(),
-                .options = if (cwd) |path| .{ .cwd = path } else null,
-            } });
+            if (l.native_flavor) |flavor| {
+                if (l.kind == .web) return jw.write(.{ .block = .{ .flavor = flavor, .label = l.kind.label() } });
+                return jw.write(.{ .block = .{
+                    .flavor = flavor,
+                    .label = l.kind.label(),
+                    .options = if (cwd) |path| .{ .cwd = path } else null,
+                } });
+            }
             switch (l.kind) {
                 .terminal => try jw.write(l.shell),
-                .markdown => unreachable, // splitCreators reports a missing plugin before sending.
+                .markdown, .web => unreachable, // splitCreators reports a missing plugin before sending.
                 .system => try jw.write(.{ .block = .{
                     .flavor = l.shell.block.flavor,
                     .label = "System",
@@ -1837,7 +1866,7 @@ pub const Server = struct {
         const a = std.testing.allocator;
         const cwd = "/work/a b";
         for (std.enums.values(SplitBlock)) |kind| {
-            if (kind == .markdown) continue;
+            if (kind == .markdown or kind == .web) continue;
             const layout = SplitLayout{ .kind = kind, .shell = shellLayout("ssh://host", cwd) };
             const text = try std.json.Stringify.valueAlloc(a, layout, .{});
             defer a.free(text);
@@ -1878,6 +1907,7 @@ pub const Server = struct {
         defer catalog.deinit();
         try std.testing.expect(availableFlavor(catalog.value, .nvim) == null);
         try std.testing.expect(availableFlavor(catalog.value, .lazygit) == null);
+        try std.testing.expect(availableFlavor(catalog.value, .web) == null);
         try std.testing.expectEqualStrings("dev.renux.yazi.browser", availableFlavor(catalog.value, .yazi).?);
         for (plugins) |app| {
             try std.testing.expectEqual(app.kind, pluginProgram(app.flavor).?);
@@ -1889,7 +1919,10 @@ pub const Server = struct {
             const block = json.get(parsed.value, "block");
             try std.testing.expectEqualStrings(app.flavor, json.str(block, "flavor").?);
             try std.testing.expectEqualStrings(app.kind.label(), json.str(block, "label").?);
-            try std.testing.expectEqualStrings("/project", json.str(json.get(block, "options"), "cwd").?);
+            if (app.kind == .web) {
+                try std.testing.expectEqualStrings("Browser", json.str(block, "label").?);
+                try std.testing.expect(json.get(block, "options") == null);
+            } else try std.testing.expectEqualStrings("/project", json.str(json.get(block, "options"), "cwd").?);
         }
     }
 
@@ -2032,6 +2065,10 @@ pub const Server = struct {
 
     fn splitCreators(p: *NewShell, r: Result) void {
         if (r == .ok) p.native_flavor = availableFlavor(r.ok, p.kind());
+        if (p.native_flavor == null and p.kind() == .web) {
+            defer p.fail();
+            return p.server.showMessage("To use Browser, install or update the Renux block plugin on this Rex host");
+        }
         if (p.native_flavor == null and p.kind() == .markdown) {
             defer p.fail();
             if (p.target == .split) if (p.target.split.link) |link| return link.fallback(p.server, p.session_id, p.target.split.anchor, link.path, link.line);
@@ -2051,6 +2088,8 @@ pub const Server = struct {
             defer p.fail();
             return s.showMessage("Not connected to the server");
         };
+        // Browser has no working directory. Skip the process or plugin state query.
+        if (p.kind() == .web) return sendShell(c, p, null);
         const block = near orelse return sendShell(c, p, null);
         // Process cwd is live on the host and does not require shell integration.
         p.source_block = switch (p.target) {

@@ -1063,6 +1063,7 @@ pub const TermView = struct {
     title_label: ?*gtk.Label = null,
     document: ?*@import("../blocks/markdown/block.zig").Document = null,
     editor: ?*@import("../blocks/nvim/block.zig").Editor = null,
+    browser: ?*@import("../blocks/web/block.zig").Browser = null,
     title_buf: [256]u8 = undefined,
     title_len: usize = 0,
     /// Where a selection drag started, in cells, and whether it has moved enough to select.
@@ -1216,6 +1217,11 @@ pub const TermView = struct {
         return w;
     }
 
+    pub fn focusTarget(v: *TermView) *gtk.Widget {
+        if (v.browser) |b| if (b.visible()) return b.focusTarget();
+        return v.widget();
+    }
+
     pub fn widget(v: *TermView) *gtk.Widget {
         return v.canvas.as(gtk.Widget);
     }
@@ -1303,6 +1309,7 @@ pub const TermView = struct {
     /// The pane's title, as Rex shows it: a shell as "zsh ~/renux", anything else by the title it
     /// set, then by what runs and where.
     pub fn title(v: *TermView, out: []u8) []const u8 {
+        if (v.browser) |b| if (b.visible()) return copy(out, std.mem.span(b.title()));
         if (v.editor) |e| if (e.title.len != 0) return copy(out, e.title);
         const info = v.server.blockInfo(v.block_id);
         var folder_buf: [256]u8 = undefined;
@@ -1365,6 +1372,7 @@ pub const TermView = struct {
     }
 
     fn onDestroy(_: *gtk.Widget, v: *TermView) callconv(.c) void {
+        if (v.browser) |b| b.destroy();
         if (v.editor) |e| e.destroy();
         v.im.as(gtk.IMContext).setClientWidget(null);
         if (v.copy_mode) |s| s.term.destroy();
@@ -1453,6 +1461,7 @@ pub const TermView = struct {
 
     /// Makes this pane's text bigger or smaller by `steps`, or back to normal with 0.
     pub fn zoomBy(v: *TermView, steps: f64) void {
+        if (v.browser) |b| if (b.visible()) return b.zoom(steps);
         if (v.editor) |e| if (e.visible()) return e.zoom(steps);
         if (steps == 0 and v.magnifier.scale > 1) {
             v.magnifier = .{};
@@ -1580,6 +1589,7 @@ pub const TermView = struct {
     /// Sends a key press to the program, remembering which key on the keyboard it came from
     /// (0 when unknown). A key already held is sent as a repeat.
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
+        if (v.browser) |b| if (b.visible()) return;
         if (v.editor) |e| e.typing();
         const now = glib.getMonotonicTime();
         if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
@@ -1715,6 +1725,11 @@ pub const TermView = struct {
         if (keys.rexName(&name_buf, keyval, gdk.keyvalToUnicode(keyval), mods)) |name| {
             if (v.chord(name)) return 1;
         }
+        // A failed Rex chord must never send web input to the covered PTY.
+        if (v.browser) |b| if (b.visible()) {
+            forward_len = 0;
+            return 1;
+        };
         if (v.editor) |e| {
             e.wake();
             if (mods == 0 and e.chrome.page_size != 0) {
@@ -1952,6 +1967,7 @@ pub const TermView = struct {
 
     /// Text from the input method: plain typing, a composed é, or a word from an input method.
     fn onCommit(_: *gtk.IMContext, text: [*:0]const u8, v: *TermView) callconv(.c) void {
+        if (v.browser) |b| if (b.visible()) return;
         if (v.editor) |e| e.wake();
         const t = std.mem.span(text);
         if (v.copy_mode != null) {
@@ -2136,6 +2152,7 @@ pub const TermView = struct {
 
     /// Files and images become paths; ordinary text keeps the usual paste safeguards.
     fn pasteFrom(v: *TermView, clipboard: *gdk.Clipboard) void {
+        if (v.browser) |b| if (b.visible()) return;
         // The view or host could be gone when the clipboard read finishes.
         const ids = gpa.create(PasteTarget) catch return;
         const session_id = gpa.dupe(u8, v.session_id) catch return gpa.destroy(ids);

@@ -24,6 +24,10 @@ pub const Session = struct {
 };
 
 pub fn enter(v: *tv.TermView) bool {
+    if (v.browser) |b| if (b.visible()) {
+        v.server.notifyMessage("Select text on the page and use Ctrl+C, or switch to the terminal view");
+        return true;
+    };
     if (v.editor) |e| if (e.visible()) {
         v.server.notifyMessage("Use Nvim Visual mode and Ctrl+Shift+C to copy, or switch to the terminal view");
         return true;

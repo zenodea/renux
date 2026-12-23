@@ -1031,6 +1031,7 @@ pub const Workspace = struct {
 
     /// Lets a card fade out where it was before it goes.
     fn leave(ws: *Workspace, p: Pane) void {
+        if (p.term.browser) |b| b.retire();
         if (p.term.editor) |e| e.retire();
         if (p.term.document) |doc| doc.retire();
         p.frame.setCanTarget(0);
@@ -1085,6 +1086,7 @@ pub const Workspace = struct {
     }
 
     fn drop(ws: *Workspace, p: Pane) void {
+        if (p.term.browser) |b| b.retire();
         if (p.term.editor) |e| e.retire();
         if (p.term.document) |doc| doc.retire();
         p.frame.unparent();
@@ -1209,7 +1211,7 @@ pub const Workspace = struct {
         if (ws.preview_of == null) @import("../blocks/blocks.zig").attach(body, tv);
         // A terminal search would target the hidden screen, and even the
         // closed revealer would intercept clicks on the document's path.
-        const find = if (tv.document == null) @import("findbar.zig").FindBar.create(tv) else null;
+        const find = if (tv.document == null and tv.browser == null) @import("findbar.zig").FindBar.create(tv) else null;
         if (find) |f| body.addOverlay(f.widget());
         body.as(gtk.Widget).setVexpand(1);
         body.as(gtk.Widget).setParent(card);
@@ -1367,7 +1369,8 @@ pub const Workspace = struct {
         const ws: *Workspace = @ptrCast(@alignCast(data.?));
         ws.keyboard_idle = 0;
         if (ws.picker != null) return 0;
-        const target = (ws.focusedView() orelse return 0).widget();
+        const tv = ws.focusedView() orelse return 0;
+        const target = tv.focusTarget();
         if (target.getMapped() == 0) return 0;
         const root = ws.root.getRoot() orelse return 0;
         const holder = root.getFocus();
@@ -1375,6 +1378,10 @@ pub const Workspace = struct {
         var from_pane = holder == null;
         if (holder) |f| for (ws.panes.items) |p| {
             if (p.term.widget() == f) from_pane = true;
+            if (p.term.browser) |b| if (f.isAncestor(b.root) != 0) {
+                if (tv == p.term) return 0;
+                from_pane = true;
+            };
         };
         if (from_pane) _ = target.grabFocus();
         return 0;
@@ -1500,19 +1507,18 @@ pub const Workspace = struct {
 
     var next_request: usize = 0;
 
-    fn chosen(ctx: *anyopaque, index: ?usize) void {
+    fn chosen(ctx: *anyopaque, block: ?Server.SplitBlock) void {
         const ws: *Workspace = @ptrCast(@alignCast(ctx));
-        if (index == null) {
+        if (block == null) {
             _ = ws.cancelPicker();
             return;
         }
         const pick = if (ws.picker) |*p| p else return;
         if (pick.pending != null) return;
         const sid = ws.session_id orelse return;
-        const choices = [_]Server.SplitBlock{ .terminal, .yazi, .nvim, .lazygit, .browser, .viewer, .markdown, .system };
         next_request +%= 1;
         pick.pending = next_request;
-        ws.server.newBlockSplit(sid, pick.anchor, pick.horizontal, pick.before, choices[index.?], .{ .id = next_request, .failed = splitFailed });
+        ws.server.newBlockSplit(sid, pick.anchor, pick.horizontal, pick.before, block.?, .{ .id = next_request, .failed = splitFailed });
     }
 
     // The workspace may have closed or started another split before Rex replies.
@@ -1526,7 +1532,7 @@ pub const Workspace = struct {
     pub fn grabFocus(ws: *Workspace) void {
         if (ws.picker) |pick| {
             block_picker.focus(pick.widget);
-        } else if (ws.focusedView()) |tv| _ = tv.widget().grabFocus();
+        } else if (ws.focusedView()) |tv| _ = tv.focusTarget().grabFocus();
     }
 
     fn restoredFrom(ws: *Workspace, layer_id: []const u8) ?[4]f64 {
@@ -1933,7 +1939,7 @@ pub const Workspace = struct {
         const p = ws.panes.items[i];
         if (ws.focused) |f| if (std.mem.eql(u8, f, p.block_id)) return;
         ws.focus(p.block_id);
-        _ = p.term.widget().grabFocus();
+        _ = p.term.focusTarget().grabFocus();
     }
 
     /// A program changed its background; with frames matching programs, the card follows it.
