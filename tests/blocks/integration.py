@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the five external blocks on a disposable Rex server, without a desktop."""
+"""Exercise the external blocks on a disposable Rex server, without a desktop."""
 import base64
 import json
 import os
@@ -22,6 +22,12 @@ plugin = Path(__file__).resolve().parents[2] / 'scripts/rex_blocks/plugin.py'
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(PATH=os.environ['PATH'], HOME=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp)
+    # Never make network requests, even when the host has a real text browser.
+    lynx = root / 'lynx'
+    launched = root / 'lynx-argv'
+    lynx.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$0-argv"\n')
+    lynx.chmod(0o700)
+    env['PATH'] = tmp + os.pathsep + env['PATH']
     url = 'unix://' + tmp + '/server.sock'
     config = root / 'init.lua'
     config.write_text('rex.plugin{ name="renux", command={' + ','.join(
@@ -66,6 +72,32 @@ end})
             sid = rex('new', 'test')
             flavor = 'dev.renux.nvim.editor'
             wait(lambda: flavor in rex('block', 'types'))
+            browser = rex('block', 'new', '-s', sid, 'dev.renux.web.browser')
+            call(browser, 'resize', columns=90, rows=24, cell_width_px=8, cell_height_px=16)
+            assert call(browser, 'state') == {'url': '', 'revision': 0}
+            shared = 'https://example.invalid/page?q=1#part'
+            assert call(browser, 'navigate', url=shared) == {'url': shared, 'revision': 1}
+            wait(lambda: shared in rex('capture', '-b', browser))
+            for invalid in [None, 'file:///tmp/test', 'javascript:alert(1)', 'https:///missing',
+                            'https://user@example.invalid', 'http://host:65536', 'https://host/\nfoo',
+                            'https://host/' + 'x' * 4096]:
+                bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', browser,
+                              'navigate', json.dumps({'url': invalid})], env=env, cwd=tmp,
+                             capture_output=True, timeout=5)
+                assert bad.returncode != 0
+            assert call(browser, 'state') == {'url': shared, 'revision': 1}
+            assert not launched.exists()
+            rex('send', '--submit', '-b', browser, 'o')
+            wait(lambda: launched.exists() and launched.read_text().splitlines() == ['-anonymous', shared])
+            typed = 'http://localhost:8123/'
+            rex('send', '--submit', '-b', browser, typed)
+            wait(lambda: call(browser, 'state') == {'url': typed, 'revision': 2})
+            rex('send-key', '-b', browser, 'enter')
+            wait(lambda: call(browser, 'state') == {'url': typed, 'revision': 3})
+            rex('send', '--submit', '-b', browser, 'q')
+            wait(lambda: browser not in rex('block', 'ls', '-s', sid, '--json'))
+            assert launched.read_text().splitlines() == ['-anonymous', shared]
+
             block = rex('block', 'new', '-s', sid, flavor, json.dumps({'cwd': str(project)}))
             assert 'selection' in rex('block', 'inspect', block, '--json')
             assert call(block, 'state')['cwd'] == str(project)
@@ -186,4 +218,4 @@ end})
             server.terminate()
             server.wait(timeout=5)
     assert 'plugin did not exit' not in (root / 'log').read_text()
-    print('Rex Nvim, Yazi, Lazygit, Markdown and System: input, API methods, isolation and shutdown passed')
+    print('Rex Browser, Nvim, Yazi, Lazygit, Markdown and System: input, API methods, isolation and shutdown passed')

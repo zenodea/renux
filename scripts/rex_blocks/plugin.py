@@ -15,6 +15,7 @@ import termios
 
 import lazygit
 import system
+import web
 import yazi
 from markdown import assets, document, threads
 from nvim import editor
@@ -25,6 +26,7 @@ APPS = {
     'dev.renux.lazygit': (lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
     'dev.renux.markdown': (document, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
     'dev.renux.system': (system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.', ()),
+    'dev.renux.web': (web, 'browser', 'Browser', 'Share an HTTP(S) URL with Renux.', ()),
 }
 
 
