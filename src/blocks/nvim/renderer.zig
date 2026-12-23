@@ -896,10 +896,16 @@ pub const Paint = struct {
         if (cache.image != null and cache.key == key) return;
         cache.clear();
         cache.key = key;
-        const image = cairo.Surface.recordingCreate(.color_alpha, &.{ .x = 0, .y = 0, .width = width, .height = p.cell_h });
+        // A recording's fractional bounds would antialias each row separately.
+        // Clip once with hard cell edges instead, leaving text smoothing intact.
+        const image = cairo.Surface.recordingCreate(.color_alpha, null);
         cache.image = image;
         const cr = cairo.Context.create(image);
         defer cr.destroy();
+        cr.setAntialias(.none);
+        cr.rectangle(0, 0, width, p.cell_h);
+        cr.clip();
+        cr.setAntialias(.default);
         // Backgrounds first, so an italic overhang isn't erased by the next run.
         var a: usize = 0;
         while (a < cells.len) {
@@ -908,8 +914,13 @@ pub const Paint = struct {
             const hl = p.model.highlight(cells[a].hl);
             const x = @round(px(a) * p.cell_w);
             const w = @round(px(b) * p.cell_w) - x;
-            if (overlay or hl.bg != p.model.defaults.bg or hl.reverse)
+            if (overlay or hl.bg != p.model.defaults.bg or hl.reverse) {
+                // A shared edge can fall between device pixels even at integer
+                // grid coordinates. Give that pixel to one fill, not two half fills.
+                cr.setAntialias(.none);
                 rect(cr, hl.bg, 1 - px(hl.blend orelse 0) / 100, x, 0, w, p.cell_h);
+                cr.setAntialias(.default);
+            }
             if (hl.underline != .none) p.drawUnderline(cr, hl, x, w);
             if (hl.strikethrough) rect(cr, hl.fg, 1, x, @floor(p.cell_h * 0.55), w, 1);
             a = b;
@@ -1466,6 +1477,31 @@ test "Nerd icons borrow only spare space and never widen adjacent text or separa
     cells[1].set(" ");
     cells[0].set("\u{e0b0}");
     try std.testing.expect(iconCells(&cells, 0) == null);
+}
+
+test "touching Neovim highlights have no seams at fractional display scale" {
+    var model = grid.Model.init(std.testing.allocator);
+    defer model.deinit();
+    try redraw(&model,
+        \\[["grid_resize",[1,2,2]], ["busy_start",[]],
+        \\ ["hl_attr_define",[1,{"background":16711680}],[2,{"background":65280}]],
+        \\ ["grid_line",[1,0,0,[[" ",1],[" ",2]]],[1,1,0,[[" ",1],[" ",2]]]], ["flush",[]]]
+    );
+    var p: Paint = .{ .model = &model, .cell_w = 10.25, .cell_h = 21 };
+    defer p.deinit();
+    var pixels: [53][27]u32 = @splat(@splat(0));
+    const image = cairo.Surface.imageCreateForData(@ptrCast(&pixels), .argb32, 27, 53, 27 * 4);
+    defer image.destroy();
+    const cr = cairo.Context.create(image);
+    defer cr.destroy();
+    cr.scale(1.25, 1.25);
+    p.drawGrids(cr, 21, 42);
+    image.flush();
+    for (pixels[1..51]) |row| {
+        try std.testing.expectEqual(0xffff0000, row[1]);
+        try std.testing.expectEqual(0xff00ff00, row[24]);
+        for (row[1..25]) |color| try std.testing.expect(color == 0xffff0000 or color == 0xff00ff00);
+    }
 }
 
 test "Neovim underline styles keep their patterns, thickness and special colors" {
