@@ -53,12 +53,25 @@ pub const Layout = struct {
     }
 };
 
-// Window positions use Neovide's exponential ease-out: ten halvings
-// across the requested interval, then an exact landing on the grid.
-pub fn decay(remaining: *f64, duration: f64, seconds: f64) f64 {
-    remaining.* = @max(0, remaining.* - seconds);
-    if (remaining.* == 0 or duration == 0) return 0;
-    return @exp2(-10 * seconds / duration);
+// A 150 ms exponential slide spent 54% of its travel on the first 60 Hz
+// frame. Spread it across the interval, independent of the display rate.
+pub fn decay(remaining: *f64, seconds: f64) f64 {
+    const previous = remaining.*;
+    remaining.* = @max(0, previous - seconds);
+    if (remaining.* == 0) return 0;
+    const ratio = remaining.* / previous;
+    return ratio * ratio;
+}
+
+test "a slide spreads its motion across frames at both 60 and 120 Hz" {
+    var slow: f64 = 0.15;
+    var fast = slow;
+    const first = decay(&slow, 1.0 / 60.0);
+    try std.testing.expect(first > 0.75 and first < 0.85);
+    const half = decay(&fast, 1.0 / 120.0);
+    try std.testing.expectApproxEqAbs(first, half * decay(&fast, 1.0 / 120.0), 0.00001);
+    try std.testing.expectEqual(0, decay(&slow, 0.15));
+    try std.testing.expectEqual(0, decay(&slow, 0));
 }
 
 pub const Motion = struct {
@@ -129,8 +142,8 @@ pub const Motion = struct {
         }
     }
 
-    pub fn step(m: *Motion, seconds: f64, duration: f64) bool {
-        m.offset *= decay(&m.remaining, duration, seconds);
+    pub fn step(m: *Motion, seconds: f64) bool {
+        m.offset *= decay(&m.remaining, seconds);
         return @abs(m.offset) >= 0.5;
     }
 
@@ -191,10 +204,15 @@ pub const Motion = struct {
         const d = @round(m.offset);
         const cut = m.to + d;
         const old = m.previous.?;
+        // The entering left/top pane and the editor translate as one piece.
+        // Replay the live scene once rather than through two adjacent clips.
+        if (m.from == lo) {
+            m.strip(cr, live, lo, hi + d, d);
+            m.strip(cr, old, hi + d, hi, cut - m.from);
+            return;
+        }
         if (m.to == lo) {
             m.strip(cr, old, lo, cut, cut - m.from);
-        } else if (m.from == lo) {
-            m.strip(cr, live, lo, cut, d);
         } else {
             m.strip(cr, live, lo, @min(cut, m.to) - m.divider, 0);
             m.strip(cr, old, m.to - m.divider, cut - m.divider, 0);
@@ -225,7 +243,7 @@ test "all four split edges, hit mapping and reversal from the displayed position
         }
         var motion = Motion.init(&base, &opened).?;
         try std.testing.expectEqual(i, motion.axis);
-        try std.testing.expect(motion.step(0.05, 0.15));
+        try std.testing.expect(motion.step(0.05));
         var pos = Point{ 35, 35 };
         pos[i] = if (before) 140 else 310;
         const drawn = motion.map(pos, false);
@@ -234,7 +252,7 @@ test "all four split edges, hit mapping and reversal from the displayed position
         var closing = Motion.init(&opened, &base).?;
         closing.retarget(motion);
         try std.testing.expectApproxEqAbs(motion.to + motion.offset, closing.to + closing.offset, 0.001);
-        try std.testing.expect(!closing.step(0.15, 0.15));
+        try std.testing.expect(!closing.step(0.15));
         try std.testing.expectEqual(0, closing.offset);
     };
 }
@@ -246,9 +264,11 @@ test "first split pins the new statusline and outgoing cells stay on the origina
     pair.add(2, 0, 0, 40, 22, .{ 10, 20 });
     pair.add(3, 41, 0, 39, 22, .{ 10, 20 });
     var opening = Motion.init(&single, &pair).?;
-    try std.testing.expect(opening.step(0.025, 0.15));
+    try std.testing.expect(opening.step(0.05));
+    const edge = opening.to + @round(opening.offset);
+    try std.testing.expect(edge > 460);
     try std.testing.expect(opening.map(.{ 460, 100 }, true)[0] < 400);
-    try std.testing.expect(opening.map(.{ 570, 100 }, true)[0] >= 410);
+    try std.testing.expectEqual(420, opening.map(.{ edge + 20, 100 }, true)[0]);
     pair.len = 0;
     pair.add(3, 0, 0, 80, 10, .{ 10, 20 });
     pair.add(2, 0, 11, 80, 11, .{ 10, 20 });
@@ -266,7 +286,7 @@ test "resize carries the separator and skips whole-editor resizes and tab switch
     var m = Motion.init(&a, &b).?;
     try std.testing.expectEqual(10, m.divider);
     try std.testing.expectEqual(Point{ 95, 10 }, m.map(.{ 145, 10 }, false));
-    try std.testing.expect(m.step(0.05, 0.15));
+    try std.testing.expect(m.step(0.05));
     try std.testing.expect(m.offset < 0 and m.offset > -50);
     try std.testing.expect(Motion.init(&b, &a) != null);
     b.tiles[0].hi[0] += 1;

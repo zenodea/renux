@@ -113,9 +113,12 @@ fn shadow(cr: *cairo.Context, w: f64, h: f64, fg: u32, radius: f64) void {
 
 // Exact critically damped motion in seconds. Preserve velocity when another
 // input moves the target mid-frame, but never coast past the destination.
-fn advance(offset: *f64, velocity: *f64, seconds: f64, rate: f64) bool {
+fn advance(offset: *f64, velocity: *f64, seconds: f64, duration: f64) bool {
+    // At eight time constants a normal scroll has less than a pixel left.
+    // Four left a stuttering tail well past the requested duration.
+    const rate = 8 / @max(0.001, duration);
     const d = offset.*;
-    if (seconds >= 0.25 or @abs(d) < 0.08) {
+    if (seconds >= 0.25 or @abs(d) < 0.5) {
         offset.* = 0;
         velocity.* = 0;
         return false;
@@ -716,21 +719,36 @@ pub const Paint = struct {
         const seconds = if (motion) px(@max(0, now - p.last_us)) / 1_000_000 else 1;
         p.last_us = @max(p.last_us, now);
         var moving = false;
+        var repaint = p.dirty;
         for (p.layers.items) |*l| {
+            const before = @round(l.dy);
             if (motion) l.shift(p.cell_h) else l.pending = 0;
-            moving = advance(&l.dy, &l.velocity, seconds, 4 / @max(0.001, p.scroll_time)) or moving;
+            moving = advance(&l.dy, &l.velocity, seconds, p.scroll_time) or moving;
+            repaint = repaint or @round(l.dy) != before;
             if (l.slide) |*s| {
-                const ratio = split.decay(&s.remaining, p.position_time, seconds);
+                const x = @round(s.x);
+                const y = @round(s.y);
+                const ratio = if (motion) split.decay(&s.remaining, seconds) else 0;
                 s.x *= ratio;
                 s.y *= ratio;
+                repaint = repaint or @round(s.x) != x or @round(s.y) != y;
                 moving = moving or @abs(s.x) >= 0.5 or @abs(s.y) >= 0.5;
             }
         }
         if (p.transition) |*m| {
-            if (m.step(seconds, p.position_time)) moving = true else p.stopSplit();
+            const before = @round(m.offset);
+            if (motion and m.step(seconds)) {
+                repaint = repaint or before != @round(m.offset);
+                moving = true;
+            } else {
+                p.stopSplit();
+                repaint = true;
+            }
         }
         if (!moving) p.tick = 0;
-        w.queueDraw();
+        // The renderer snaps text to pixels. No need to replay a whole pane
+        // when the frame clock advanced but the displayed position didn't.
+        if (repaint) w.queueDraw();
         return @intFromBool(moving);
     }
 
@@ -1263,19 +1281,26 @@ pub const Paint = struct {
     }
 };
 
+test "three lines finish moving within the configured scroll time" {
+    var d: f64 = 60;
+    var v: f64 = 0;
+    for (0..18) |_| _ = advance(&d, &v, 1.0 / 60.0, 0.3);
+    try std.testing.expectEqual(0, @round(d));
+}
+
 test "Neovim motion is frame-rate independent and settles without overshoot" {
     var d: f64 = 100;
     var v: f64 = 0;
-    try std.testing.expect(advance(&d, &v, 1.0 / 60.0, 54));
+    try std.testing.expect(advance(&d, &v, 1.0 / 60.0, 0.15));
     try std.testing.expect(d > 70 and d < 90);
     var fast: f64 = 100;
     var speed: f64 = 0;
-    for (0..2) |_| _ = advance(&fast, &speed, 1.0 / 120.0, 54);
+    for (0..2) |_| _ = advance(&fast, &speed, 1.0 / 120.0, 0.15);
     try std.testing.expectApproxEqAbs(d, fast, 0.0001);
     d = -20;
     for (0..24) |_| {
         const previous = d;
-        _ = advance(&d, &v, 1.0 / 60.0, 41);
+        _ = advance(&d, &v, 1.0 / 60.0, 0.2);
         try std.testing.expect(d >= previous and d <= 0);
     }
     try std.testing.expect(d == 0 and v == 0);
