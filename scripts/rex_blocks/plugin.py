@@ -15,10 +15,10 @@ import termios
 
 import lazygit
 import system
-import web
 import yazi
 from markdown import assets, document, threads
 from nvim import editor
+from web import actions, browser
 
 APPS = {
     'dev.renux.nvim': (editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',)),
@@ -26,7 +26,7 @@ APPS = {
     'dev.renux.lazygit': (lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
     'dev.renux.markdown': (document, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
     'dev.renux.system': (system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.', ()),
-    'dev.renux.web': (web, 'browser', 'Browser', 'Share an HTTP(S) URL with Renux.', ()),
+    'dev.renux.web': (browser, 'browser', 'Browser', 'Browse in Chromium or work with an approved web page.', ()),
 }
 
 
@@ -43,6 +43,8 @@ def creators():
         if not all(shutil.which(program) for program in programs) or (module is system and not system.available()):
             continue
         methods = module.METHODS
+        if module is browser:
+            methods = methods | actions.METHODS
         if module is document:
             methods = dict(methods, **threads.METHODS, asset=document._method(
                 'Render math, Mermaid, or a project image; read in bounded base64 chunks.',
@@ -120,6 +122,8 @@ class Block:
         self.tmp = tempfile.TemporaryDirectory(prefix='rex-block-', dir='/tmp')
         try:
             self.app = module.Integration(self.tmp.name, self.cwd)
+            if module is browser:
+                self.app.block_id = self.bid
             if module is document:
                 self.app.configure(options)
                 self.threads = threads.Threads(self.tmp.name, self.app.cwd)
@@ -176,10 +180,14 @@ class Block:
 
     async def call(self, msg, blocks):
         async with self.calls:
+            method = msg['method']
+            if isinstance(self.app, browser.Integration) and method not in browser.METHODS:
+                # Live actions must never launch a terminal or create a page.
+                return await self.app.call(method, msg.get('args', {}))
             self.start({})
             if self.proc.poll() is not None:
                 raise RuntimeError('Application exited')
-            method, args = msg['method'], msg.get('args') or {}
+            args = msg.get('args') or {}
             if not isinstance(self.app, document.Integration):
                 return await self.app.call(method, args)
             if method == 'asset' or method in threads.METHODS:
@@ -211,10 +219,10 @@ class Block:
     async def pump(self):
         # Rex keeps a single stream across client reconnects. An agent can start
         # the app before its first client: drain the PTY while waiting for it.
+        # Don't discard the start of a Kitty transfer before Rex attaches.
+        images = isinstance(self.app, (editor.Integration, browser.Integration))
         while True:
-            # Don't discard the start of a Kitty transfer if an editor opens a
-            # large image before Rex attaches. Let the PTY throttle the writer.
-            if isinstance(self.app, editor.Integration) and len(self.pending) >= 1024 * 1024:
+            if images and len(self.pending) >= 1024 * 1024:
                 await self.attached.wait()
             await ready(self.master)
             try:
@@ -227,7 +235,7 @@ class Block:
                 break
             if self.stream is None:
                 self.pending.extend(data)
-                if len(self.pending) > 1024 * 1024 and not isinstance(self.app, editor.Integration):
+                if len(self.pending) > 1024 * 1024 and not images:
                     del self.pending[:-1024 * 1024]
                 continue
             stream, writer, _, _ = self.stream

@@ -4,10 +4,12 @@ import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 
 def wait(check):
@@ -22,7 +24,50 @@ plugin = Path(__file__).resolve().parents[2] / 'scripts/rex_blocks/plugin.py'
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(PATH=os.environ['PATH'], HOME=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp)
-    # Never make network requests, even when the host has a real text browser.
+    sys.path.insert(0, str(plugin.parent))
+    from web.chromium import _approved_origin
+    block_id = 'block:00000000-0000-4000-8000-000000000000'
+    grant = root / '.config/renux/browser-access.json'
+    grant.parent.mkdir(parents=True)
+    origin = 'http://127.0.0.1:8123'
+    with patch.dict(os.environ, dict(env, REX_BLOCK=block_id), clear=True):
+        assert _approved_origin() is None
+        grant.write_text(json.dumps(dict(block_id=block_id, origin=origin)))
+        grant.chmod(0o644)
+        assert _approved_origin() is None
+        grant.chmod(0o600)
+        assert _approved_origin() == origin
+        for site in ('https://en.wikipedia.org', 'https://example.org:8443', 'http://[2001:db8::1]'):
+            grant.write_text(json.dumps(dict(block_id=block_id, origin=site)))
+            assert _approved_origin() == site
+        for bad in [origin + '/', 'https://example.org?q=1', 'http://localhost@evil.invalid', 'http://localhost:65536']:
+            grant.write_text(json.dumps(dict(block_id=block_id, origin=bad)))
+            assert _approved_origin() is None
+        grant.write_text(json.dumps(dict(block_id='other', origin=origin)))
+        assert _approved_origin() is None
+        grant.unlink()
+    sys.path.pop(0)
+
+    # Keep both browser paths offline. Replace only the PTY's Chromium driver.
+    scripts = root / 'scripts'
+    scripts.mkdir()
+    for source in plugin.parent.iterdir():
+        if source.name not in ('plugin.py', 'web'):
+            (scripts / source.name).symlink_to(source)
+    web = scripts / 'web'
+    shutil.copytree(plugin.parent / 'web', web)
+    (scripts / 'plugin.py').write_bytes(plugin.read_bytes())
+    (web / 'chromium.py').write_text('''
+import json, sys
+with open('events', 'w', buffering=1) as events:
+    for line in sys.stdin:
+        events.write(line)
+        if json.loads(line)['op'] == 'navigate':
+            print(json.dumps(dict(event='agent', mode='observe', activity='page', summary='PRIVATE')))
+            print(json.dumps(dict(event='frame', data='abcd')), flush=True)
+''')
+    events = root / 'events'
+    plugin = scripts / 'plugin.py'
     lynx = root / 'lynx'
     launched = root / 'lynx-argv'
     lynx.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$0-argv"\n')
@@ -77,23 +122,48 @@ end})
             assert call(browser, 'state') == {'url': '', 'revision': 0}
             shared = 'https://example.invalid/page?q=1#part'
             assert call(browser, 'navigate', url=shared) == {'url': shared, 'revision': 1}
-            wait(lambda: shared in rex('capture', '-b', browser))
+
+            def reject(method, **args):
+                bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', browser,
+                              method, json.dumps(args)], env=env, cwd=tmp, capture_output=True, timeout=5)
+                assert bad.returncode != 0
+
+            methods = rex('block', 'inspect', browser, '--json')
+            for method in ('page', 'visual', 'click_at', 'scroll_at'):
+                assert f'"{method}"' in methods
+            reject('page')
+            reject('visual')
+            assert not events.exists()
+            reject('gui', events=[], width=360, height=184)
+            reject('navigate', url=shared, extra=True)
             for invalid in [None, 'file:///tmp/test', 'javascript:alert(1)', 'https:///missing',
                             'https://user@example.invalid', 'http://host:65536', 'https://host/\nfoo',
                             'https://host/' + 'x' * 4096]:
-                bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', browser,
-                              'navigate', json.dumps({'url': invalid})], env=env, cwd=tmp,
-                             capture_output=True, timeout=5)
-                assert bad.returncode != 0
+                reject('navigate', url=invalid)
             assert call(browser, 'state') == {'url': shared, 'revision': 1}
-            assert not launched.exists()
+            wait(lambda: shared in rex('capture', '-b', browser))
+            assert 'Kitty graphics' in rex('capture', '-b', browser)
+            rex('send', '--submit', '-b', browser, 'v')
+            wait(lambda: 'No local Chromium' in rex('capture', '-b', browser))
+            assert not launched.exists() and not events.exists()
             rex('send', '--submit', '-b', browser, 'o')
             wait(lambda: launched.exists() and launched.read_text().splitlines() == ['-anonymous', shared])
             typed = 'http://localhost:8123/'
-            rex('send', '--submit', '-b', browser, typed)
+            rex('send', '--submit', '-b', browser, 's ' + typed)
             wait(lambda: call(browser, 'state') == {'url': typed, 'revision': 2})
-            rex('send-key', '-b', browser, 'enter')
+            assert not events.exists()
+            rex('send', '--submit', '-b', browser, typed)
             wait(lambda: call(browser, 'state') == {'url': typed, 'revision': 3})
+            wait(lambda: events.exists() and typed in events.read_text())
+            wait(lambda: 'Agent: observe page' in rex('capture', '-b', browser))
+            assert 'PRIVATE' not in rex('capture', '-b', browser)
+            assert call(browser, 'navigate', url=shared) == {'url': shared, 'revision': 4}
+            rex('send-key', '-b', browser, 'ctrl+r')
+            wait(lambda: 'reload' in events.read_text())
+            sent = [json.loads(line) for line in events.read_text().splitlines()]
+            assert [e['url'] for e in sent if e['op'] == 'navigate'] == [typed]
+            rex('send-key', '-b', browser, 'ctrl+q')
+            wait(lambda: shared in rex('capture', '-b', browser))
             rex('send', '--submit', '-b', browser, 'q')
             wait(lambda: browser not in rex('block', 'ls', '-s', sid, '--json'))
             assert launched.read_text().splitlines() == ['-anonymous', shared]
