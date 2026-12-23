@@ -152,6 +152,7 @@ end})
             wait(lambda: 'Welcome' in rex('capture', '-b', doc))
             assert call(doc, 'goto', heading='Fish & chips')['revision'] != jump['revision']
             wait(lambda: 'Use *[1]' in rex('capture', '-b', doc))
+            assert call(doc, 'goto', heading='Use   *[1]')['heading'] == 'Use *[1]'
             readme.write_text('# Fresh\n\nPublished\n')
             wait(lambda: 'Fresh' in rex('capture', '-b', doc))
             assert call(doc, 'comments')['comments'][0]['detached']

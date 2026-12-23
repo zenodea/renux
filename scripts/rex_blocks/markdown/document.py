@@ -387,13 +387,20 @@ class Integration:
             return dict(headings=headings, truncated=False)
         if method == 'goto':
             title = args['heading'].strip().casefold()
+            # Hidden comments can leave adjacent spaces. Prefer exact spacing,
+            # but always send the actual label back to the reader for scrolling.
+            target = None
             for entry in _headings(self.doc['markdown']):
-                if entry['heading'].casefold() == title:
-                    self.navigation += 1
-                    self._publish(self.doc['path'], self.doc['markdown'], entry['heading'], self.doc['following'])
+                candidate = entry['heading'].casefold()
+                if candidate == title:
+                    target = entry['heading']
                     break
-            else:
+                if target is None and candidate.split() == title.split():
+                    target = entry['heading']
+            if target is None:
                 raise ValueError('Heading not found')
+            self.navigation += 1
+            self._publish(self.doc['path'], self.doc['markdown'], target, self.doc['following'])
         result = self.doc.copy()
         if method != 'document' or args.get('revision') == result['revision']:
             del result['markdown']
