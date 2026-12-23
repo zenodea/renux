@@ -120,7 +120,9 @@ end})
             assert call(second, 'read')['lines'] == ['']
 
             readme = project / 'README.md'
-            readme.write_text('# Welcome\n\n## Details\n\nLive preview\n')
+            readme.write_text('---\n# Draft\ntitle: Sample\n---\n# Welcome\n\n## Details\n\nLive preview\n'
+                              + 'More text\n' * 25 + '# Fish &amp; chips\n## Use \\*[^a]\n\n'
+                              + 'After\n' * 25 + '\n[^a]: A note.\n')
             doc = rex('block', 'new', '-s', sid, 'dev.renux.markdown.document', options)
             call(doc, 'resize', columns=90, rows=24, cell_width_px=8, cell_height_px=16)
             initial = call(doc, 'document')
@@ -140,10 +142,16 @@ end})
             assert not note['detached']
             assert call(doc, 'reply', id=note['id'], text='Done')['comments'][0]['replies'][0]['text'] == 'Done'
             assert call(doc, 'resolve', id=note['id'])['comments'][0]['resolved']
-            assert call(doc, 'outline')['headings'][1]['heading'] == 'Details'
-            jump = call(doc, 'goto', heading='Details')
-            assert jump['heading'] == 'Details'
-            assert call(doc, 'goto', heading='Details')['revision'] != jump['revision']
+            assert call(doc, 'outline')['headings'] == [
+                dict(heading='Welcome', level=1, line=5), dict(heading='Details', level=2, line=7),
+                dict(heading='Fish & chips', level=1, line=35), dict(heading='Use *[1]', level=2, line=36)]
+            jump = call(doc, 'goto', heading='fish & chips')
+            assert jump['heading'] == 'Fish & chips'
+            wait(lambda: 'Fish & chips' in rex('capture', '-b', doc))
+            rex('send-key', '-b', doc, 'g')
+            wait(lambda: 'Welcome' in rex('capture', '-b', doc))
+            assert call(doc, 'goto', heading='Fish & chips')['revision'] != jump['revision']
+            wait(lambda: 'Use *[1]' in rex('capture', '-b', doc))
             readme.write_text('# Fresh\n\nPublished\n')
             wait(lambda: 'Fresh' in rex('capture', '-b', doc))
             assert call(doc, 'comments')['comments'][0]['detached']

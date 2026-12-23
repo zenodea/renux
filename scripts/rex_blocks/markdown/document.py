@@ -1,6 +1,7 @@
 """A read-only Markdown preview shared by Rex methods and a standalone PTY viewer."""
 import asyncio
 import hashlib
+import html
 import json
 import os
 import re
@@ -53,13 +54,29 @@ _ESCAPE = re.compile(r'(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|'
                      r'(?:\x1b[]P^_]|[\x90\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?')
 
 
+def _frontmatter(lines):
+    # Match sections.zig: two ordinary horizontal rules aren't YAML.
+    if not lines or lines[0].rstrip(' \t') not in ('---', '\ufeff---'):
+        return 0
+    mapping = False
+    for n, raw in enumerate(lines[1:513], 2):
+        line = raw.rstrip(' \t')
+        if line in ('---', '...'):
+            return n if mapping else 0
+        if not mapping and line and not line.startswith('#'):
+            if not re.match(r'[^:]+:(?:[ \t]|$)', line):
+                break
+            mapping = True
+    return 0
+
+
 def _lines(text):
     """Yield source line, heading level (0 prose, None code), and safe display text."""
     lines = text.splitlines()
     fence = None
-    skip = 0
+    skip = _frontmatter(lines)
     for n, raw in enumerate(lines, 1):
-        if n == skip:
+        if n <= skip:
             continue
         line = ''.join(c for c in _ESCAPE.sub('', raw).expandtabs(4) if c.isprintable())
         if fence:
@@ -79,25 +96,124 @@ def _lines(text):
             yield n, 0, line
 
 
-_INLINE = re.compile(r'`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|\b_([^_]+)_\b|'
+_ESCAPED = r'\\[!-/:-@\[-`{-~]'
+_LITERAL = _ESCAPED + r'|\$\$[^$\n]*\$\$|(?<!\$)\$[^$\n]+\$(?!\$)'
+_INLINE = re.compile(_LITERAL + r'|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|\b_([^_]+)_\b|'
                      r'~~([^~]+)~~|!?\[([^\[\]]+)\]\([^)]{1,1024}\)')
+_TOKEN = re.compile(_LITERAL + r'|&(?:lt|gt|amp|quot|apos|nbsp|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});'
+                    r'|(?i:</?(?:kbd|sub|sup|mark)>|<br\s*/?>|'
+                    r'</?(?:a|div|span|center|section|article|picture|source|header|footer|p)(?:\s[^>]*)?/?>)')
+
+# Keep selectable inline math in sync with renderer.zig's inlineMath.
+_SYMBOLS = {'pi': 'π', 'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'delta': 'δ', 'theta': 'θ', 'lambda': 'λ',
+            'mu': 'μ', 'sigma': 'σ', 'omega': 'ω', 'infty': '∞', 'times': '×', 'cdot': '·', 'pm': '±',
+            'neq': '≠', 'leq': '≤', 'geq': '≥', 'approx': '≈', 'sum': '∑', 'int': '∫'}
+_SCRIPT = {'^': str.maketrans('0123456789+-', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻'),
+           '_': str.maketrans('0123456789+-', '₀₁₂₃₄₅₆₇₈₉₊₋')}
+
+
+def _math(match):
+    if match[1]:
+        return _SYMBOLS.get(match[1], match[0])
+    return (match[3] or match[4]).translate(_SCRIPT[match[2]])
+
+
+def _decode(match):
+    token = match[0]
+    if token.startswith('\\'):
+        return token[1]
+    if token.startswith('<'):
+        return ' ' if token[:3].lower() == '<br' else ''
+    if token.startswith('$'):
+        if token.startswith('$$'):
+            return token
+        return re.sub(r'\\([a-zA-Z]+)|([_^])(?:\{([0-9+-]{1,30})\}|([0-9+-]))', _math, token[1:-1])
+    # Match the native renderer's entity subset without introducing terminal controls.
+    value = html.unescape(token)
+    return value if value.isprintable() or value == '\xa0' else '�'
+
+
+def _inline(part):
+    return _TOKEN.sub(_decode, part)
 
 
 def _spans(line):
+    # Keep nested emphasis in one outer span.
+    if '`' not in line:
+        if '**' in line:
+            line = re.sub(r'\*\*([^*]*)\*([^*]+)\*([^*]*)\*\*', r'**\1\2\3**', line)
+        if '__' in line:
+            line = re.sub(r'\b__([^_]*)_([^_]+)_([^_]*)__\b', r'__\1\2\3__', line)
     start = 0
     for match in _INLINE.finditer(line):
-        yield '', line[start:match.start()]
-        yield ('33', '1', '1', '3', '3', '9', '4;36')[match.lastindex - 1], match[match.lastindex]
+        if match.lastindex is None:  # Escapes and math cannot open a style.
+            continue
+        yield '', _inline(line[start:match.start()])
+        style = ('33', '1', '1', '3', '3', '9', '4;36')[match.lastindex - 1]
+        part = match[match.lastindex]
+        yield style, part if style == '33' else _inline(part)
         start = match.end()
-    yield '', line[start:]
+    yield '', _inline(line[start:])
 
 
 def _title(line):
     return ''.join(part for _, part in _spans(line)).strip()
 
 
+_NOTE_ID = r'\[\^([a-zA-Z0-9_.-]{1,64})\]'
+_DEFINITION = re.compile(r' {0,3}' + _NOTE_ID + r':(.*)')
+_REFERENCE = re.compile(r'`[^`]*`|' + _LITERAL + '|' + _NOTE_ID + r'(?![:(])')
+_COMMENT = re.compile(r'^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^ {0,3}\1[`~]*[ \t\r]*$|\Z)|\Z)|'
+                      r'`[^`\n]*`|' + _LITERAL + r'|<!--.*?(?:(-->)|\Z)', re.M | re.S)
+
+
+def _prepare(source, include_notes=True):
+    # Remove complete prose comments before counting footnotes, retaining source lines.
+    if '<!--' in source:
+        source = _COMMENT.sub(lambda m: '\n' * m[0].count('\n') if m[2] else m[0], source)
+    # Mirror sections.zig: number references by first use, move definitions to Footnotes.
+    if '[^' not in source:
+        return source
+    lines = source.splitlines()
+    notes, numbers, prose = {}, {}, []
+    for n, level, _ in _lines(source):
+        if level is None:
+            continue
+        match = _DEFINITION.match(lines[n - 1])
+        if not match or match[1] in notes:
+            prose.append(n - 1)
+            continue
+        if len(notes) == 96:
+            return source
+        body = [match[2].strip()]
+        lines[n - 1] = ''
+        for i in range(n, len(lines)):
+            line = lines[i]
+            if line.strip() and not line.startswith(('    ', '\t')):
+                break
+            body.append(line[1:] if line.startswith('\t') else line[4:])
+            lines[i] = ''
+        notes[match[1]] = '\n'.join(body).rstrip()
+    if not notes:
+        return source
+
+    def reference(match):
+        if match[1] not in notes:
+            return match[0]
+        number = numbers.setdefault(match[1], len(numbers) + 1)
+        return f'[{number}]'
+
+    for i in prose:
+        lines[i] = _REFERENCE.sub(reference, lines[i])
+    if include_notes:
+        ordered = '\n\n'.join(notes[key] for key in numbers | notes)
+        lines.extend(('', '### Footnotes', '', ordered))
+    return '\n'.join(lines)
+
+
 def _headings(text):
-    for n, level, line in _lines(text):
+    # Only source headings have a line number; omit the generated Footnotes section.
+    for n, level, line in _lines(_prepare(text, include_notes=False)):
         if level:
             title = _title(line)
             if 0 < len(title) <= 1024:
@@ -346,7 +462,7 @@ def _table(lines, start, width, rows):
 
 
 def _layout(doc, width):
-    lines = list(_lines(doc['markdown'] or _HINT))
+    lines = list(_lines(_prepare(doc['markdown'] or _HINT)))
     rows, target = [], None
     i = 0
     while i < len(lines):

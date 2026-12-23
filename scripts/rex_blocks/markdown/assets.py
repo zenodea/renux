@@ -153,7 +153,7 @@ async def _render(kind, source, dark):
 
 
 async def asset(cwd: str, path: str | None, args: dict) -> dict:
-    if not isinstance(args, dict) or args.keys() - {'kind', 'source', 'dark', 'offset', 'generation'}:
+    if not isinstance(args, dict) or args.keys() - {'kind', 'source', 'dark', 'offset', 'generation', 'if_generation'}:
         raise ValueError('Invalid asset arguments')
     kind, source = args.get('kind'), args.get('source')
     dark, offset = args.get('dark', False), args.get('offset', 0)
@@ -165,8 +165,14 @@ async def asset(cwd: str, path: str | None, args: dict) -> dict:
     if 'generation' in args and (offset or generation != ''):
         if not isinstance(generation, str) or not re.fullmatch('[0-9a-f]{64}', generation):
             raise ValueError('Invalid asset generation')
+    previous = args.get('if_generation')
+    if 'if_generation' in args and (kind != 'image' or offset or generation or not isinstance(previous, str)
+                                    or not re.fullmatch('[0-9a-f]{64}', previous)):
+        raise ValueError('Invalid conditional image request')
     if kind == 'image':
         result = await asyncio.to_thread(_image, cwd, path, source, offset)
+        if previous == result['generation']:
+            result['data'] = ''  # The reader still owns this texture; don't resend the first 96 KiB.
     else:
         try:
             async with asyncio.timeout(_TIMEOUT):

@@ -24,7 +24,48 @@ var waiting: std.ArrayList(*Load) = .empty;
 var running: usize = 0;
 var scheduled = false;
 
-pub fn widget(tv: *TermView, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
+pub const max_images = 32;
+const cache_key = "renux-md-asset";
+
+// The picture already owns the texture. Borrow its metadata only while building
+// the replacement page, so removed images and closed documents retain nothing.
+const Asset = struct {
+    texture: *gdk.Texture,
+    kind: Kind,
+    source: []u8,
+    generation: [64]u8,
+
+    fn free(data: ?*anyopaque) callconv(.c) void {
+        const a: *Asset = @ptrCast(@alignCast(data.?));
+        gpa.free(a.source);
+        gpa.destroy(a);
+    }
+};
+
+pub const Cache = struct {
+    entries: [max_images]*Asset = undefined,
+    len: usize = 0,
+
+    pub fn collect(c: *Cache, root: *gtk.Widget) void {
+        if (c.len == c.entries.len) return;
+        if (root.as(gobject.Object).getData(cache_key)) |data| {
+            c.entries[c.len] = @ptrCast(@alignCast(data));
+            c.len += 1;
+            return;
+        }
+        var child = root.getFirstChild();
+        while (child) |w| : (child = w.getNextSibling()) c.collect(w);
+    }
+
+    fn find(c: *const Cache, kind: Kind, source: []const u8) ?*Asset {
+        for (c.entries[0..c.len]) |a| {
+            if (a.kind == kind and std.mem.eql(u8, a.source, source)) return a;
+        }
+        return null;
+    }
+};
+
+pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
     const box = gtk.Box.new(.vertical, 4);
     const status = gtk.Label.new("Loading…");
     status.as(gtk.Widget).addCssClass("caption");
@@ -50,8 +91,20 @@ pub fn widget(tv: *TermView, kind: []const u8, source: []const u8, alt: []const 
     }
     if (k != .image) fallback.as(gtk.Widget).addCssClass("monospace");
     const max_source: usize = if (k == .image) 4096 else 16384;
-    if (source.len > max_source or waiting.items.len >= 64) return unavailable(box);
+    if (source.len > max_source) return unavailable(box);
+    const previous = cache.find(k, source);
+    if (previous) |a| if (k != .image) {
+        display(box, k, a.texture, source, a.generation);
+        return root;
+    };
+    if (waiting.items.len >= 64) return unavailable(box);
     const job = Load.create(tv, box, k, source) catch return unavailable(box);
+    if (previous) |a| {
+        // Project files can change independently. Keep the old layout while
+        // the first reply checks the host's generation, even for same-size edits.
+        display(box, k, a.texture, source, a.generation);
+        job.previous = a.generation;
+    }
     fallback.as(gtk.Widget).setVisible(0);
     status.as(gtk.Widget).setSizeRequest(-1, if (k == .math) 44 else 96);
     job.destroy_id = gtk.Widget.signals.destroy.connect(root, *Load, &Load.destroy, job, .{});
@@ -66,7 +119,9 @@ fn relative(source: []const u8) bool {
 
 fn unavailable(box: *gtk.Box) *gtk.Widget {
     const root = box.as(gtk.Widget);
+    if (gobject.ext.cast(gtk.Button, root.getFirstChild().?)) |button| box.remove(button.as(gtk.Widget));
     const status = root.getFirstChild().?;
+    status.setVisible(1);
     const label = gobject.ext.cast(gtk.Label, status).?;
     label.setXalign(0);
     label.setText("Preview unavailable");
@@ -104,6 +159,8 @@ const Load = struct {
     source: []u8,
     revision: []u8,
     generation: [64]u8 = undefined,
+    previous: ?[64]u8 = null,
+    unchanged: bool = false,
     dark: bool,
     mime: Mime = undefined,
     bytes: []u8 = &.{},
@@ -112,7 +169,7 @@ const Load = struct {
 
     fn create(tv: *TermView, box: *gtk.Box, kind: Kind, source: []const u8) !*Load {
         const doc = tv.document orelse return error.NoDocument;
-        if (doc.dead or doc.len == 0) return error.NoDocument;
+        if (doc.dead or doc.retired or doc.len == 0) return error.NoDocument;
         try waiting.ensureUnusedCapacity(gpa, 1);
         const j = try gpa.create(Load);
         errdefer gpa.destroy(j);
@@ -165,13 +222,38 @@ const Load = struct {
     fn currentOwner(j: *Load) ?*gobject.Object {
         const owner = j.owner.get() orelse return null;
         if (j.tv.document) |doc| {
-            if (!doc.dead and std.mem.eql(u8, j.revision, doc.revision[0..doc.len]) and j.tv.server.isLive()) return owner;
+            if (!doc.dead and !doc.retired and doc.dark == j.dark and std.mem.eql(u8, j.revision, doc.revision[0..doc.len]) and j.tv.server.isLive()) return owner;
         }
         owner.unref();
         return null;
     }
 
     fn request(j: *Load) void {
+        if (j.previous) |previous| {
+            return j.send(.{ .kind = "image", .source = j.source, .revision = j.revision, .if_generation = &previous }, checked);
+        }
+        j.nextChunk();
+    }
+
+    fn checked(j: *Load, result: control.Result) void {
+        // Older plugins reject the optional field. Compare their first chunk
+        // instead, still under the same revision, timer and concurrency limit.
+        if (result == .err and j.cancel.isCancelled() == 0) return j.nextChunk();
+        j.received(result);
+    }
+
+    fn nextChunk(j: *Load) void {
+        j.send(.{
+            .kind = @tagName(j.kind),
+            .source = j.source,
+            .dark = j.dark,
+            .offset = j.offset,
+            .revision = j.revision,
+            .generation = @as([]const u8, if (j.offset == 0) "" else &j.generation),
+        }, received);
+    }
+
+    fn send(j: *Load, args: anytype, comptime callback: fn (*Load, control.Result) void) void {
         const owner = j.currentOwner() orelse return j.finish();
         defer owner.unref();
         const tv = j.tv;
@@ -180,25 +262,33 @@ const Load = struct {
             .session_id = tv.session_id,
             .block_id = tv.block_id,
             .method = "asset",
-            .args = .{
-                .kind = @tagName(j.kind),
-                .source = j.source,
-                .dark = j.dark,
-                .offset = j.offset,
-                .revision = j.revision,
-                .generation = @as([]const u8, if (j.offset == 0) "" else &j.generation),
-            },
-        }, control.Callback.of(Load, j, received));
+            .args = args,
+        }, control.Callback.of(Load, j, callback));
     }
 
     fn received(j: *Load, result: control.Result) void {
-        if (j.cancel.isCancelled() != 0 or result != .ok) return j.finish();
+        if (j.cancel.isCancelled() != 0) return j.finish();
+        if (result == .err) {
+            // Typing can supersede the page before its first asset request.
+            // Keep its existing picture until the next poll, not on file errors.
+            j.unchanged = j.previous != null and j.offset == 0 and std.mem.eql(u8, result.err.message, "Document changed while loading this asset");
+            return j.finish();
+        }
         const mime = std.meta.stringToEnum(Mime, json.str(result.ok, "mime") orelse return j.finish()) orelse return j.finish();
         const total = json.int(result.ok, "total") orelse return j.finish();
         const b64 = json.str(result.ok, "data") orelse return j.finish();
         const generation = json.str(result.ok, "generation") orelse return j.finish();
         if (total <= 0 or total > max_bytes or !pin(&j.generation, generation, j.offset)) return j.finish();
         if (j.offset == 0) {
+            if (j.previous) |previous| {
+                if (std.mem.eql(u8, &previous, generation)) {
+                    j.unchanged = true;
+                    return j.finish();
+                }
+                const box = j.box.?;
+                box.remove(box.as(gtk.Widget).getFirstChild().?);
+                box.as(gtk.Widget).getFirstChild().?.setVisible(1);
+            }
             j.mime = mime;
             j.bytes = gpa.alloc(u8, @intCast(total)) catch return j.finish();
         }
@@ -206,7 +296,7 @@ const Load = struct {
         const n = @min(j.bytes.len - j.offset, chunk);
         if (!unpack(j.bytes[j.offset..][0..n], b64)) return j.finish();
         j.offset += n;
-        if (j.offset < j.bytes.len) return j.request();
+        if (j.offset < j.bytes.len) return j.nextChunk();
 
         // Never pin a GTK widget from the worker. It sees only the completed
         // byte buffer, type, cancellable and its own output texture.
@@ -236,10 +326,11 @@ const Load = struct {
         }
         const box = j.box orelse return;
         gobject.signalHandlerDisconnect(box.as(gobject.Object), j.destroy_id);
-        if (j.cancel.isCancelled() == 0) if (j.texture) |texture| {
-            if (j.currentOwner()) |owner| {
-                defer owner.unref();
-                if (reserve(texture)) return display(box, j.kind, texture);
+        if (j.cancel.isCancelled() == 0) if (j.currentOwner()) |owner| {
+            defer owner.unref();
+            if (j.unchanged) return;
+            if (j.texture) |texture| {
+                if (reserve(texture)) return display(box, j.kind, texture, j.source, j.generation);
             }
         };
         _ = unavailable(box);
@@ -359,7 +450,7 @@ pub fn limitWidth(widget_: *gtk.Widget, width: u16) void {
     widget_.as(gobject.Object).setData(width_key, @ptrFromInt(width));
 }
 
-fn display(box: *gtk.Box, kind: Kind, texture: *gdk.Texture) void {
+fn display(box: *gtk.Box, kind: Kind, texture: *gdk.Texture, source: []const u8, generation: [64]u8) void {
     const root = box.as(gtk.Widget);
     const label = gobject.ext.cast(gtk.Label, root.getLastChild().?).?;
     const picture = gtk.Picture.newForPaintable(texture.as(gdk.Paintable));
@@ -374,17 +465,27 @@ fn display(box: *gtk.Box, kind: Kind, texture: *gdk.Texture) void {
     button.as(gtk.Widget).setSizeRequest(44, 44);
     _ = gtk.Button.signals.clicked.connect(button, *gtk.Picture, &enlarge, picture, .{});
     if (kind == .math) button.as(gtk.Widget).addCssClass("md-math");
-    button.as(gobject.Object).setData(width_key, root.as(gobject.Object).getData(width_key));
     button.as(gtk.Widget).setHalign(.center);
     button.as(gtk.Widget).setLayoutManager(gtk.CustomLayout.new(&mode, &measure, &allocate).as(gtk.LayoutManager));
-    while (root.getFirstChild()) |child| box.remove(child);
-    box.append(button.as(gtk.Widget));
+    root.getFirstChild().?.setVisible(0);
+    label.as(gtk.Widget).setVisible(0);
+    box.prepend(button.as(gtk.Widget));
+    const a = gpa.create(Asset) catch return;
+    a.* = .{ .texture = texture, .kind = kind, .generation = generation, .source = gpa.dupe(u8, source) catch return gpa.destroy(a) };
+    button.as(gobject.Object).setDataFull(cache_key, a, &Asset.free);
 }
 
 // A vertical viewport gives a shrinkable GtkPicture its minimum height (zero).
 // Request the height that fits the column instead, even during a pane resize.
 fn mode(_: *gtk.Widget) callconv(.c) gtk.SizeRequestMode {
     return .height_for_width;
+}
+
+fn naturalWidth(button: *gtk.Widget, w: c_int, h: c_int) c_int {
+    // The host sets a 20 px em. Equations were rasterized at double density.
+    const limit: c_int = @intCast(@intFromPtr((button.getParent() orelse return w).as(gobject.Object).getData(width_key)));
+    const natural = if (button.hasCssClass("md-math") != 0) @divTrunc(w * @import("zoom.zig").percent(button), 200) else w;
+    return @max(1, @min(@divTrunc(460 * w, h), natural, if (limit > 0) limit else w));
 }
 
 fn measure(button: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int, nat: *c_int, mb: *c_int, nb: *c_int) callconv(.c) void {
@@ -396,10 +497,7 @@ fn measure(button: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int,
     const image = pic.getPaintable() orelse return;
     const w = image.getIntrinsicWidth();
     const h = image.getIntrinsicHeight();
-    // The host sets a 20 px em. Equations were rasterized at double density.
-    const limit: c_int = @intCast(@intFromPtr(button.as(gobject.Object).getData(width_key)));
-    const natural = if (button.hasCssClass("md-math") != 0) @divTrunc(w, 2) else w;
-    const width = @max(1, @min(@divTrunc(460 * w, h), natural, if (limit > 0) limit else w));
+    const width = naturalWidth(button, w, h);
     if (axis == .horizontal) {
         nat.* = width;
     } else {
@@ -410,7 +508,11 @@ fn measure(button: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int,
 }
 
 fn allocate(button: *gtk.Widget, width: c_int, height: c_int, baseline: c_int) callconv(.c) void {
-    if (button.getFirstChild()) |child| child.allocate(width, height, baseline, null);
+    const child = button.getFirstChild() orelse return;
+    const image = gobject.ext.cast(gtk.Picture, child).?.getPaintable() orelse return;
+    // The button's minimum hit target must not stretch a small equation.
+    const w = @min(width, naturalWidth(button, image.getIntrinsicWidth(), image.getIntrinsicHeight()));
+    child.sizeAllocate(&.{ .f_x = @divTrunc(width - w, 2), .f_y = 0, .f_width = w, .f_height = height }, baseline);
 }
 
 fn enlarge(button: *gtk.Button, original: *gtk.Picture) callconv(.c) void {
@@ -472,7 +574,7 @@ test "Markdown GTK integration: README icon uses bounded width without wrapper l
     defer cancel.unref();
     const texture = svg("<svg xmlns='http://www.w3.org/2000/svg' width='256' height='128'/>", cancel).?;
     defer texture.as(gobject.Object).unref();
-    display(gobject.ext.cast(gtk.Box, root).?, .image, texture);
+    display(gobject.ext.cast(gtk.Box, root).?, .image, texture, "data/icons/dev.renux.png", @splat('0'));
     const button = root.getFirstChild().?;
     const picture = gobject.ext.cast(gtk.Picture, button.getFirstChild().?).?;
     try std.testing.expectEqualStrings("Renux icon", std.mem.span(picture.getAlternativeText().?));
@@ -484,6 +586,47 @@ test "Markdown GTK integration: README icon uses bounded width without wrapper l
         try std.testing.expect(pic.getWidth() > 0 and pic.getWidth() <= width);
         if (width > 128) try std.testing.expectEqual(128, pic.getWidth());
         try std.testing.expectEqual(@divTrunc(pic.getWidth(), 2), pic.getHeight());
+    }
+}
+
+test "Markdown live revisions reuse the equation texture and zoom it with the document" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    adw.init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const root = gtk.Box.new(.vertical, 0);
+    const page = root.as(gtk.Widget);
+    page.addCssClass("renux-document");
+    window.setChild(page);
+    const cancel = gio.Cancellable.new();
+    defer cancel.unref();
+    const texture = svg("<svg xmlns='http://www.w3.org/2000/svg' width='12' height='18'/>", cancel).?;
+    defer texture.as(gobject.Object).unref();
+    var cache: Cache = .{};
+    var tv: TermView = undefined;
+    tv.document = null; // No host: a cache miss can only show the fallback.
+    const old = widget(&tv, &cache, "math", "x", "");
+    root.append(old);
+    display(gobject.ext.cast(gtk.Box, old).?, .math, texture, "x", @splat('0'));
+    cache.collect(page);
+    try std.testing.expect(cache.find(.mermaid, "x") == null);
+    try std.testing.expect(cache.find(.math, "y") == null);
+    const replacement = widget(&tv, &cache, "math", "x", "");
+    root.remove(old);
+    root.append(replacement);
+    const button = replacement.getFirstChild().?;
+    const pic = gobject.ext.cast(gtk.Picture, button.getFirstChild().?) orelse return error.MissingImage;
+    try std.testing.expect(pic.getPaintable().? == texture.as(gdk.Paintable));
+    const zoom = @import("zoom.zig");
+    const ctrl = @import("../../terminal/keys.zig").ctrl;
+    for ([_]c_int{ 12, 24, 12 }) |expected| {
+        if (expected == 24) {
+            for (0..10) |_| try std.testing.expect(zoom.key(page, '+', ctrl));
+        } else try std.testing.expect(zoom.key(page, '0', ctrl));
+        var height: c_int = undefined;
+        page.measure(.vertical, 500, &height, null, null, null);
+        page.allocate(500, height, -1, null);
+        try std.testing.expectEqual(expected, pic.as(gtk.Widget).getWidth());
     }
 }
 

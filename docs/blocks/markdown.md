@@ -35,7 +35,7 @@ cd /absolute/path/to/renux/scripts/rex_blocks
 npm ci --ignore-scripts --no-audit --no-fund
 ```
 
-Keep `markdown/render.mjs`, `package.json`, `package-lock.json`, `node_modules` and the Python modules together. The helper renders supported TeX (MathJax) and fenced `mermaid` (flowchart, state, sequence, class, ER) to static SVG. It uses a restricted, time-limited Node subprocess, not a browser. Missing dependencies or unsupported diagrams fall back to source. Not all Mermaid dialects or LaTeX packages are supported. Math and images may occupy their own row; headings, links and table cells can retain text instead. The native reader budgets 32 media widgets and 32 syntax-highlighted fences per document and can fall back to selectable source for very complex input.
+Keep `markdown/render.mjs`, `package.json`, `package-lock.json`, `node_modules` and the Python modules together. The helper renders supported TeX (MathJax) and fenced `mermaid` (flowchart, state, sequence, class, ER) to static SVG. It uses a restricted, time-limited Node subprocess, not a browser. Missing dependencies or unsupported diagrams fall back to source. Not all Mermaid dialects or LaTeX packages are supported. Inline math stays in the sentence as selectable text, with common symbols and numeric scripts formatted locally. Unsupported inline TeX stays readable as source. Use display math for full MathJax rendering. The native reader budgets 32 media widgets and 32 syntax-highlighted fences per document. Long lists use compact rows; if a document exceeds the rendering limits, the reader shows a warning and selectable source.
 
 ## Reviewing a document
 

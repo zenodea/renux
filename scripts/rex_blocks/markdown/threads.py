@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 import fcntl
 import hashlib
-import html
 import json
 import os
 import re
@@ -64,70 +63,13 @@ def _flat(text):
     return ' '.join(text.split())
 
 
-def _inline(style, part):
-    if style == '33':  # Inline code is literal, including markup and entities.
-        return part
-    part = re.sub(r'</?(?:kbd|sub|sup|mark)>', '', part, flags=re.I)
-    return html.unescape(re.sub(r'<br\s*/?>', ' ', part, flags=re.I))
-
-
 def _visible(text):
     for _, level, line in document._lines(text):
         if level is not None:
             if not level:
                 line = re.sub(r'^ *(?:> *)*(?:(?:[-+*]|\d{1,9}[.)]) +(?:\[[ xX]\] +)?)?', '', line)
-            # The terminal span parser consumes the outer ** as two singles on nested emphasis.
-            if '`' not in line:
-                if '**' in line:
-                    line = re.sub(r'\*\*([^*]*)\*([^*]+)\*([^*]*)\*\*', r'**\1\2\3**', line)
-                if '__' in line:
-                    line = re.sub(r'\b__([^_]*)_([^_]+)_([^_]*)__\b', r'__\1\2\3__', line)
-            line = ''.join(_inline(style, part) for style, part in document._spans(line))
+            line = document._title(line)
         yield level, line
-
-
-_NOTE_ID = r'\[\^([a-zA-Z0-9_.-]{1,64})\]'
-_DEFINITION = re.compile(r' {0,3}' + _NOTE_ID + r':(.*)')
-_REFERENCE = re.compile(r'`[^`]*`|(?<!\\)' + _NOTE_ID + r'(?![:(])')
-
-
-def _footnotes(source):
-    # Mirror md_sections: references are numbered by first use, definitions move to Footnotes.
-    if '[^' not in source:
-        return source
-    lines = source.splitlines()
-    notes, numbers, prose = {}, {}, []
-    for n, level, _ in document._lines(source):
-        if level is None:
-            continue
-        match = _DEFINITION.match(lines[n - 1])
-        if not match or match[1] in notes:
-            prose.append(n - 1)
-            continue
-        if len(notes) == 96:
-            return source
-        body = [match[2].strip()]
-        lines[n - 1] = ''
-        for i in range(n, len(lines)):
-            line = lines[i]
-            if line.strip() and not line.startswith(('    ', '\t')):
-                break
-            body.append(line[1:] if line.startswith('\t') else line[4:])
-            lines[i] = ''
-        notes[match[1]] = '\n'.join(body).rstrip()
-    if not notes:
-        return source
-
-    def reference(match):
-        if match[1] not in notes:
-            return match[0]
-        number = numbers.setdefault(match[1], len(numbers) + 1)
-        return f'[{number}]'
-
-    for i in prose:
-        lines[i] = _REFERENCE.sub(reference, lines[i])
-    ordered = '\n\n'.join(notes[key] for key in numbers | notes)
-    return '\n'.join(lines) + '\n\n### Footnotes\n\n' + ordered
 
 
 def _sections(source):
@@ -136,7 +78,7 @@ def _sections(source):
     lines, ranges = [], {'': []}
     length = 0
     current = None
-    for level, line in _visible(_footnotes(source)):
+    for level, line in _visible(document._prepare(source)):
         line = _flat(line)
         if not line:
             continue

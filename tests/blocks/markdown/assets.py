@@ -64,6 +64,22 @@ async def test(root):
                 str(image), '%2fetc/image.png', '%2e%2e/../outside.png', 'file:///image.png', 'x%00.png', '%ff.png']:
         await reject(request('image', bad))
 
+    # Revisions that change only prose must not retransmit a large project image.
+    image.write_bytes(png + bytes(1_600_000 - len(png)))
+    first = await request('image', name)
+    probe = dict(if_generation=first['generation'])
+    assert await request('image', name, **probe) == dict(first, data='')
+    other.write_bytes(png + b'b' * (1_600_000 - len(png)))
+    other.replace(image)
+    changed = await request('image', name, **probe)
+    assert changed['generation'] != first['generation'] and changed == await request('image', name)
+    await reject(request('image', name, **probe, offset=96 * 1024))
+    await reject(request('image', name, **probe, generation=first['generation']))
+    await reject(request('image', name, if_generation=None))
+    await reject(request('math', 'x', **probe))
+    image.unlink()
+    await reject(request('image', name, **probe))
+
     icon = docs / 'icon.svg'
     icon.write_text('<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="#222"/></svg>')
     local = await request('image', 'icon.svg')

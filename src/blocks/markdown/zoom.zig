@@ -29,6 +29,27 @@ fn installCss(display: *gdk.Display) void {
     obj.setData("renux-md-zoom-css", css);
 }
 
+fn level(root: *gtk.Widget) usize {
+    for (levels.names, 0..) |name, i| {
+        if (root.hasCssClass(name) != 0) return i;
+    }
+    return normal;
+}
+
+pub fn percent(child: *gtk.Widget) c_int {
+    var parent = child.getParent();
+    while (parent) |w| : (parent = w.getParent()) {
+        if (w.hasCssClass("renux-document") != 0) return @intCast(80 + level(w) * 10);
+    }
+    return 100;
+}
+
+fn resizeMath(w: *gtk.Widget) void {
+    if (w.hasCssClass("md-math") != 0) return w.queueResize();
+    var child = w.getFirstChild();
+    while (child) |c| : (child = c.getNextSibling()) resizeMath(c);
+}
+
 pub fn key(root: *gtk.Widget, k: c_uint, mods: u4) bool {
     if (mods & ~@as(u4, keys.shift) != keys.ctrl) return false;
     const action: enum { increase, decrease, reset } = switch (k) {
@@ -37,9 +58,7 @@ pub fn key(root: *gtk.Widget, k: c_uint, mods: u4) bool {
         '0', gdk.KEY_KP_0 => .reset,
         else => return false,
     };
-    const old: usize = for (levels.names, 0..) |name, i| {
-        if (root.hasCssClass(name) != 0) break i;
-    } else normal;
+    const old = level(root);
     const next = switch (action) {
         .increase => @min(old + 1, levels.names.len - 1),
         .decrease => old -| 1,
@@ -52,6 +71,7 @@ pub fn key(root: *gtk.Widget, k: c_uint, mods: u4) bool {
         installCss(root.getDisplay());
         root.addCssClass(levels.names[next]);
     }
+    resizeMath(root);
     return true;
 }
 

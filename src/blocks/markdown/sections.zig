@@ -12,12 +12,17 @@ const max_bytes = 128 * 1024;
 const max_depth = 12;
 const whitespace = " \t\r\n";
 
-pub fn render(text: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widget {
-    if (text.len > max_bytes or !std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null)
-        return markdown.renderWith(text, hooks);
+pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widget {
+    if (input.len > max_bytes or !std.unicode.utf8ValidateSlice(input) or std.mem.findScalar(u8, input, 0) != null)
+        return markdown.renderWith(input, hooks);
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const plan = prepare(arena.allocator(), text) catch return markdown.renderWith(text, hooks);
+    const text = withoutComments(arena.allocator(), input) catch input;
+    const plan = prepare(arena.allocator(), text) catch |err| {
+        const page = markdown.renderWith(text, hooks);
+        if (err != error.IncompleteSection) markdown.warn(page, "Markdown section limit reached. Showing without sections.");
+        return page;
+    };
     const root = gtk.Box.new(.vertical, 14);
     var frames: [max_depth + 1]Frame = undefined;
     frames[0] = .{ .box = root, .previous = previous };
@@ -37,6 +42,7 @@ pub fn render(text: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widge
         panel.append(source.as(gtk.Widget));
         frame.box.append(panel.as(gtk.Widget));
     }
+    const compact = markdown.compactLists(text);
     var part_hooks = hooks;
     var previous_start: usize = 0;
     for (plan.parts.items) |part| {
@@ -45,7 +51,13 @@ pub fn render(text: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widge
             part_hooks.first_line += std.mem.countScalar(u8, text[previous_start..part.start], '\n');
             previous_start = part.start;
         }
-        if (std.mem.trim(u8, part.text, whitespace).len > 0) frame.box.append(markdown.renderWith(part.text, part_hooks));
+        if (std.mem.trim(u8, part.text, whitespace).len > 0) {
+            const content = markdown.renderPart(part.text, part_hooks, compact);
+            if (frame.box.as(gtk.Widget).getLastChild() != null) {
+                if (content.getFirstChild()) |first| markdown.spaceHeading(first);
+            }
+            frame.box.append(content);
+        }
         switch (part.after) {
             .done => break,
             .close => depth -= 1,
@@ -73,7 +85,7 @@ pub fn render(text: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widge
             n.as(gtk.Widget).setValign(.start);
             n.as(gtk.Widget).setMarginTop(5);
             row.attach(n.as(gtk.Widget), 0, 0, 1, 1);
-            const body = markdown.renderWith(note.body, hooks);
+            const body = markdown.renderPart(note.body, hooks, compact);
             body.setHexpand(1);
             row.attach(body, 1, 0, 1, 1);
             if (note.backlink) |link| {
@@ -225,7 +237,7 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
         return plan;
     }
     const body = try a.dupe(u8, raw);
-    const prose = try Prose.scan(a, body);
+    const prose = try Prose.scan(a, body, .sections);
     var notes = try definitions(a, body, prose);
     var chunk: std.ArrayList(u8) = .empty;
     var depth: usize = 0;
@@ -383,15 +395,42 @@ fn previewText(buf: []u8, body: []const u8) []const u8 {
     return std.mem.trim(u8, buf[0..len], whitespace);
 }
 
+// Remove complete comments before looking for sections or footnotes, including
+// across blank lines. Preserve source line numbers and literal code examples.
+pub fn withoutComments(a: Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.find(u8, text, "<!--") == null) return text;
+    const prose = try Prose.scan(a, text, .comments);
+    var out: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    var i: usize = 0;
+    while (std.mem.findPos(u8, text, i, "<!--")) |start| {
+        i = start + 4;
+        if (!prose[start]) continue;
+        var before = start;
+        while (before > 0 and text[before - 1] == '\\') before -= 1;
+        if ((start - before) % 2 != 0) continue;
+        const end = std.mem.findPos(u8, text, i, "-->") orelse break;
+        try out.appendSlice(a, text[cursor..start]);
+        try out.appendNTimes(a, '\n', std.mem.countScalar(u8, text[start..end], '\n'));
+        cursor = end + 3;
+        i = cursor;
+    }
+    if (cursor == 0) return text;
+    try out.appendSlice(a, text[cursor..]);
+    return out.items;
+}
+
 // Ask the same Markdown parser about literal ranges instead of approximating
 // fences in nested quotes/lists, escaped delimiters, inline code and math.
 const Prose = struct {
     source: []const u8,
     mask: []bool,
     blocks_left: usize = 2048,
+    items_left: usize = markdown.max_items,
     link_depth: usize = 0,
+    mode: enum { sections, comments },
 
-    fn scan(a: Allocator, body: []const u8) ![]bool {
+    fn scan(a: Allocator, body: []const u8, mode: @FieldType(Prose, "mode")) ![]bool {
         const source = try a.dupe(u8, body);
         // Otherwise md4c may consume a one-word note as a link definition.
         for (source, 0..) |*c, i| if (c.* == '[') {
@@ -399,7 +438,7 @@ const Prose = struct {
             const end = i + id.len + 3;
             if (end < source.len and source[end] == ':') c.* = 'x';
         };
-        var p = Prose{ .source = source, .mask = try a.alloc(bool, source.len) };
+        var p = Prose{ .source = source, .mask = try a.alloc(bool, source.len), .mode = mode };
         @memset(p.mask, false);
         const parser: md.MD_PARSER = .{
             .flags = md.MD_FLAG_NOHTML | md.MD_FLAG_LATEXMATHSPANS | md.MD_FLAG_TABLES,
@@ -412,11 +451,12 @@ const Prose = struct {
         if (md.md_parse(source.ptr, @intCast(source.len), &parser, &p) != 0) return error.Markdown;
         return p.mask;
     }
-    fn enterBlock(_: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+    fn enterBlock(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         // Splitting the file must not grant every section a fresh widget budget.
         const p: *Prose = @ptrCast(@alignCast(data.?));
-        if (p.blocks_left == 0) return 1;
-        p.blocks_left -= 1;
+        const left = if (kind == md.MD_BLOCK_LI) &p.items_left else &p.blocks_left;
+        if (left.* == 0) return 1;
+        left.* -= 1;
         return 0;
     }
     fn leaveBlock(_: md.MD_BLOCKTYPE, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
@@ -434,7 +474,7 @@ const Prose = struct {
     }
     fn mark(kind: md.MD_TEXTTYPE, ptr: [*c]const u8, len: md.MD_SIZE, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
-        if (kind != md.MD_TEXT_NORMAL or p.link_depth != 0) return 0;
+        if (kind != md.MD_TEXT_NORMAL or (p.mode == .sections and p.link_depth != 0)) return 0;
         const start = @intFromPtr(ptr) -% @intFromPtr(p.source.ptr);
         if (start > p.mask.len or len > p.mask.len - start) return 0;
         @memset(p.mask[start..][0..len], true);
@@ -490,6 +530,66 @@ test "Markdown sections preserve rules, reject arbitrary attributes and bound ex
     for (0..513) |_| try input.appendSlice(a, "[^x]");
     try input.appendSlice(a, "\n\n[^x]: Text");
     try std.testing.expectError(error.TooManyReferences, prepare(a, input.items));
+}
+
+test "Markdown comments hide entire sections and notes, not literal examples" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input =
+        \\<!-- badges
+        \\<details><summary>Hidden</summary>
+        \\
+        \\[^x]: private
+        \\</details> -->
+        \\visible<!-- inline -->!
+        \\`<!-- literal -->` and \<!-- escaped -->
+        \\```html
+        \\<!-- example -->
+        \\```
+    ;
+    const text = try withoutComments(a, input);
+    try std.testing.expectEqualStrings("\n\n\n\n\nvisible!\n`<!-- literal -->` and \\<!-- escaped -->\n```html\n<!-- example -->\n```", text);
+    const plan = try prepare(a, text);
+    try std.testing.expectEqual(1, plan.parts.items.len);
+    try std.testing.expectEqual(0, plan.notes.items.len);
+}
+
+test "Markdown GTK sections: long changelog keeps headings, inline styles and source jumps" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    @import("adw").init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    var input: std.ArrayList(u8) = .empty;
+    const a = std.testing.allocator;
+    defer input.deinit(a);
+    try input.appendSlice(a, "<details><summary>Older</summary>old</details>\n## Changes\n");
+    for (0..2100) |i| try input.print(a, "- **Added** `feature {d}`\n", .{i});
+    try input.appendSlice(a, "\n### Done");
+    var jump: @import("hooks.zig").SourceJump = .{ .line = 2102 };
+    const page = render(input.items, .{ .jump = &jump }, null);
+    window.setChild(page);
+    const title = heading(page, "Changes") orelse return error.MissingHeading;
+    try std.testing.expectEqual(14, title.getMarginTop());
+    try std.testing.expect(heading(page, "Done") != null);
+    const row = jump.label orelse return error.MissingRow;
+    try std.testing.expectEqualStrings("Added feature 2099", std.mem.span(row.getText())[jump.byte..]);
+    try std.testing.expect(std.mem.find(u8, std.mem.span(row.getLabel()), "<b>Added</b>") != null);
+    const list = title.getNextSibling().?;
+    var next = list.getFirstChild();
+    var labels: usize = 0;
+    while (next) |child| : (next = child.getNextSibling()) labels += 1;
+    try std.testing.expect(labels > 1 and labels < 64);
+    var height: c_int = 0;
+    page.measure(.vertical, 540, &height, null, null, null);
+    try std.testing.expect(height > 2100);
+
+    input.clearRetainingCapacity();
+    for (0..markdown.max_items + 1) |_| try input.appendSlice(a, "- item\n");
+    const over = markdown.render(input.items);
+    window.setChild(over);
+    try std.testing.expect(over.getFirstChild().?.hasCssClass("warning") != 0);
+    try std.testing.expect(over.getLastChild().?.hasCssClass("monospace") != 0);
 }
 
 test "Markdown source links map through markup, repeated lines, sections and code" {

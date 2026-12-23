@@ -47,7 +47,8 @@ def creators():
                 ('kind', 'source'), kind={'type': 'string', 'enum': ['image', 'math', 'mermaid']},
                 source={'type': 'string', 'maxLength': 16384}, dark={'type': 'boolean'},
                 offset={'type': 'integer', 'minimum': 0}, revision={'type': 'string', 'maxLength': 128},
-                generation={'type': 'string', 'maxLength': 64}), follow=document._method(
+                generation={'type': 'string', 'maxLength': 64},
+                if_generation={'type': 'string', 'maxLength': 64}), follow=document._method(
                 'Preview the active Markdown buffer of a same-session Nvim block, including unsaved changes. Open/render stops following.',
                 ('block_id',), block_id={'type': 'string', 'minLength': 1}))
         yield {

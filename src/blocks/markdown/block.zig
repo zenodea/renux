@@ -16,6 +16,7 @@ const passages = @import("passages.zig");
 const scrolling = @import("scroll.zig");
 const caret = @import("caret.zig");
 const flash = @import("flash.zig");
+const assets = @import("media.zig");
 pub var theme_generation: usize = 0;
 const gpa = std.heap.c_allocator;
 
@@ -92,6 +93,7 @@ pub const Document = struct {
     fragment: ?[]u8 = null,
     theme: usize = 0,
     dark: bool = false,
+    media_cache: assets.Cache = .{},
     wait_frames: u8 = 0,
 
     fn focus(_: *gtk.GestureClick, _: c_int, x: f64, y: f64, d: *Document) callconv(.c) void {
@@ -180,7 +182,7 @@ pub const Document = struct {
 
     fn media(ctx: ?*anyopaque, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
         const d: *Document = @ptrCast(@alignCast(ctx.?));
-        return @import("media.zig").widget(d.term, kind, source, alt);
+        return assets.widget(d.term, &d.media_cache, kind, source, alt);
     }
 
     fn link(ctx: ?*anyopaque, href: []const u8) void {
@@ -246,6 +248,15 @@ pub const Document = struct {
         d.fetch();
     }
 
+    fn navigationTarget(content: *gtk.Widget, same_revision: bool, heading: ?[]const u8) ?*gtk.Widget {
+        // A theme refresh re-fetches the same revision. A repeat goto gets a new one.
+        if (same_revision) return null;
+        const title = heading orelse return null;
+        // A literal leading # in a displayed title is not a fragment link.
+        if (std.mem.startsWith(u8, title, "#")) return @import("renderer.zig").heading(content, title);
+        return markdown.heading(content, title);
+    }
+
     fn received(d: *Document, result: control.Result) void {
         if (d.dead) return gpa.destroy(d);
         d.pending = false;
@@ -253,6 +264,7 @@ pub const Document = struct {
         const revision = json.str(result.ok, "revision") orelse return;
         const text = json.str(result.ok, "markdown") orelse return;
         if (revision.len > d.revision.len or text.len > 128 * 1024) return;
+        const same_revision = std.mem.eql(u8, d.revision[0..d.len], revision);
         @memcpy(d.revision[0..revision.len], revision);
         d.len = revision.len;
         const path = json.str(result.ok, "path") orelse "";
@@ -263,9 +275,13 @@ pub const Document = struct {
             if (focused == null or focused.?.isAncestor(d.path.as(gtk.Widget)) == 0) d.path.as(gtk.Editable).setText(z.ptr);
         } else |_| {}
         const same_file = std.mem.eql(u8, path, d.review.path);
+        const dark = adw.StyleManager.getDefault().getDark() != 0;
+        if (same_file and d.theme == theme_generation and d.dark == dark) {
+            if (d.clamp.getChild()) |page| d.media_cache.collect(page);
+        }
         d.theme = theme_generation;
-        d.dark = adw.StyleManager.getDefault().getDark() != 0;
-        var images: usize = 32;
+        d.dark = dark;
+        var images: usize = assets.max_images;
         var highlights: usize = 32;
         var source: @import("hooks.zig").SourceJump = .{ .line = 0 };
         if (d.term.server.blockInfo(d.term.block_id)) |info| {
@@ -273,6 +289,7 @@ pub const Document = struct {
             info.markdown_line = null;
         }
         const content = markdown.render(text, .{ .ctx = d, .link = link, .media = media, .media_left = &images, .syntax_left = &highlights, .jump = if (source.line > 0) &source else null }, if (same_file) d.clamp.getChild() else null);
+        d.media_cache = .{};
         content.setMarginStart(24);
         content.setMarginEnd(24);
         content.setMarginTop(20);
@@ -292,7 +309,7 @@ pub const Document = struct {
             d.jump = markdown.heading(content, frag);
             gpa.free(frag);
             d.fragment = null;
-        } else d.jump = if (json.str(result.ok, "heading")) |title| markdown.heading(content, title) else null;
+        } else d.jump = navigationTarget(content, same_revision, json.str(result.ok, "heading"));
         // A selected label can still own keyboard focus. Release it before
         // replacing the tree so GTK never tries to restore a detached child.
         var refocus_editor = false;
@@ -530,3 +547,25 @@ pub const Document = struct {
         return true;
     }
 };
+
+test "Markdown theme refresh preserves scroll but a repeat goto finds the displayed heading" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    adw.init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const page = markdown.render(
+        \\---
+        \\title: Sample
+        \\---
+        \\# Fish &amp; chips
+        \\## Use \*[^a]
+        \\## \# Literal
+        \\[^a]: A note.
+    , .{}, null);
+    window.setChild(page);
+    try std.testing.expect(markdown.heading(page, "title: Sample") == null);
+    for ([_][]const u8{ "Fish & chips", "Use *[1]", "# Literal" }) |title| {
+        try std.testing.expect(Document.navigationTarget(page, true, title) == null);
+        try std.testing.expect(Document.navigationTarget(page, false, title) != null);
+    }
+}

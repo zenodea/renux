@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
-from markdown import threads
+from markdown import document, threads
 
 
 class CommentTests(unittest.TestCase):
@@ -104,6 +104,28 @@ class CommentTests(unittest.TestCase):
         self.assertEqual([c['detached'] for c in result['comments']], [False] * 4 + [True] * 3)
         self.doc.update(revision='two', markdown='# Other\nBody[1] and more[2].\nFirst definition.')
         self.assertTrue(all(c['detached'] for c in self.call()['comments']))
+
+    def test_outline_and_comment_context_use_the_displayed_title(self):
+        self.doc['markdown'] = ('\ufeff---\r\n# Not a heading\r\ntitle: Preview\r\n...\r\n'
+                                'First[^b].\n\n# \\# \\*Literal\\* &#x26; `&amp;`[^a]\n\n'
+                                'Body\n\n[^a]: Second\n[^b]: First\n')
+        title = '# *Literal* & &amp;[2]'
+        self.assertEqual(list(document._headings(self.doc['markdown'])), [dict(heading=title, level=1, line=7)])
+        result = self.call('comment', quote='Body', text='Keep', context=title)
+        self.assertFalse(result['comments'][0]['detached'])
+        self.assertEqual(list(document._headings('---\nOrdinary text\n---\n')),
+                         [dict(heading='Ordinary text', level=2, line=2)])
+
+    def test_inline_math_wrappers_and_comments(self):
+        self.doc['markdown'] = ('<!--\n# Hidden\n-->\n# Area $x^2$\n\nVisible text.\n\n'
+                                '# <span class="badge"><a href="#area">Value</a></span><!-- hidden -->\n'
+                                '**$\\pi x_{12} < y^{-3}$** and `$x^2$`\n\n'
+                                '# `<!-- literal -->` and `<span>`\n```html\n<!-- example -->\n```')
+        self.assertEqual([(h['heading'], h['line']) for h in document._headings(self.doc['markdown'])],
+                         [('Area x²', 4), ('Value', 8), ('<!-- literal --> and <span>', 11)])
+        notes = [dict(quote=q, context=h, text='Note') for h, q in [
+            ('Area x²', 'Visible text.'), ('Value', 'π x₁₂ < y⁻³ and $x^2$'), ('', '<!-- example -->')]]
+        self.assertFalse(any(c['detached'] for c in self.call('publish', notes=notes)['comments']))
 
     def test_reanchor_only_unique_rendered_passages(self):
         raw = dict(self.note, quote='See **the** [guide](https://example.test).\nNext step.')
