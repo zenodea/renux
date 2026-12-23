@@ -43,6 +43,7 @@ pub const Editor = struct {
     root: *gtk.Widget,
     paint: Paint = .{},
     model: Model = Model.init(gpa),
+    replacement: ?Model = null,
     chrome: Chrome = Chrome.init(gpa),
     title: []const u8 = "",
     client: [16]u8 = undefined,
@@ -90,6 +91,13 @@ pub const Editor = struct {
         w.queueDraw();
     }
 
+    pub fn pageMessages(e: *Editor, delta: i32) bool {
+        if (e.chrome.page_size == 0 or !e.model.flushed or !e.visible()) return false;
+        e.chrome.page(&e.model, delta) catch return false;
+        e.paint.changed();
+        return true;
+    }
+
     pub fn zoom(e: *Editor, delta: f64) void {
         if (e.paint.zoom(if (delta == 0) 0 else if (delta > 0) 1 else -1)) {
             e.refit();
@@ -107,7 +115,9 @@ pub const Editor = struct {
     }
 
     fn unmapped(_: *gtk.Widget, e: *Editor) callconv(.c) void {
-        if (!e.retired) e.stop(false);
+        // Detach so a terminal client gets its prompts back. Keep the last frame
+        // and PTY dimensions for remapping instead of flashing the fallback TUI.
+        if (!e.retired) e.suspendView(false);
     }
 
     pub fn toggle(e: *Editor) void {
@@ -125,9 +135,19 @@ pub const Editor = struct {
         }
     }
 
-    fn stop(e: *Editor, switch_block: bool) void {
+    fn resetInput(e: *Editor) void {
         scrolling.stopCoast(e);
         e.wheel = .{ 0, 0 };
+        e.count = 0;
+        e.button = null;
+        e.hover = null;
+        e.paint.selection = null;
+    }
+
+    fn suspendView(e: *Editor, switch_block: bool) void {
+        e.resetInput();
+        if (e.replacement) |*model| model.deinit();
+        e.replacement = null;
         if (e.timer != 0) _ = glib.Source.remove(e.timer);
         e.timer = 0;
         if (e.requested or switch_block) {
@@ -143,9 +163,10 @@ pub const Editor = struct {
         e.poll_ms = 1;
         e.stale = e.pending;
         e.seq = 0;
-        e.count = 0;
-        e.button = null;
-        e.hover = null;
+    }
+
+    fn stop(e: *Editor, switch_block: bool) void {
+        e.suspendView(switch_block);
         if (e.title.len != 0) {
             gpa.free(e.title);
             e.title = "";
@@ -196,7 +217,10 @@ pub const Editor = struct {
 
     fn fetch(e: *Editor) void {
         e.urgent = false;
-        const c = e.term.server.control orelse return e.schedule(500);
+        const c = e.term.server.control orelse {
+            if (e.seq == 0 and e.visible()) e.stop(false);
+            return e.schedule(500);
+        };
         const w = e.term.widget();
         const fit = e.size(w.getWidth(), w.getHeight());
         if (fit.cols < 2 or fit.rows < 2) return e.schedule(100);
@@ -254,7 +278,15 @@ pub const Editor = struct {
             e.stale = false;
             return e.schedule(1);
         }
-        if (result == .err) return e.failed("Nvim is using the terminal. Check the host plugin and Python msgpack, then toggle the graphical view to retry.");
+        if (result == .err) {
+            // Give an established view one quick reconnect before showing the TUI.
+            if (e.visible() and e.failures == 0) {
+                e.failures = 1;
+                e.suspendView(false);
+                return e.schedule(50);
+            }
+            return e.failed("Could not connect to the graphical Nvim view. Using the terminal. Toggle the graphical view to retry.");
+        }
         if (json.boolean(result.ok, "terminal") orelse false) {
             e.requested = false;
             e.terminal_only = true;
@@ -269,25 +301,34 @@ pub const Editor = struct {
         const invalid = "Nvim returned an invalid redraw. Switched to the terminal.";
         const seq = json.int(result.ok, "seq") orelse return e.failed(invalid);
         if (seq == 1) {
-            e.model.deinit();
-            e.model = Model.init(gpa);
-            e.model.font_changed = true;
+            // A fresh attachment's initial grid can span several replies. Don't
+            // replace the displayed model until we have its first complete frame.
+            e.resetInput();
+            if (e.replacement) |*model| model.deinit();
+            e.replacement = Model.init(gpa);
+            e.replacement.?.font_changed = true;
             e.chrome.deinit();
             e.chrome = Chrome.init(gpa);
             // With a composed grid Neovim already drew tabs, messages and the
             // command line. Don't overlay them or reserve a second footer.
             if (json.boolean(result.ok, "composed") orelse false) e.chrome.bottom_rows = 0;
-            e.count = 0;
         } else if (seq <= 1 or seq - 1 != e.seq) return e.failed(invalid);
         e.seq = seq;
+        e.paint.popup_info = json.boolean(result.ok, "popup_info") orelse true;
         const redraw = json.get(result.ok, "redraw") orelse return e.failed(invalid);
         if (redraw != .array) return e.failed(invalid);
         const changed = redraw.array.items.len != 0;
         var partial = false;
         if (changed) {
-            const flush = e.model.apply(redraw) catch return e.failed(invalid);
-            if (e.chrome.bottom_rows != 0) e.chrome.apply(redraw, &e.model, flush) catch return e.failed(invalid);
-            if (flush and e.model.grid(1) != null) {
+            const model = if (e.replacement) |*fresh| fresh else &e.model;
+            const flush = model.apply(redraw) catch return e.failed(invalid);
+            if (e.chrome.bottom_rows != 0) e.chrome.apply(redraw, model, flush) catch return e.failed(invalid);
+            if (flush and model.grid(1) != null) {
+                if (e.replacement) |fresh| {
+                    e.model.deinit();
+                    e.model = fresh;
+                    e.replacement = null;
+                }
                 if (!e.visible() or e.paint.top_rows != e.chrome.top_rows or e.model.font_changed) {
                     if (e.model.font_changed) {
                         e.paint.fontChanged();
@@ -318,7 +359,7 @@ pub const Editor = struct {
 
     /// Copy from Neovim's Visual region, not a stale selection in the covered terminal.
     pub fn copySelection(e: *Editor) void {
-        if (e.retired or e.copying) return;
+        if (e.retired or input.copyLocal(e, false) or e.copying) return;
         const c = e.term.server.control orelse return;
         Server.clipboardChanged();
         e.copy_generation = Server.clipboardGeneration();

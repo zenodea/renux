@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
         'rex.bind("ctrl+shift+p", "client.palette.toggle")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text(
-        '[renux]\npadding-x=10\npadding-y=1\ncursor-style=bar\ncursor-width=4\ncursor-blink=false\n')
+        '[renux]\npadding-x=10\npadding-y=1\ncursor-style=bar\ncursor-width=4\ncursor-blink=false\ncopy-on-select=false\n')
     Path('.config/nvim').mkdir(parents=True)
     Path('.config/nvim/init.lua').write_text('''
 vim.o.mouse = 'a'
@@ -151,6 +151,7 @@ end})
             wait('resize', lambda: gui()['width'] != ui['width'])
 
             # Trigger a fresh redraw and verify actual Xvfb pixels, not only editor state.
+            query("execute('set mouse=')")
             key('F6')
 
             def painted(bgra):
@@ -171,6 +172,37 @@ end})
                     strip[i+16:i+20] != color for i in range(0, len(strip), 20))
 
             wait('Renux bar cursor', bar_cursor)
+            # With 'mouse' disabled a drag copies the displayed cells locally;
+            # Nvim stays in Normal mode with the cursor on the first line.
+            fake_input(x, X.MotionNotify, x=536, y=80)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.MotionNotify, x=628, y=80)
+            fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            key('Control_L', 'Shift_L', 'c')
+            assert query('[mode(), line(".")]') == ['n', 1]
+            key('i')
+            key('Control_L', 'Shift_L', 'v')
+            wait('local grid copy', lambda: 'click' in query('getline(1)'))
+            key('Escape')
+            key('u')
+            wait('undo local paste', lambda: query('getline(1)') == 'hifirst')
+            query("execute('set mouse=a')")
+
+            # A single lost channel shouldn't expose and resize the fallback TUI.
+            # Wait for the debounced PTY resize too, not just the smaller GUI.
+            size = query('[&lines, &columns]')
+            wait('matching terminal dimensions', lambda: all(
+                [ui['height'], ui['width']] == size for ui in query('nvim_list_uis()')))
+            channel = gui()['chan']
+            query(f'chanclose({channel})')
+
+            def reconnected():
+                assert query('[&lines, &columns]') == size
+                assert painted('916342ff')
+                return (gui() or {}).get('chan', channel) != channel
+
+            wait('reconnect after channel loss', reconnected)
             # A Kitty image travels over the TUI stream, not the GUI's text grid.
             if query("exists('*nvim_ui_send')"):
                 import base64
@@ -223,9 +255,7 @@ end})
             key('g')
             wait('TUI input', lambda: query('line(".")') == 1)
             palette('toggle nvim')
-            channel = wait('GUI reattach', gui)['chan']
-            query(f'chanclose({channel})')
-            wait('reconnect after channel loss', lambda: (gui() or {}).get('chan', channel) != channel)
+            wait('GUI reattach', gui)
             assert query('getline(1)') == 'hifirst' and fixture.read_text().startswith('first\n')
 
             rows = gui()['height']

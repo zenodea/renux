@@ -22,19 +22,24 @@ PROPERTIES = {
 # separate float grids without positions. Closing the channel restores the TUI.
 _GRID = dict(rgb=True, ext_linegrid=True)
 _OPTIONS = dict(_GRID, ext_multigrid=True, ext_popupmenu=True, override=True)
+_WIDGETS = {'ext_cmdline', 'ext_popupmenu', 'ext_tabline', 'ext_wildmenu', 'ext_messages'}
 # With override, Nvim externalizes *all* widgets, even if ext_popupmenu is false.
 # Let Nvim compose the grid when the user's UI owns prompts or menu layout.
-_COMPOSE = '''
+_STATUS = '''
 if vim.v.vim_did_enter == 0 then return 'starting' end
 local ui = package.loaded['vim._core.ui2']
+local noice = package.loaded['noice.ui']
 local compose = (ui and ui.cfg and ui.cfg.enable == true)
+    or (noice and noice._attached == true)
+    or (vim.o.tabline ~= '' and vim.o.showtabline ~= 0)
     or vim.o.pumheight > 0
     or (vim.fn.exists('+pumborder') == 1 and vim.o.pumborder ~= '')
     or (vim.fn.exists('+completeitemalign') == 1 and vim.o.completeitemalign ~= 'abbr,kind,menu')
-return {compose, vim.api.nvim_get_option_info2('guifont', {}).default}
+local n = vim.fn.expand('%:t')
+local title = (n == '' and '[No Name]' or n) .. (vim.bo.modified and ' [+]' or '')
+return {compose, vim.api.nvim_get_option_info2('guifont', {}).default, title,
+    vim.tbl_contains(vim.opt.completeopt:get(), 'popup')}
 '''
-_TITLE = '''local n = vim.fn.expand('%:t')
-return (n == '' and '[No Name]' or n) .. (vim.bo.modified and ' [+]' or '')'''
 # Match the plugin's compact ASCII JSON. Msgpack trees can't contain cycles.
 _encode = json.JSONEncoder(separators=(',', ':'), allow_nan=False, check_circular=False).encode
 _PLACEHOLDER = _encode('\U0010eeee')[1:-1]
@@ -74,47 +79,108 @@ def _handle(code, data):
 
 
 class View:
-    def __init__(self, reader, writer, size, compose=False):
+    def __init__(self, reader, writer, size, compose, probe):
         self.writer, self.size = writer, size
-        self.seq = self.pending = self.next_title = 0
+        self.seq = self.pending = self.next_status = 0
         self.title = None
         self.queue = deque()
         self.timer = None
         self.attached = asyncio.Event()
         self.task = asyncio.create_task(self.receive(reader))
         self.composed = compose
+        self.configured = self.starting = False
+        self.widgets = set()
+        self.probe = probe
+        self.popup_info = True
         self.placeholders = False
+        self.image_rows = {}
         self.default_font = None
-        self.send([0, 3, 'nvim_exec_lua', [_COMPOSE, []]])
+        self.send([0, 3, 'nvim_exec_lua', [_STATUS, []]])
 
     def send(self, message):
         self.writer.write(msgpack.packb(message, use_bin_type=True))
 
+    def images(self, event):
+        # One bit per composed cell. Partial redraws and scrolls can remove just part of an image.
+        rows = self.image_rows
+        for grid, *args in event[1:]:
+            if grid != 1:
+                continue
+            if event[0] == 'grid_clear':
+                rows.clear()
+            elif event[0] == 'grid_line':
+                row, col, cells, *_ = args
+                bits = rows.get(row, 0)
+                for cell in cells:
+                    count = cell[2] if len(cell) > 2 else 1
+                    if not (0 <= row < 500 and 0 <= col <= col + count <= 1000):
+                        raise ValueError
+                    mask = ((1 << count) - 1) << col
+                    bits = bits | mask if cell[0].startswith('\U0010eeee') else bits & ~mask
+                    col += count
+                rows[row] = bits
+            elif event[0] == 'grid_scroll':
+                top, bot, left, right, delta, _ = args
+                if not (0 <= top <= bot <= 500 and 0 <= left <= right <= 1000):
+                    raise ValueError
+                mask = (1 << right) - (1 << left)
+                old = rows.copy()
+                for row in range(top, bot):
+                    source = old.get(row + delta, 0) if top <= row + delta < bot else 0
+                    rows[row] = (old.get(row, 0) & ~mask) | (source & mask)
+
     async def receive(self, reader):
         unpacker = msgpack.Unpacker(ext_hook=_handle, unicode_errors='replace', max_buffer_size=1024 * 1024,
                                     max_array_len=65536, max_map_len=4096)
+        loop = asyncio.get_running_loop()
+        retry_after = loop.time() + .25
         try:
             while data := await reader.read(65536):
                 unpacker.feed(data)
                 for msg in unpacker:
-                    if msg[:2] == [1, 3]:
+                    if msg[:2] in ([1, 2], [1, 3]):
                         if msg[3] == 'starting':
-                            await asyncio.sleep(.01)
-                            self.send([0, 3, 'nvim_exec_lua', [_COMPOSE, []]])
+                            if loop.time() >= retry_after:
+                                self.starting = True
+                                return
+                            await asyncio.sleep(.02)
+                            self.send([0, 3, 'nvim_exec_lua', [_STATUS, []]])
                             continue
-                        if isinstance(msg[3], list) and len(msg[3]) == 2:
-                            self.composed = self.composed or msg[3][0] is True
-                            self.default_font = msg[3][1]
-                        options = _GRID if self.composed else _OPTIONS
-                        self.send([0, 1, 'nvim_ui_attach', [*self.size, options]])
+                        self.next_status = loop.time() + .5
+                        if isinstance(msg[3], list) and len(msg[3]) == 4:
+                            configured, self.default_font, title, popup_info = msg[3]
+                            self.configured = configured is True
+                            self.popup_info = popup_info is True
+                            if isinstance(title, str) and title.isprintable():
+                                self.title = title[:256]
+                        if msg[1] == 3:
+                            self.composed = self.composed or self.configured
+                            self.probe = self.probe and not self.composed
+                            options = _GRID if self.composed or self.probe else _OPTIONS
+                            self.send([0, 1, 'nvim_ui_attach', [*self.size, options]])
                     elif msg[:2] == [1, 1]:
                         if msg[2] is not None:
                             return
-                        self.attached.set()
-                    elif msg[:2] == [1, 2]:
-                        self.next_title = asyncio.get_running_loop().time() + .5
-                        if isinstance(msg[3], str) and msg[3].isprintable():
-                            self.title = msg[3][:256]
+                        # Only before override does option_set reveal widgets owned by vim.ui_attach().
+                        if self.probe:
+                            self.probe = False
+                            if self.widgets:
+                                self.composed = True
+                                self.attached.set()
+                            else:
+                                # Renegotiating override in place can deliver grid_line
+                                # before grid_resize on reconnect. Start a fresh frame.
+                                self.send([0, 4, 'nvim_ui_detach', []])
+                        else:
+                            self.attached.set()
+                    elif msg[:2] == [1, 4]:
+                        # The probe can emit a final partial flush before detach.
+                        if msg[2] is not None:
+                            return
+                        self.queue.clear()
+                        self.pending = 0
+                        self.placeholders = False
+                        self.send([0, 1, 'nvim_ui_attach', [*self.size, _OPTIONS]])
                     elif msg[:2] == [2, 'redraw']:
                         for event in msg[2]:
                             if not isinstance(event, list) or not event or not isinstance(event[0], str):
@@ -127,11 +193,21 @@ class View:
                             # the user has not opted out of the terminal's font.
                             if event[0] == 'option_set':
                                 for option in event[1:]:
+                                    if (self.probe or self.composed) and option[0] in _WIDGETS:
+                                        if option[1]:
+                                            self.widgets.add(option[0])
+                                        else:
+                                            self.widgets.discard(option[0])
                                     if option == ['guifont', self.default_font]:
                                         option[1] = ''
                             encoded = _encode(event)
-                            if not self.composed and event[0] == 'grid_line' and _PLACEHOLDER in encoded:
+                            if event[0] == 'grid_line' and _PLACEHOLDER in encoded:
                                 self.placeholders = True
+                            if self.composed and self.placeholders:
+                                if event[0] in ('grid_line', 'grid_scroll', 'grid_clear'):
+                                    self.images(event)
+                                elif event[0] == 'flush':
+                                    self.placeholders = any(self.image_rows.values())
                             length = len(encoded) + 1
                             self.pending += length
                             if length > _REPLY_LIMIT or self.pending > _BACKLOG_LIMIT:
@@ -173,7 +249,7 @@ def _detach(views, client):
         view.close()
 
 
-async def _attach(socket, size, compose=False):
+async def _attach(socket, size, compose, probe):
     # The first block call may be what just launched Nvim.
     async with asyncio.timeout(1.5):
         while True:
@@ -182,7 +258,7 @@ async def _attach(socket, size, compose=False):
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(.01)
-        view = View(reader, writer, size, compose)
+        view = View(reader, writer, size, compose, probe)
         try:
             await view.attached.wait()
             return view
@@ -220,10 +296,10 @@ async def poll(editor, args):
     if detach:
         _detach(views, client)
         return {'seq': 0, 'redraw': []}
-    # Multigrid override suppresses the TUI's placeholder cells. Switch the
-    # whole block once, so Ghostty receives the positions as well as the bytes.
-    if any(v.placeholders for v in views.values()):
-        editor.compose_images = True
+    # Multigrid suppresses the TUI's image positions. Switch all views back
+    # together once the last placeholder or custom widget is gone.
+    composed = any(v.placeholders or v.configured or v.widgets for v in views.values())
+    if any(v.composed != composed for v in views.values()):
         for attached in list(views):
             _detach(views, attached)
     view = views.get(client)
@@ -233,7 +309,22 @@ async def poll(editor, args):
             _detach(views, client)
             if len(views) >= 4:
                 raise ValueError('Too many Neovim GUI clients')
-            views[client] = view = await _attach(socket, size, editor.compose_images)
+            loop = asyncio.get_running_loop()
+            if editor.gui_deadline is None:
+                editor.gui_deadline = loop.time() + 30
+            try:
+                view = await _attach(socket, size, composed, not views)
+            except TimeoutError:
+                # A synchronous plugin install may block even the startup query.
+                # Keep the PTY usable and release the channel between attempts.
+                if loop.time() < editor.gui_deadline:
+                    return {'seq': 1, 'redraw': []}
+                raise
+            if view.starting:
+                # A live editor still running init.lua is not a failed GUI. Poll again after VimEnter.
+                return {'seq': 1, 'redraw': []}
+            editor.gui_deadline = 0
+            views[client] = view
             inputs.clear()  # Never replay a stale click against a new layout.
         if view.task.done() or view.writer.transport.get_write_buffer_size() > 65536:
             raise OSError
@@ -245,14 +336,15 @@ async def poll(editor, args):
                 params[3] = 0  # Screen coordinates, including floats and popup menus.
             view.send([2, method, params])
         loop = asyncio.get_running_loop()
-        if loop.time() >= view.next_title:
-            view.send([0, 2, 'nvim_exec_lua', [_TITLE, []]])
-            view.next_title = float('inf')
+        if loop.time() >= view.next_status:
+            view.send([0, 2, 'nvim_exec_lua', [_STATUS, []]])
+            view.next_status = float('inf')
         if view.timer:
             view.timer.cancel()
         view.timer = loop.call_later(_IDLE, _detach, views, client)
         view.seq += 1
-        result = {'seq': view.seq, 'redraw': view.redraw(), 'composed': view.composed}
+        result = {'seq': view.seq, 'redraw': view.redraw(), 'composed': view.composed,
+                  'popup_info': view.popup_info}
         if view.title:
             result['title'] = view.title
         return result

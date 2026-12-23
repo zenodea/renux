@@ -1,6 +1,7 @@
 //! Neovim redraw state (ui-linegrid, ui-multigrid, ui-popupmenu).
 //! The host can split a frame between replies; only notify the painter on flush.
 const std = @import("std");
+const glib = @import("glib");
 const Value = std.json.Value;
 const Args = []const Value;
 const Allocator = std.mem.Allocator;
@@ -246,7 +247,37 @@ pub const PopupItem = struct {
     info: []const u8,
 };
 
+fn displayColumns(s: []const u8) usize {
+    var columns: usize = 0;
+    var it = (std.unicode.Utf8View.init(s) catch return s.len).iterator();
+    var join = false;
+    while (it.nextCodepoint()) |cp| {
+        if (!join and glib.unicharIszerowidth(cp) == 0 and !(cp >= 0x1f3fb and cp <= 0x1f3ff))
+            columns += if (glib.unicharIswide(cp) != 0) @as(usize, 2) else 1;
+        join = cp == 0x200d;
+    }
+    return columns;
+}
+
+test "completion widths count display cells rather than UTF-8 bytes" {
+    try std.testing.expectEqual(4, displayColumns("é界é"));
+    try std.testing.expectEqual(2, displayColumns("👩‍💻"));
+}
+
+test "plain underlines use the resolved foreground unless special is explicit" {
+    var m = Model.init(std.testing.allocator);
+    defer m.deinit();
+    _ = try feed(&m,
+        \\[["hl_attr_define",[1,{"foreground":123,"underline":true}],[2,{"special":456,"underline":true}]], ["flush",[]]]
+    );
+    try std.testing.expectEqual(123, m.highlight(1).sp);
+    try std.testing.expectEqual(456, m.highlight(2).sp);
+}
+
 pub const Popup = struct {
+    word_cols: usize = 0,
+    kind_cols: usize = 0,
+    menu_cols: usize = 0,
     grid: u32 = 1,
     row: u32 = 0,
     col: u32 = 0,
@@ -257,6 +288,9 @@ pub const Popup = struct {
     fn hide(p: *Popup) void {
         _ = p.arena.reset(.free_all);
         p.items = .empty;
+        p.word_cols = 0;
+        p.kind_cols = 0;
+        p.menu_cols = 0;
         p.selected = -1;
     }
 
@@ -284,6 +318,9 @@ pub const Popup = struct {
                 try spend(&remaining, bytes.len);
                 @field(result, field) = try alloc.dupe(u8, bytes);
             }
+            p.word_cols = @max(p.word_cols, displayColumns(result.word));
+            p.kind_cols = @max(p.kind_cols, displayColumns(result.kind));
+            p.menu_cols = @max(p.menu_cols, displayColumns(result.menu));
             p.items.appendAssumeCapacity(result);
         }
         p.select(try number(i32, a, 1));
@@ -370,8 +407,8 @@ pub const Model = struct {
         var h = m.attrs.items[id];
         if (h.fg >= unset) h.fg = m.defaults.fg;
         if (h.bg >= unset) h.bg = m.defaults.bg;
-        if (h.sp >= unset) h.sp = m.defaults.sp;
         if (h.reverse) std.mem.swap(u32, &h.fg, &h.bg);
+        if (h.sp >= unset) h.sp = if (h.underline and !h.undercurl) h.fg else m.defaults.sp;
         return h;
     }
 

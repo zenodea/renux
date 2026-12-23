@@ -128,7 +128,7 @@ class Integration:
         self.env = {key: '1' for key in ('SNACKS_GHOSTTY', 'SNACKS_SSH') if key not in os.environ}
         self.views = {}
         self.terminal_only = False
-        self.compose_images = False
+        self.gui_deadline = None
 
     async def close(self):
         for view in self.views.values():

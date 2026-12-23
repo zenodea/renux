@@ -16,7 +16,8 @@ const invalid = error.InvalidRedraw;
 const tabs_id = grid.cmdline_id + 1;
 const detail_id = grid.cmdline_id + 2;
 const max_cells = 8192;
-const max_lines = 8;
+const max_lines = 128;
+const max_rows = 4096;
 
 fn flag(a: Args, i: usize) bool {
     return i < a.len and a[i] == .bool and a[i].bool;
@@ -180,8 +181,8 @@ const Messages = struct {
         m.len = @max(m.len, index + 1);
     }
 
-    // Retain just the last visible rows of long messages and command blocks.
-    fn wrap(m: *const Messages, width: usize, rows: *[max_lines][]const Cell) usize {
+    // Rows borrow the message cells only while the overlay is composed.
+    fn wrap(m: *const Messages, width: usize, rows: *[max_rows][]const Cell) usize {
         var count: usize = 0;
         for (m.lines[0..m.len]) |*msg| {
             var rest: []const Cell = msg.line.items;
@@ -189,10 +190,7 @@ const Messages = struct {
                 var n: usize = 0;
                 while (n < @min(rest.len, width) and !std.mem.eql(u8, rest[n].text(), "\n")) n += 1;
                 if (n > 1 and n < rest.len and rest[n].len == 0) n -= 1;
-                if (count == rows.len) {
-                    @memmove(rows[0 .. rows.len - 1], rows[1..]);
-                    count -= 1;
-                }
+                if (count == rows.len) return count;
                 rows[count] = rest[0..n];
                 count += 1;
                 rest = rest[n..];
@@ -240,6 +238,8 @@ pub const Chrome = struct {
     saved: grid.Cursor = .{},
     block: Messages = .{},
     messages: Messages = .{},
+    first_row: usize = 0,
+    page_size: usize = 0,
     batch: bool = false,
     mode: Line = .empty,
     showcmd: Line = .empty,
@@ -309,7 +309,10 @@ pub const Chrome = struct {
             .msg_show => {
                 if (a.len < 2) return invalid;
                 const append = flag(a, 4);
-                if (!c.batch and !append) c.messages.len = 0;
+                if (!c.batch and !append) {
+                    c.messages.len = 0;
+                    c.first_row = 0;
+                }
                 if (std.mem.eql(u8, try string(a, 0), "empty")) return;
                 const id: ?u64 = if (a.len <= 5) null else switch (a[5]) {
                     .integer => |n| std.math.cast(u64, n),
@@ -323,6 +326,7 @@ pub const Chrome = struct {
             .msg_history_show => {
                 if (a.len == 0) return invalid;
                 c.messages.len = 0;
+                c.first_row = 0;
                 for (try array(a[0])) |entry| {
                     const fields = try array(entry);
                     if (fields.len < 2) return invalid;
@@ -366,7 +370,19 @@ pub const Chrome = struct {
             const kind = std.meta.stringToEnum(Event, try string(batch, 0)) orelse continue;
             for (batch[1..]) |args| try c.event(kind, try array(args), &indent_budget);
         }
-        if (!flush) return;
+        if (flush) try c.compose(model);
+    }
+
+    pub fn page(c: *Chrome, model: *grid.Model, delta: i32) !void {
+        if (delta == 0) {
+            c.messages.len = 0;
+        } else if (delta < 0) {
+            c.first_row -|= @abs(delta);
+        } else c.first_row +|= @abs(delta);
+        try c.compose(model);
+    }
+
+    fn compose(c: *Chrome, model: *grid.Model) !void {
         const root = model.grid(1) orelse return;
         const w = root.cols;
         const h = root.rows;
@@ -387,8 +403,9 @@ pub const Chrome = struct {
             if (cmd.active) current = cmd;
         }
         const footer = try model.overlay(grid.cmdline_id, w, 1, @intCast(h), 0);
-        var rows: [max_lines][]const Cell = undefined;
+        var rows: [max_rows][]const Cell = undefined;
         var count = if (current != null and c.block.len != 0) c.block.wrap(w, &rows) else c.messages.wrap(w, &rows);
+        c.page_size = 0;
         if (current) |cmd| {
             cursor.grid = grid.cmdline_id;
             cursor.row = 0;
@@ -397,7 +414,17 @@ pub const Chrome = struct {
             cursor.grid = c.saved.grid;
             cursor.row = c.saved.row;
             cursor.col = c.saved.col;
-            if (count != 0) {
+            if (count > 1 and c.wild.items.items.len == 0) {
+                const n: u32 = @intCast(@min(count, h));
+                c.first_row = @min(c.first_row, count - n);
+                c.page_size = n;
+                var buf: [96]u8 = undefined;
+                const hint = try std.fmt.bufPrint(&buf, "{d}-{d}/{d}  {s}Esc close", .{ c.first_row + 1, c.first_row + n, count, if (count > n) "PgUp/PgDn  " else "" });
+                for (footer.cells[0..@min(w, hint.len)], 0..) |*cell, i| cell.set(hint[i..][0..1]);
+                const detail = try model.overlay(detail_id, w, n, @intCast(h - n), 0);
+                for (rows[c.first_row..][0..n], 0..) |row, i| copy(detail.cells[i * w ..][0..w], row);
+                return;
+            } else if (count != 0) {
                 count -= 1;
                 copy(footer.cells, rows[count]);
             } else {
@@ -463,6 +490,25 @@ test "cmdline tracks byte offsets across flushes, nested prompts and incsearch" 
     try testing.expectEqual(7, m.cursor.col);
 }
 
+test "long output pages from the first row to the last and closes locally" {
+    var m = grid.Model.init(testing.allocator);
+    defer m.deinit();
+    var c = Chrome.init(testing.allocator);
+    defer c.deinit();
+    try feed(&c, &m,
+        \\[["grid_resize",[1,40,5]], ["msg_show",["echo",[[0,"A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\nK"]],false,false,false]], ["flush",[]]]
+    );
+    try testing.expectEqualStrings("A", m.grid(detail_id).?.cell(0, 0).text());
+    try c.page(&m, 5);
+    try testing.expectEqualStrings("F", m.grid(detail_id).?.cell(0, 0).text());
+    try c.page(&m, 5);
+    try testing.expectEqualStrings("K", m.grid(detail_id).?.cell(4, 0).text());
+    try c.page(&m, -100);
+    try testing.expectEqualStrings("A", m.grid(detail_id).?.cell(0, 0).text());
+    try c.page(&m, 0);
+    try testing.expect(!m.grid(detail_id).?.visible);
+}
+
 test "chrome reserves tabs and footer, displays messages and wildmenu" {
     var m = grid.Model.init(testing.allocator);
     defer m.deinit();
@@ -480,8 +526,8 @@ test "chrome reserves tabs and footer, displays messages and wildmenu" {
     try testing.expectEqual(2, c.tabAt(6).?);
     try testing.expectEqual(null, c.tabAt(9));
     try testing.expectEqualStrings("A", m.grid(detail_id).?.cell(0, 0).text());
-    try testing.expectEqualStrings("C", m.grid(grid.cmdline_id).?.cell(0, 0).text());
-    try testing.expectEqualStrings("D", m.grid(grid.cmdline_id).?.cell(0, 1).text());
+    try testing.expectEqualStrings("C", m.grid(detail_id).?.cell(1, 0).text());
+    try testing.expectEqualStrings("D", m.grid(detail_id).?.cell(1, 1).text());
     try feed(&c, &m,
         \\[["tabline_update",[1,[{"tab":1,"name":"aa"}]]], ["msg_clear",[]],
         \\ ["msg_showmode",[[[9,"INS"]]]], ["wildmenu_show",[["a","b"]]], ["wildmenu_select",[1]], ["flush",[]]]

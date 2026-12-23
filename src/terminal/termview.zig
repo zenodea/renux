@@ -1714,7 +1714,18 @@ pub const TermView = struct {
         if (keys.rexName(&name_buf, keyval, gdk.keyvalToUnicode(keyval), mods)) |name| {
             if (v.chord(name)) return 1;
         }
-        if (v.editor) |e| e.wake();
+        if (v.editor) |e| {
+            e.wake();
+            if (mods == 0 and e.chrome.page_size != 0) {
+                const page: i32 = @intCast(e.chrome.page_size);
+                const delta: i32 = switch (keyval) {
+                    gdk.KEY_Page_Up => -page,
+                    gdk.KEY_Page_Down => page,
+                    else => 0,
+                };
+                if (e.pageMessages(delta) and (delta != 0 or keyval == gdk.KEY_Escape)) return 1;
+            }
+        }
         if (v.document) |doc| if (doc.key(keyval, mods)) return 1;
         // Agents use Ctrl+V for attachments; shells still need it for literal-next. A file or
         // a picture is Renux's to hand over. Text the agent fetches itself, from the clipboard

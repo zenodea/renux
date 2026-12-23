@@ -19,12 +19,14 @@ Renux attaches a second UI to the running editor. Neovim supplies window grids, 
 
 **Input and display:** Trackpad scrolling uses Renux's scroll speed and Neovim's `mousescroll`; a flick coasts unless animations are disabled. Neovim receives pointer moves when `mousemoveevent` and mouse reporting are enabled. Drop up to 16 local files under the editor's working directory to open them (8 MiB each); dropping local files into a remote editor does not upload them. The block uses the terminal's font by default, supports `guifont` family lists with `:h` point sizes, and honors `linespace`. Independently positioned floating windows animate only in multigrid mode.
 
-When Neovim's `ui2` is enabled or completion uses a custom `pumheight`, `pumborder` or `completeitemalign`, Renux lets Neovim lay out the whole screen. This preserves the editor's menu order, borders, match highlights and plugin prompts. GTK still renders the cells, scrolls and draws the Renux cursor. Other configurations use separate window grids and Renux menus. Reopen the block after changing these startup options.
+With `ui2`, Noice, a custom tabline or custom completion layout (`pumheight`, `pumborder` or `completeitemalign`), Renux lets Neovim compose the screen. GTK still renders the cells and draws the Renux cursor. Renux checks for other attached Lua UI plugins at connection time; toggle the graphical view if a plugin loads later. When image placeholders disappear and no custom layout is needed, the editor returns to separate window grids.
+
+In multigrid mode, `Page Up` and `Page Down` scroll long messages, and `Esc` closes them. With `completeopt` set to include `popup`, the selected item's documentation appears beside the suggestions when space permits. If Neovim mouse input is disabled, drag to select visible text in a grid and use `Ctrl+Shift+C` to copy it.
 
 With the editor focused, open the command palette:
 
 - **Toggle Nvim graphical view** switches the entire block between graphical and terminal modes without closing the buffer. Neovim negotiates capabilities across attached clients, so a terminal-only client can lack prompts, messages and completion menus while a GUI is attached. Switch to terminal mode before using that client. Other Renux views follow the switch automatically. A lost GUI connection expires on the host after ten seconds.
-- **Preview current Markdown buffer** opens a Markdown split and calls `follow`. This explicitly shares unsaved Markdown with readers of that block. See the restrictions below.
+- **Preview current Markdown buffer** opens a Markdown split and calls `follow`. This explicitly shares unsaved Markdown with readers of that block. See [Markdown preview](markdown.md) for the restrictions.
 
 The `gui` block method carries sequenced redraw batches and bounded mouse, completion and tab events over the existing Rex control connection. It is for the renderer, not for reading files or running commands. The host permits four views per editor, with a 192 KiB reply budget and a 2 MiB backlog per view. A sequence mismatch starts a fresh attachment and drops stale input. Transport or rendering failures fall back to the terminal. Network latency affects redraw speed.
 

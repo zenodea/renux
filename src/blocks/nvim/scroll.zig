@@ -26,6 +26,11 @@ fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callcon
         if (dy != 0) e.zoom(-dy);
         return 1;
     }
+    if (mods == 0 and dy != 0 and e.chrome.page_size != 0) {
+        const root = e.model.grid(1) orelse return 1;
+        const top = e.paint.pad_y + @as(f64, @floatFromInt(root.rows + e.chrome.top_rows -| e.chrome.page_size)) * e.paint.cell_h;
+        if (e.y >= top and e.pageMessages(if (dy > 0) 3 else -3)) return 1;
+    }
     const hit = e.paint.hit(e.x, e.y);
     e.coast_hit = .{ .button = "wheel", .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col };
     e.trackpad = ctl.getUnit() == .surface;

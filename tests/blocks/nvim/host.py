@@ -132,6 +132,48 @@ end)
             await self.call('open', path=str(link))
         self.assertEqual((await self.call('state'))['path'], str(target))
 
+    async def test_slow_startup_retries_without_disabling_gui(self):
+        config = Path.home() / '.config/nvim'
+        config.mkdir(parents=True)
+        (config / 'init.lua').write_text('vim.wait(650)')
+        first = await self.poll()
+        self.assertEqual(first['redraw'], [])
+        self.assertFalse(self.block.app.views)
+        await self.wait_event('win_pos')
+
+    async def test_lua_widgets_own_the_composed_grid(self):
+        config = Path.home() / '.config/nvim'
+        config.mkdir(parents=True)
+        (config / 'init.lua').write_text('''
+vim.ui_attach(vim.api.nvim_create_namespace('test'), {ext_cmdline=true}, function() return true end)
+''')
+        self.assertTrue((await self.poll())['composed'])
+        self.assertTrue((await self.poll(client='two', seq=0))['composed'])
+        self.assertTrue((await self.poll())['composed'])
+
+    async def test_live_tabline_and_completion_options(self):
+        await self.wait_event('win_pos')
+        os.write(self.block.master, b':set showtabline=2 tabline=CustomTabs completeopt=menuone,popup\r')
+        async with asyncio.timeout(2):
+            while not (reply := await self.poll())['composed']:
+                await asyncio.sleep(.02)
+        self.assertTrue(reply['popup_info'])
+        self.assertTrue(any('CustomTabs' in ''.join(cell[0] for cell in row[3])
+                            for e in reply['redraw'] if e[0] == 'grid_line' for row in e[1:]))
+        os.write(self.block.master, b':set tabline= completeopt=menuone\r')
+        await self.wait_event('win_pos')
+        self.assertFalse((await self.poll())['popup_info'])
+
+    async def test_transient_kitty_placeholder_restores_multigrid(self):
+        await self.wait_event('win_pos')
+        os.write(self.block.master, 'i\U0010eeee\u0305\u0305\x1b'.encode())
+        async with asyncio.timeout(2):
+            while not (await self.poll())['composed']:
+                await asyncio.sleep(.02)
+        self.assertTrue((await self.poll())['composed'])
+        os.write(self.block.master, b'dd')
+        await self.wait_event('win_pos')
+
     async def test_custom_completion_stays_in_neovims_grid(self):
         config = Path.home() / '.config/nvim'
         config.mkdir(parents=True)
@@ -239,7 +281,11 @@ vim.keymap.set('i', '<Tab>', '<C-y>')
 
         app = self.block.app
         async with await asyncio.start_unix_server(stall, app.socket):
-            async with asyncio.timeout(2):
+            async with asyncio.timeout(4):
+                self.assertEqual((await app.call('gui', self.args))['redraw'], [])
+                await closed.wait()
+                closed.clear()
+                app.gui_deadline = 0
                 with self.assertRaisesRegex(RuntimeError, 'Neovim GUI unavailable'):
                     await app.call('gui', self.args)
                 await closed.wait()
