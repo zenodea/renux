@@ -39,7 +39,8 @@ const aliases = std.StaticStringMap([]const u8).initComptime(.{
     .{ "az", "azure" },           .{ "gsutil", "gcloud" },       .{ "bq", "gcloud" },
     .{ "yq", "jq" },              .{ "sk", "fzf" },              .{ "py.test", "pytest" },
     .{ "go-task", "task" },       .{ "batcat", "bat" },          .{ "qwen-code", "qwen" },
-    .{ "kiro-cli", "kiro" },      .{ "tailf", "tail" },
+    .{ "kiro-cli", "kiro" },      .{ "tailf", "tail" },          .{ "system", "htop" },
+    .{ "overtop", "htop" },
 });
 
 /// Simple Icons names for programs whose icon is named differently.

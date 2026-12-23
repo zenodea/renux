@@ -117,6 +117,11 @@ pub const Palette = struct {
         _ = gtk.SearchEntry.signals.stop_search.connect(p.entry, *Palette, &stop, p, .{});
         _ = adw.Dialog.signals.closed.connect(p.dialog, *Palette, &closed, p, .{});
 
+        if (p.editor() != null) {
+            p.add("Toggle Nvim graphical view", "Neovim", "", "terminal gui fallback", "nvim.toggle", true, null);
+            p.add("Preview current Markdown buffer", "Neovim", "", "nvim follow unsaved split", "nvim.preview", true, null);
+        }
+
         // An action without a title is a call a program makes, such as reading a terminal's
         // screen, not a command for a person to run; those stay out of the list.
         for (server.actions) |a| if (!std.mem.eql(u8, a.title, a.name) and !switchedOff(a.name, single)) p.add(a.title, a.category, a.keys, a.keywords, a.name, true, null);
@@ -209,7 +214,18 @@ pub const Palette = struct {
         };
     }
 
+    fn editor(p: *Palette) ?*@import("nvim.zig").Editor {
+        const tv = (@import("cursor_layer.zig").current orelse return null)() orelse return null;
+        if (tv.server != p.server or !std.mem.eql(u8, p.session_id, tv.session_id) or !std.mem.eql(u8, p.block_id orelse return null, tv.block_id)) return null;
+        return tv.editor;
+    }
+
     fn runRex(p: *Palette, server: *Server, name: []const u8) void {
+        if (std.mem.eql(u8, name, "nvim.toggle") or std.mem.eql(u8, name, "nvim.preview")) {
+            const e = p.editor() orelse return server.notifyMessage("Focus the Nvim pane first");
+            if (std.mem.eql(u8, name, "nvim.toggle")) return e.toggle();
+            return server.previewNvim(p.session_id, p.block_id.?);
+        }
         const a = for (server.actions) |a| {
             if (std.mem.eql(u8, a.name, name)) break a;
         } else {

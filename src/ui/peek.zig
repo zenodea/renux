@@ -833,10 +833,11 @@ const Peek = struct {
         return gio.File.newForPath(to.ptr);
     }
 
-    /// Starts the editor by typing its command at the shell of a new pane to the right of
-    /// this one, or of a new window.
+    /// The default editor prefers an Nvim block. Keep the shell command for other hosts.
     fn edit(p: *Peek, how: How) void {
-        const cmd = command(gpa, settings.current.editor_command, p.resolved orelse p.path, p.line) catch return;
+        const path = p.resolved orelse p.path;
+        const template = editorTemplate(settings.current.editor_command);
+        const cmd = command(gpa, template, path, p.line) catch return;
         defer gpa.free(cmd);
         // Without the whole path, the folder the pane is in is where the path makes sense.
         const folder: ?[]const u8 = if (p.resolved == null and p.path[0] != '/' and p.path[0] != '~') if (p.server.blockInfo(p.bid)) |info| info.folder else null else null;
@@ -848,6 +849,10 @@ const Peek = struct {
             break :blk std.mem.concat(gpa, u8, &.{ "cd ", there, " && ", cmd, "\r" }) catch return;
         } else std.mem.concat(gpa, u8, &.{ cmd, "\r" }) catch return;
         defer gpa.free(typed);
+        // Files too big to preview can also exceed the editor block's open limit.
+        if (p.kind != .failed and std.mem.eql(u8, template, settings.default_editor)) {
+            return p.server.openNvim(p.sid, p.bid, how == .window, path, p.line, typed);
+        }
         switch (how) {
             .beside => p.server.newSplitRunning(p.sid, p.bid, true, typed),
             .window => p.server.newWindowRunning(p.sid, typed),
@@ -1036,9 +1041,14 @@ fn looksLikePdf(path: []const u8) bool {
     return pdf.supported and std.ascii.endsWithIgnoreCase(path, ".pdf");
 }
 
+fn editorTemplate(setting: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, setting, " ");
+    return if (trimmed.len == 0 or std.mem.eql(u8, trimmed, settings.default_editor)) settings.default_editor else setting;
+}
+
 /// The editor as the button names it: the command's first word, without its folder.
 fn editorName() []const u8 {
-    var words = std.mem.tokenizeScalar(u8, settings.current.editor_command, ' ');
+    var words = std.mem.tokenizeScalar(u8, editorTemplate(settings.current.editor_command), ' ');
     const first = words.next() orelse return "Editor";
     return if (std.mem.lastIndexOfScalar(u8, first, '/')) |slash| first[slash + 1 ..] else first;
 }
@@ -1114,8 +1124,7 @@ fn command(a: std.mem.Allocator, template: []const u8, path: []const u8, line: ?
     defer a.free(q);
     var number: [16]u8 = undefined;
     const n = std.fmt.bufPrint(&number, "{d}", .{line orelse 1}) catch unreachable;
-    const base = if (std.mem.trim(u8, template, " ").len == 0) "nvim +{line} {path}" else template;
-    const with_line = try std.mem.replaceOwned(u8, a, base, "{line}", n);
+    const with_line = try std.mem.replaceOwned(u8, a, template, "{line}", n);
     defer a.free(with_line);
     if (std.mem.indexOf(u8, with_line, "{path}") == null) return std.mem.concat(a, u8, &.{ with_line, " ", q });
     return std.mem.replaceOwned(u8, a, with_line, "{path}", q);
@@ -1130,7 +1139,9 @@ test "a path and the line named after it" {
 
 test "the editor's command quotes the path and names the line" {
     const a = std.testing.allocator;
-    const plain = try command(a, "nvim +{line} {path}", "src/main.zig", 42);
+    try std.testing.expectEqualStrings(settings.default_editor, editorTemplate("   "));
+    try std.testing.expectEqualStrings(" nvim -u NONE {path}", editorTemplate(" nvim -u NONE {path}"));
+    const plain = try command(a, settings.default_editor, "src/main.zig", 42);
     defer a.free(plain);
     try std.testing.expectEqualStrings("nvim +42 src/main.zig", plain);
     const spaced = try command(a, "nvim +{line} {path}", "~/my notes/it's.md", null);

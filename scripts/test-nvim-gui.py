@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""uv run --no-project --with msgpack --with python-xlib python scripts/test-nvim-gui.py zig-out/bin/renux"""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+import msgpack
+from Xlib import X, XK, display
+from Xlib.ext.xtest import fake_input
+
+
+def wait(label, check):
+    deadline = time.monotonic() + 8
+    while not (result := check()):
+        if time.monotonic() > deadline:
+            raise AssertionError('Timed out waiting for ' + label)
+        time.sleep(.04)
+    return result
+
+
+def key(*names):
+    codes = [x.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
+    assert all(codes), names
+    for code in codes:
+        fake_input(x, X.KeyPress, code)
+    for code in reversed(codes):
+        fake_input(x, X.KeyRelease, code)
+    x.sync()
+
+
+def palette(text):
+    key('Control_L', 'Shift_L', 'p')
+    time.sleep(.3)
+    for ch in text:
+        key('space' if ch == ' ' else ch)
+    time.sleep(.15)
+    key('Return')
+
+
+# Never type into an existing desktop, even if invoked directly.
+if sys.argv[1:2] != ['--xvfb']:
+    raise SystemExit(sp.call(['xvfb-run', '-a', sys.executable, __file__, '--xvfb', *sys.argv[1:]]))
+
+renux = str(Path(sys.argv[2]).absolute())
+plugin = Path(__file__).resolve().parent / 'rex_blocks/plugin.py'
+x = display.Display()
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    os.chdir(root)
+    env = {k: os.environ[k] for k in ('PATH', 'DISPLAY', 'XAUTHORITY')}
+    bus = 'unix:path=' + tmp + '/bus'
+    env.update(HOME=tmp, TMPDIR=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp,
+               GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='none', GSETTINGS_BACKEND='memory',
+               DBUS_SESSION_BUS_ADDRESS=bus, DBUS_SYSTEM_BUS_ADDRESS='unix:path=' + tmp + '/unused')
+    url = 'unix://' + tmp + '/server.sock'
+    Path('init.lua').write_text('rex.plugin{ name="renux", command={' + ','.join(
+        json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
+        'rex.bind("ctrl+shift+p", "client.palette.toggle")\n')
+    Path('.config/renux').mkdir(parents=True)
+    Path('.config/renux/settings.ini').write_text(
+        '[renux]\npadding-x=10\npadding-y=1\ncursor-style=bar\ncursor-width=4\ncursor-blink=false\n')
+    Path('.config/nvim').mkdir(parents=True)
+    Path('.config/nvim/init.lua').write_text('''
+vim.o.mouse = 'a'
+vim.keymap.set('n', '<F6>', function()
+  vim.api.nvim_set_hl(0, 'Normal', {fg='#ffffff', bg='#bd16ac'})
+  vim.api.nvim_set_hl(0, 'Fixture', {bg='#426391'})
+  vim.fn.matchadd('Fixture', 'click here')
+end)
+vim.keymap.set('i', '<F7>', function()
+  vim.api.nvim_set_hl(0, 'Pmenu', {bg='#325c45'})
+  vim.fn.complete(vim.fn.col('.'), {'firstcandidate','secondcandidate','thirdcandidate'})
+end)
+vim.api.nvim_create_autocmd('VimEnter', {callback=function()
+  vim.fn.writefile({vim.v.servername}, vim.env.HOME .. '/address')
+end})
+''')
+    fixture = root / 'editor.md'
+    fixture.write_text('first\n' + 'click here\n' * 100)
+    Path('bus.conf').write_text('''<busconfig><type>session</type><listen>unix:tmpdir=.</listen>
+        <policy context="default"><allow own="*"/><allow send_destination="*"/>
+        <allow receive_sender="*"/></policy></busconfig>''')
+
+    def rex(*args):
+        return sp.check_output(['rex', '--autostart=false', '-S', url, *args], env=env,
+                               text=True, timeout=6).strip()
+
+    def window():
+        for w in x.screen().root.query_tree().children:
+            if w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 300:
+                return w
+
+    def query(expr):
+        rpc.sendall(msgpack.packb([0, 1, 'nvim_eval', [expr]]))
+        _, _, error, value = next(responses)
+        assert not error, error
+        return value
+
+    def gui():
+        uis = query('nvim_list_uis()')
+        if len(uis) == 2:
+            return next((ui for ui in uis if ui['ext_multigrid']), None)
+
+    server = app = None
+    daemon = sp.Popen(['dbus-daemon', '--config-file=bus.conf', '--nofork', '--address=' + bus], env=env)
+    try:
+        wait('session bus', Path('bus').exists)
+        server = sp.Popen(['rex', 'server', 'run', '--listen', url, '--config', str(root / 'init.lua'),
+                           '--restore=false', '--state-dir', tmp + '/state'], env=env, stderr=sp.DEVNULL)
+        wait('server socket', Path('server.sock').exists)
+        flavor = 'dev.renux.nvim.editor'
+        wait('Nvim plugin', lambda: flavor in rex('block', 'types'))
+        sid = rex('new', 'test')
+        wid, = json.loads(rex('window', 'ls', '-s', sid, '--json'))['windows']
+        block = rex('block', 'new', '-s', sid, flavor, json.dumps({'cwd': tmp}))
+        rex('block', 'call', '-b', block, 'open', json.dumps({'path': str(fixture)}))
+        wait('Neovim', Path('address').exists)
+        app = sp.Popen([renux, '--single', wid['window_id']], env=env)
+        win = wait('GTK window', window)
+        win.set_input_focus(X.RevertToParent, X.CurrentTime)
+        x.sync()
+        with socket.socket(socket.AF_UNIX) as rpc:
+            rpc.settimeout(3)
+            rpc.connect(Path('address').read_text().strip())
+            responses = msgpack.Unpacker(rpc.makefile('rb', buffering=0))
+            ui = wait('multigrid UI alongside TUI', gui)
+            assert ui['rgb'] and ui['ext_linegrid'] and ui['ext_popupmenu'], ui
+            for ch in ('i', 'h', 'i', 'Escape'):
+                key(ch)
+            wait('key input', lambda: query('getline(1)') == 'hifirst')
+            for ch in ('0', 'v', 'l'):
+                key(ch)
+            wait('Visual region', lambda: query('mode()') == 'v' and query('col(".")') == 2)
+            key('Control_L', 'Shift_L', 'c')
+            wait('Visual copy', lambda: x.get_selection_owner(x.intern_atom('CLIPBOARD')) != X.NONE)
+            key('Escape')
+            key('0')
+            key('i')
+            key('Control_L', 'Shift_L', 'v')
+            wait('clipboard paste', lambda: query('getline(1)') == 'hihifirst')
+            key('Escape')
+            key('u')
+            wait('undo paste', lambda: query('getline(1)') == 'hifirst')
+            win.configure(x=0, y=0, width=1040, height=680)
+            x.sync()
+            wait('resize', lambda: gui()['width'] != ui['width'])
+
+            # Trigger a fresh redraw and verify actual Xvfb pixels, not only editor state.
+            key('F6')
+
+            def painted(bgra):
+                pixels = win.get_image(520, 0, 520, 680, X.ZPixmap, 0xffffffff).data
+                return pixels.count(bytes.fromhex(bgra)) > 1000
+
+            wait('painted editor highlights', lambda: painted('916342ff'))
+            # Normal must expose the pane, while explicit highlights stay painted.
+            # Sample empty text cells away from floating messages and the cursor.
+            blank = win.get_image(690, 120, 80, 120, X.ZPixmap, 0xffffffff).data
+            assert bytes.fromhex('ac16bdff') not in blank, 'Nvim painted a solid editor background'
+            # Renux's four-pixel bar overrides Nvim's normal-mode block cursor.
+            # Check the first glyph after the resize has settled.
+            def bar_cursor():
+                strip = win.get_image(535, 53, 5, 15, X.ZPixmap, 0xffffffff).data
+                color = strip[:4]
+                return all(strip[i:i+16] == color * 4 for i in range(0, len(strip), 20)) and any(
+                    strip[i+16:i+20] != color for i in range(0, len(strip), 20))
+
+            wait('Renux bar cursor', bar_cursor)
+            # A Kitty image travels over the TUI stream, not the GUI's text grid.
+            if query("exists('*nvim_ui_send')"):
+                import base64
+                pixels = base64.b64encode(bytes.fromhex('17cfea') * 64).decode()
+                def kitty(command):
+                    query(f'nvim_ui_send("\\e_G{command}\\e\\\\")')
+                kitty('a=T,f=24,s=8,v=8,c=8,r=4,i=91,C=1,q=2;' + pixels)
+                wait('Kitty image in graphical editor', lambda: painted('eacf17ff'))
+                kitty('a=d,d=I,i=91,q=2;')
+                wait('Kitty image removed', lambda: not painted('eacf17ff'))
+
+            key('i')
+            key('F7')
+            wait('completion menu', lambda: query('pumvisible()') and painted('455c32ff'))
+            fake_input(x, X.MotionNotify, x=595, y=110)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            wait('completion selection', lambda: not query('pumvisible()') and 'candidate' in query('getline(1)'))
+            key('Escape')
+            key('u')
+            wait('undo completion', lambda: query('getline(1)') == 'hifirst')
+            key('Shift_L', 'semicolon')
+            for ch in 'tabnew':
+                key(ch)
+            wait('command line', lambda: query('getcmdline()') == 'tabnew')
+            key('Return')
+            wait('new tab', lambda: query('tabpagenr()') == 2 and not painted('916342ff'))
+            fake_input(x, X.MotionNotify, x=555, y=65)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            wait('tab click', lambda: query('tabpagenr()') == 1 and painted('916342ff'))
+            fake_input(x, X.MotionNotify, x=800, y=320)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            wait('mouse input', lambda: query('line(".")') > 1)
+            fake_input(x, X.ButtonPress, 5)
+            fake_input(x, X.ButtonRelease, 5)
+            x.sync()
+            wait('wheel scroll', lambda: query('line("w0")') > 1)
+            width = gui()['width']
+            key('Control_L', 'equal')
+            wait('text zoom', lambda: gui()['width'] < width)
+            palette('toggle nvim')
+            wait('GUI detach', lambda: len(query('nvim_list_uis()')) == 1)
+            assert not query('nvim_list_uis()')[0]['ext_multigrid']
+            key('g')
+            key('g')
+            wait('TUI input', lambda: query('line(".")') == 1)
+            palette('toggle nvim')
+            channel = wait('GUI reattach', gui)['chan']
+            query(f'chanclose({channel})')
+            wait('reconnect after channel loss', lambda: (gui() or {}).get('chan', channel) != channel)
+            assert query('getline(1)') == 'hifirst' and fixture.read_text().startswith('first\n')
+
+            rows = gui()['height']
+            query("execute('set guifont=Monospace:h18 linespace=5')")
+            wait('GUI font and line spacing', lambda: gui()['height'] < rows)
+            query("execute('set guifont= linespace=0')")
+            wait('restore Renux metrics', lambda: gui()['height'] == rows)
+            if query("exists('*nvim_ui_send')"):
+                # Snacks uses virtual placements. The foreground encodes the
+                # image ID, combining marks the row and column.
+                query("execute('call clearmatches() | set termguicolors | highlight ImageTest guifg=#123456 guisp=#000011 guibg=#426391 gui=nocombine')")
+                kitty('a=t,f=24,s=8,v=8,i=1193046,q=2;' + pixels)
+                kitty('a=p,U=1,c=8,r=4,i=1193046,p=17,C=1,q=2;')
+                marks = '\u0305\u030d\u030e\u0310\u0312\u033d\u033e\u033f'
+                for row in range(4):
+                    strip = ''.join('\U0010eeee' + marks[row] + col for col in marks)
+                    query(f"nvim_buf_set_extmark(0,nvim_create_namespace('images'),{row+3},0,"
+                          f"{{'virt_text':[['{strip}','ImageTest']],'virt_text_pos':'overlay'}})")
+                wait('image above cell backgrounds', lambda: painted('eacf17ff'))
+                assert len(query('nvim_list_uis()')) == 2 and not gui()
+                kitty('a=d,d=I,i=1193046,q=2;')
+                wait('image cleared with placeholder still present', lambda: not painted('eacf17ff'))
+                query("nvim_buf_clear_namespace(0,nvim_create_namespace('images'),0,-1)")
+
+            def preview():
+                blocks = json.loads(rex('block', 'ls', '-s', sid, '--json'))['blocks']
+                for item in blocks:
+                    if item['flavor'] == 'dev.renux.markdown.document':
+                        doc = rex('block', 'call', '-b', item['block_id'], 'document')
+                        return json.loads(doc)['markdown'].startswith('hifirst\n')
+
+            palette('preview current')
+            wait('unsaved Markdown preview', preview)
+        rex('kill', sid)
+        assert app.wait(timeout=5) == 0
+        print('Nvim GUI: multigrid, keys, clipboard, resize, completion, tabs, mouse, scrolling, zoom, TUI round trip, reconnect and live preview passed')
+    finally:
+        for process in (app, server, daemon):
+            if process and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+        x.close()

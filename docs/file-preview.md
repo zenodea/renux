@@ -2,17 +2,20 @@
 
 ## Implemented on `feat/files`
 
-- Ctrl+hover underlines detected paths; Ctrl+click shows a peek by the path: the file's name
+- Ctrl+click a Markdown file path or `file://` link to open it in a [Markdown block](rex-block-plugins.md#markdown) beside the terminal. A source location such as `README.md:42` opens the reader at the text from that source line, regardless of how it wraps. For blank lines the reader looks for the next rendered text. Right-click → **Preview File** to peek without splitting. If the host lacks the Markdown plugin, Ctrl+click falls back to the peek.
+- Ctrl+hover underlines detected paths; for other files Ctrl+click shows a peek by the path: the file's name
   with its language's icon, its size, and thirteen lines with the named one in the middle, or a
   picture or a page of a PDF as tall as those lines. Web URLs still open the browser. OSC 8 `file://` links peek at files on the
   pane's host. The context menu's **Preview Selected Path** still opens the full preview.
 - In the peek, Enter opens a text file in an editor in a new pane to the right of the pane
   that named it, and Shift+Enter in a new window. A picture or a PDF goes to the desktop's own
   app for it, and a file with no peek to its list of apps. A file on this computer is
-  opened where it is; one on another host as a private copy under its own name. The editor is started by typing the **Editor command** setting
-  (`nvim +{line} {path}` by default) at the new pane's shell, so on a remote pane it runs on
-  that host and nothing is downloaded for it. The command gets the file's whole path, which
-  Rex reports as the download begins; a key pressed before that waits for it.
+  opened where it is; one on another host as a private copy under its own name.
+  With the default **Editor command** (`nvim +{line} {path}`), Renux opens the file and line
+  in a new [Nvim block](rex-block-plugins.md#graphical-neovim) on the pane's host. If that
+  host lacks the block plugin, the file is too large to preview, or you set a custom command,
+  Renux runs the command in a new shell there instead. Rex reports the whole path as the
+  download begins; a key pressed before that waits for it.
 - Coding agents link the files they mention, and most give the link a bare path such as
   `src/main.zig` or `src/main.zig#L42` and no scheme. Those are files on the pane's host and
   open the peek, like `file://` links. When only the path is the link, as in a tool's

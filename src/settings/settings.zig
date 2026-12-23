@@ -157,6 +157,7 @@ pub const Settings = struct {
     highlight_color: u32 = 0,
     /// Splits share space evenly after a pane comes or goes.
     autobalance: bool = false,
+    split_picker: bool = false,
     /// Panes on remote hosts answer to the keys of the Rex config on this computer, not to
     /// their own host's.
     local_keys: bool = false,
@@ -218,6 +219,7 @@ pub const Settings = struct {
     keep_awake_while_working: bool = false,
     overview: bool = false,
     program_scroll_glide: bool = false,
+    pinch_to_zoom: bool = false,
     /// The sidebar shows windows that a pane opened, such as an orchestrator's agents, under
     /// the window they were opened from, where they can be folded away.
     group_spawned_windows: bool = false,
@@ -259,8 +261,6 @@ pub const Settings = struct {
     tailscale_hostname: []u8,
     /// Let Rex and other clients perform actions in this app, such as focusing a pane.
     remote_control: bool = true,
-    /// The release last announced, so each is announced once and not at every start.
-    rex_update_told: []u8,
     /// Separate themes for a light and a dark system appearance, instead of `theme`.
     theme_follow_system: bool = false,
     theme_light: []u8,
@@ -368,10 +368,12 @@ const ranges = [_]struct { []const u8, f64, f64 }{
     .{ "board_split_3", 0, 1 },
 };
 
+pub const default_editor = "nvim +{line} {path}";
+
 const texts = [_][2][]const u8{
     .{ "font", "Monospace 11" },
     .{ "theme_light", "Solarized Light" },
-    .{ "editor_command", "nvim +{line} {path}" },
+    .{ "editor_command", default_editor },
 };
 
 const fields = @typeInfo(Settings).@"struct";

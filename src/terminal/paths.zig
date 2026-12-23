@@ -3,6 +3,21 @@ const std = @import("std");
 const links = @import("links.zig");
 pub const prefix = "renux-file:";
 
+/// Match the host reader's extensions after splitting off any :line suffix.
+pub fn isMarkdown(path: []const u8) bool {
+    const name = std.fs.path.basenamePosix(path);
+    if (std.ascii.eqlIgnoreCase(name, "README")) return true;
+    for ([_][]const u8{ ".md", ".markdown", ".mdown", ".mkd", ".mkdn", ".mkdown", ".mdwn", ".mdx", ".qmd", ".rmd" }) |ext| {
+        if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
+    }
+    return false;
+}
+
+test "Markdown link classification uses the file name" {
+    for ([_][]const u8{ "README.md", "~/my docs/API.MARKDOWN", "docs/README", "/tmp/test.mdx" }) |p| try std.testing.expect(isMarkdown(p));
+    for ([_][]const u8{ "doc.md.bak", "a.md/main.zig", "photo.png" }) |p| try std.testing.expect(!isMarkdown(p));
+}
+
 pub fn candidate(text: []const u8) bool {
     if (text.len == 0 or text.len > 4096 or std.mem.indexOfScalar(u8, text, '\n') != null) return false;
     if (std.mem.indexOfScalar(u8, text, ':') != null or std.mem.startsWith(u8, text, "www.") or std.mem.eql(u8, text, "/")) return false;

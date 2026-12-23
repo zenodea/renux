@@ -53,6 +53,24 @@ pub fn build(b: *std.Build) void {
     vt_header.defineCMacro("GHOSTTY_STATIC", "");
     mod.addImport("vtc", vt_header.createModule());
 
+    const md_header = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/md4c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    md_header.linkSystemLibrary("md4c", .{});
+    mod.addImport("md4c", md_header.createModule());
+    mod.linkSystemLibrary("md4c", .{});
+
+    const syntax_header = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/md_syntax.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    syntax_header.linkSystemLibrary("tree-sitter", .{});
+    mod.addImport("tree_sitter", syntax_header.createModule());
+    mod.linkSystemLibrary("tree-sitter", .{});
+
     // OpenGL through libepoxy, for custom shaders.
     const gl_header = b.addTranslateC(.{
         .root_source_file = b.path("src/terminal/gl.h"),

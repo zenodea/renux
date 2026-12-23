@@ -576,6 +576,7 @@ fn interfacePage(ctx: *Ctx) *gtk.Widget {
     switchRow(ctx, panes, "Show pane headers", &settings.current.show_headers, App.headersChanged);
     switchRow(ctx, panes, "Use color for program icons", &settings.current.brand_icons, App.redrawAll);
     switchRow(ctx, panes, "Match program backgrounds", &settings.current.match_program_bg, App.applyLook);
+    switchRow(ctx, panes, "Choose a block when splitting a pane", &settings.current.split_picker, null);
     switchRow(ctx, panes, "Autobalance splits", &settings.current.autobalance, null);
 
     const focus = group(p, "Focus");
@@ -1575,6 +1576,7 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     }
     ctx.syncDeveloperRows();
     const experiments = group(p, "Experiments");
+    noteSwitchRow(ctx, experiments, "Pinch to zoom", "Magnify the area under the pointer without changing the font or line breaks. Scroll with two fingers to pan. Press Ctrl+0 to reset.", &st.pinch_to_zoom, App.redrawAllPub);
     switchRow(ctx, experiments, "Smooth scrolling in full-screen programs", &st.program_scroll_glide, App.redrawAllPub);
     return p.as(gtk.Widget);
 }

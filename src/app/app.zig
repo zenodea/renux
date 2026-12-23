@@ -213,6 +213,29 @@ const css =
     \\.layer-card.focused { border-color: alpha(@accent_bg_color, 0.85); }
     \\.pane-card.joined.focused .pane-title .title { color: @accent_color; }
     \\.pane-title { min-height: 38px; padding: 0 6px 0 12px; }
+    \\.renux-document .md-review { padding: 8px 12px; color: @view_fg_color; background: transparent; border-left: 3px solid @accent_color; }
+    \\.renux-document .md-review.editing { border: none; padding: 0; }
+    \\.md-editor { padding-left: 10px; border-left: 3px solid @accent_color; }
+    \\.md-review.n1, .md-review.n1 .md-editor { border-color: mix(@yellow_4,@view_fg_color,0.34); }
+    \\.md-review.n2, .md-review.n2 .md-editor { border-color: mix(@blue_3,@view_fg_color,0.34); }
+    \\.md-review.n3, .md-review.n3 .md-editor { border-color: mix(@pink_3,@view_fg_color,0.34); }
+    \\.md-review.n4, .md-review.n4 .md-editor { border-color: mix(@teal_3,@view_fg_color,0.34); }
+    \\.md-review.n5, .md-review.n5 .md-editor { border-color: mix(@purple_2,@view_fg_color,0.34); }
+    \\.md-review.n6, .md-review.n6 .md-editor { border-color: mix(@orange_3,@view_fg_color,0.34); }
+    \\.md-review .md-note { padding: 4px; }
+    \\.md-review .md-reply { padding: 3px 0 3px 9px; border-left: 2px solid alpha(@accent_color, 0.6); }
+    \\.md-editor textview, .md-editor textview text, .md-editor scrolledwindow { background: transparent; border: none; box-shadow: none; outline: none; }
+    \\.md-editor textview { padding: 6px 0; }
+    \\.md-review button { min-width: 0; min-height: 26px; padding: 2px 9px; }
+    \\.md-review .md-note button { font-size: 0.91em; }
+    \\button.md-pin { min-width: 0; min-height: 0; padding: 0; margin: 0; border: none; border-radius: 100%; font-size: 0.75em; font-weight: 700; }
+    \\.md-review button.n1, button.md-pin.n1 { color: mix(@yellow_4,@view_fg_color,0.34); background: alpha(@yellow_4,0.12); }
+    \\.md-review button.n2, button.md-pin.n2 { color: mix(@blue_3,@view_fg_color,0.34); background: alpha(@blue_3,0.12); }
+    \\.md-review button.n3, button.md-pin.n3 { color: mix(@pink_3,@view_fg_color,0.34); background: alpha(@pink_3,0.12); }
+    \\.md-review button.n4, button.md-pin.n4 { color: mix(@teal_3,@view_fg_color,0.34); background: alpha(@teal_3,0.12); }
+    \\.md-review button.n5, button.md-pin.n5 { color: mix(@purple_2,@view_fg_color,0.34); background: alpha(@purple_2,0.12); }
+    \\.md-review button.n6, button.md-pin.n6 { color: mix(@orange_3,@view_fg_color,0.34); background: alpha(@orange_3,0.12); }
+    \\.renux-document .md-selection { padding: 4px; border-radius: 12px; box-shadow: 0 3px 12px alpha(black,0.21); }
     \\.pane-tools > * { margin-left: 2px; }
     \\.pane-title .title { font-weight: 500; font-size: 0.95em; }
     \\.pane-card:not(.focused) .pane-title .title { color: @renux_secondary; }
@@ -651,6 +674,7 @@ pub const App = struct {
         a.applyTheme();
         useAppIcon();
         a.window = adw.ApplicationWindow.new(a.app.as(gtk.Application));
+        _ = gdk.Clipboard.signals.changed.connect(a.window.as(gtk.Widget).getClipboard(), ?*anyopaque, &clipboardChanged, null, .{});
         const win = a.window.as(gtk.Window);
         _ = gtk.Window.signals.close_request.connect(win, *App, &closingWindow, a, .{});
         win.setDefaultSize(1180, 760);
@@ -973,8 +997,6 @@ pub const App = struct {
             if (a.single == null) settings.addHost(settings.labelFor(url), url);
             _ = a.addHost(settings.labelFor(url), url);
         };
-        updates_app = a;
-        updates.changed = &updateKnown;
         if (a.hosts.items.len == 0) {
             if (a.single != null) a.singleError("Install Rex to open a local window") else a.stack.setVisibleChildName("connect");
         }
@@ -1404,15 +1426,23 @@ pub const App = struct {
         // Find in the pane: Command+F on a Mac, Ctrl+Shift+F elsewhere, as terminals have it.
         const find_mods: u4 = if (builtin.os.tag == .macos) keys.super else keys.ctrl | keys.shift;
         if ((keyval == 'f' or keyval == 'F') and mods == find_mods) {
-            a.openFind();
+            if (tv.document) |doc| doc.search.open(false) else a.openFind();
             return .taken;
         }
         const focus = a.window.as(gtk.Root).getFocus();
         if (focus) |f| {
-            if (f == pane) return .left;
+            if (f == pane or ws.inPicker(f)) return .left;
             inline for (.{ gtk.Text, gtk.TextView }) |T| {
                 if (f.getAncestor(T.getGObjectType()) != null) return .left;
             }
+            if (tv.document) |doc| if (!termview.chordPending() and f.isAncestor(doc.root) != 0) {
+                if (keyval == gdk.KEY_Tab or keyval == gdk.KEY_ISO_Left_Tab) return .left;
+                if (keyval == gdk.KEY_Return or keyval == gdk.KEY_space) {
+                    if (f.getAncestor(gtk.Button.getGObjectType()) != null or f.getAncestor(gtk.Expander.getGObjectType()) != null) return .left;
+                }
+                // Preserve text selection: do not transfer focus to the hidden terminal.
+                if (doc.key(keyval, mods)) return .taken;
+            };
         }
         if (keys.isModifier(keyval)) return .left;
         // With the keyboard in the activity panel, its keys move through the rows there. Any
@@ -1722,20 +1752,8 @@ pub const App = struct {
         for (a.hosts.items) |h| updates.check(h.server.rex_version);
     }
 
-    /// Says once, for each release, that a server could be updated to it. A Mac's Rex updates
-    /// itself, so only servers that get Rex from a package are spoken for.
-    fn announceUpdate(a: *App) void {
-        if (a.single != null) return;
-        for (a.hosts.items) |h| {
-            const s = h.server;
-            const newer = updates.available(s.rex_version) orelse continue;
-            const platform = s.platform orelse continue;
-            if (std.mem.startsWith(u8, platform, "darwin")) continue;
-            if (std.mem.eql(u8, settings.current.rex_update_told, newer)) continue;
-            var buf: [256]u8 = undefined;
-            s.notifyMessage(std.fmt.bufPrint(&buf, "Rex {s} is out. Update Rex on {s} with that computer's package manager.", .{ newer, h.label }) catch continue);
-            settings.setString(&settings.current.rex_update_told, newer);
-        }
+    fn clipboardChanged(_: *gdk.Clipboard, _: ?*anyopaque) callconv(.c) void {
+        server_mod.Server.clipboardChanged();
     }
 
     fn serverChanged(ctx: *anyopaque, what: server_mod.Change, session_id: ?[]const u8) void {
@@ -1771,7 +1789,6 @@ pub const App = struct {
                     a.showState();
                 }
                 a.rebuildSidebar();
-                a.announceUpdate();
             },
             .session_created => if (here) {
                 if (session_id == null) {
@@ -1844,6 +1861,7 @@ pub const App = struct {
             if (a.theme_for) |old| if (std.meta.eql(old, colors.?)) return;
         }
         a.theme_for = colors;
+        @import("../ui/document.zig").theme_generation +%= 1;
         // A forced scheme that the theme doesn't match uses a plain palette of that brightness.
         var source = colors orelse @import("../rex/stream.zig").Colors{};
         const theme_dark = theme.Palette.from(source).dark;
@@ -4456,7 +4474,10 @@ pub const App = struct {
             const tv = ws.focusedView() orelse return false;
             horizontal = tv.widget().getWidth() >= tv.widget().getHeight() * 2;
         } else if (!horizontal and !eql(u8, dir, "down") and !eql(u8, dir, "up")) return false;
-        t[0].newSplit(t[1], t[2], horizontal, eql(u8, dir, "left") or eql(u8, dir, "up"));
+        const before = eql(u8, dir, "left") or eql(u8, dir, "up");
+        if (settings.current.split_picker) {
+            a.workspace.?.pickSplit(horizontal, before);
+        } else t[0].newSplit(t[1], t[2], horizontal, before);
         return true;
     }
 
@@ -4960,16 +4981,15 @@ pub const App = struct {
     }
 
     fn splitRight(a: *App) void {
-        const t = a.target() orelse return;
-        t[0].newSplit(t[1], t[2], true, false);
+        _ = a.splitToward("right");
     }
 
     fn splitDown(a: *App) void {
-        const t = a.target() orelse return;
-        t[0].newSplit(t[1], t[2], false, false);
+        _ = a.splitToward("down");
     }
 
     fn closePane(a: *App) void {
+        if (a.workspace) |ws| if (ws.cancelPicker()) return;
         const t = a.target() orelse return;
         t[0].closeBlock(t[1], t[2]);
     }
@@ -5227,6 +5247,7 @@ pub const App = struct {
     }
 
     fn openFind(a: *App) void {
+        if (a.workspace) |ws| _ = ws.cancelPicker();
         if (a.focusedFind()) |f| f.open();
     }
 
@@ -5427,7 +5448,7 @@ pub const App = struct {
             \\.window-background {{ border-radius: {d}px; background-color: alpha(@renux_shell, {d:.2}); }}
             \\window.tight .workspace {{ background-color: transparent; }}
             \\.pane-card, .layer-card {{ background-color: transparent; }}
-            \\.pane-card .pane-title {{ background-color: alpha(@view_bg_color, {d:.2}); }}
+            \\.pane-card .pane-title, .pane-card .renux-document, .pane-card .renux-nvim, window.renux .renux-block-picker {{ background-color: alpha(@view_bg_color, {d:.2}); }}
             \\.board-column {{ background-color: alpha(@view_bg_color, {d:.2}); }}
             \\.board-card {{ background-color: alpha(@window_fg_color, 0.05); }}
             \\.board-card:hover {{ background-color: alpha(@window_fg_color, 0.09); }}
@@ -6419,11 +6440,6 @@ fn setSlot(slot: *?[]u8, value: ?[]const u8) void {
 // terminal capture another app's window without asking.
 
 var shot_app: ?*App = null;
-var updates_app: ?*App = null;
-
-fn updateKnown() void {
-    if (updates_app) |a| a.announceUpdate();
-}
 
 fn installShotHook(a: *App) void {
     shot_app = a;
@@ -6632,7 +6648,11 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
                 // As a real key goes: the window hears it first, and may keep it.
                 switch (a.routeKey(keyval, mods)) {
                     .taken => {},
-                    .left => _ = target.handleKey(keyval, mods),
+                    .left => if ((a.workspace orelse ws).picker) |pick| {
+                        if (mods == 0) _ = @import("../ui/block_picker.zig").key(pick.widget, keyval);
+                    } else {
+                        _ = target.handleKey(keyval, mods);
+                    },
                     .to_pane => {
                         _ = target.widget().grabFocus();
                         _ = target.handleKey(keyval, mods);

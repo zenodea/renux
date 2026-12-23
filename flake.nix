@@ -27,7 +27,7 @@
               ln -s ${ghostty} third_party/ghostty
             '';
             nativeBuildInputs = with pkgs; [ zig_0_17 pkg-config wrapGAppsHook4 ];
-            buildInputs = with pkgs; [ gtk4 libadwaita librsvg poppler libepoxy fontconfig glib-networking ];
+            buildInputs = with pkgs; [ gtk4 libadwaita librsvg poppler md4c tree-sitter libepoxy fontconfig glib-networking ];
             # Ghostty's package set also provides gobject; build.zig.zon must keep Ghostty's URL and hash.
             zigBuildFlags = [ "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}" "-Doptimize=ReleaseFast" ];
             meta = {
