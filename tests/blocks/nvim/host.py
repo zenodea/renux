@@ -33,8 +33,10 @@ class GuiTests(unittest.IsolatedAsyncioTestCase):
     async def poll(self, **changes):
         result = await self.call('gui', **(self.args | changes))
         self.assertLess(len(json.dumps(result, separators=(',', ':'))), 224 * 1024)
-        if any(e[0] == 'flush' for e in result['redraw']):
+        flushed = any(e[0] == 'flush' for e in result['redraw'])
+        if flushed:
             self.assertEqual(result['redraw'][-1][0], 'flush')
+        self.assertEqual('windows' in result, flushed and result.get('composed', False))
         self.args['seq'] = result['seq']
         return result
 
@@ -150,6 +152,61 @@ vim.ui_attach(vim.api.nvim_create_namespace('test'), {ext_cmdline=true}, functio
         self.assertTrue((await self.poll())['composed'])
         self.assertTrue((await self.poll(client='two', seq=0))['composed'])
         self.assertTrue((await self.poll())['composed'])
+
+    async def test_composed_split_geometry_tracks_flushed_frames(self):
+        config = Path.home() / '.config/nvim'
+        config.mkdir(parents=True)
+        (config / 'init.lua').write_text('''
+local ok, ui2 = pcall(require, 'vim._core.ui2')
+if ok then ui2.enable() else vim.o.pumheight = 5 end
+vim.o.laststatus = 2
+''')
+        self.file.write_text('abcdefghijklmnopqrstuvwxyz0123456789\n' * 200)
+        await self.call('open', path=self.file.name)
+        with patch.object(ui, '_REPLY_LIMIT', 8192):
+            first = await self.poll()
+            self.assertTrue(first['composed'])
+            self.assertNotIn('windows', first)
+            async with asyncio.timeout(2):
+                while 'windows' not in (reply := await self.poll()):
+                    await asyncio.sleep(.016)
+        original, = reply['windows']
+        self.assertEqual(original[1:], [0, 0, 80, 22])
+        # Updates must not rely on the periodic editor status query.
+        self.block.app.views['one'].next_status = float('inf')
+
+        async def change(command, positions):
+            os.write(self.block.master, command)
+            async with asyncio.timeout(2):
+                while True:
+                    windows = (await self.poll()).get('windows', [])
+                    if [w[1:] for w in windows] == positions:
+                        return [w[0] for w in windows]
+                    await asyncio.sleep(.016)
+
+        left, right = await change(b':vsplit\r', [[0, 0, 40, 22], [41, 0, 39, 22]])
+        self.assertNotEqual(left, right)
+        self.assertEqual(right, original[0])
+        self.assertEqual(await change(b':vertical resize 25\r', [[0, 0, 25, 22], [26, 0, 54, 22]]),
+                         [left, right])
+        os.write(self.block.master, b'G')
+        viewport = await self.wait_event('renux_viewport')
+        self.assertEqual(viewport[:5], [1, 0, 0, 25, 22])
+        self.assertGreater(viewport[5], 22)
+        self.assertEqual(await change(b':close\r', [original[1:]]), [right])
+        self.assertEqual((await self.poll(seq=0))['windows'], [original])
+
+    async def test_live_gui_preferences_without_claiming_to_be_neovide(self):
+        await self.wait_event('win_pos')
+        os.write(self.block.master, b':lua vim.g.neovide_position_animation_length=0; vim.g.neovide_scale_factor=1.25; vim.g.neovide_floating_shadow=false\r')
+        async with asyncio.timeout(2):
+            while not (opts := (await self.poll()).get('prefs')):
+                await asyncio.sleep(.02)
+        self.assertEqual(opts, dict(position_animation_length=0, scale_factor=1.25, floating_shadow=False))
+        os.write(self.block.master, b':unlet g:neovide_scale_factor\r')
+        async with asyncio.timeout(2):
+            while 'scale_factor' in (await self.poll())['prefs']:
+                await asyncio.sleep(.02)
 
     async def test_live_tabline_and_completion_options(self):
         await self.wait_event('win_pos')

@@ -92,10 +92,26 @@ pub const Event = struct {
     pub fn jsonStringify(ev: Event, jw: anytype) !void {
         if (ev.tab) |id| return jw.write(.{ "tab", id });
         if (ev.popup) |i| return jw.write(.{ "popup", i });
-        const names = [_][]const u8{ "", "S", "C", "SC", "A", "SA", "CA", "SCA" };
-        return jw.write(.{ "mouse", ev.button, ev.action, names[ev.mods & 7], ev.grid, ev.row, ev.col });
+        const names = [_][]const u8{ "", "S", "C", "SC", "A", "SA", "CA", "SCA", "D", "SD", "CD", "SCD", "AD", "SAD", "CAD", "SCAD" };
+        return jw.write(.{ "mouse", ev.button, ev.action, names[ev.mods], ev.grid, ev.row, ev.col });
     }
 };
+
+// nvim_input_mouse shares one position across pending events. Let Neovim
+// process a press before a fast drag overwrites its anchor.
+pub fn batch(events: []const Event) []const Event {
+    for (events, 0..) |ev, i| {
+        const first = events[0];
+        if (ev.grid != first.grid or ev.row != first.row or ev.col != first.col) return events[0..i];
+    }
+    return events;
+}
+
+pub fn typing(e: *Editor) void {
+    if (!e.model.mousehide or !e.visible() or e.button != null or e.root.getCursor() != null) return;
+    if (e.paint.selection) |s| if (s.dragging) return;
+    e.root.setCursorFromName("none");
+}
 
 pub fn attach(e: *Editor) void {
     const root = e.root;
@@ -163,12 +179,17 @@ fn mouse(e: *Editor, ctl: *gtk.EventController, button: []const u8, action: []co
         if (e.hover) |previous| if (std.meta.eql(previous, hit)) return;
         e.hover = hit;
     } else e.hover = null;
-    enqueue(e, .{ .button = button, .action = action, .mods = keys.modsFromGdk(@bitCast(ctl.getCurrentEventState())), .grid = hit.grid, .row = hit.row, .col = hit.col });
+    const state: u32 = @bitCast(ctl.getCurrentEventState());
+    var mods = keys.modsFromGdk(state);
+    // X11 pointer events can carry only Mod4 for Super.
+    if (@import("builtin").os.tag == .linux and state & (1 << 6) != 0) mods |= keys.super;
+    enqueue(e, .{ .button = button, .action = action, .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col });
 }
 
 fn press(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callconv(.c) void {
     if (e.retired) return;
     scrolling.stopCoast(e);
+    e.root.setCursor(null);
     _ = e.term.widget().grabFocus();
     if (!e.term.active_pane) if (e.term.on_focus) |f| f.f(f.ctx, e.term.block_id);
     e.x = x;
@@ -215,6 +236,9 @@ fn release(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callc
 }
 
 fn onMotion(ctl: *gtk.EventControllerMotion, x: f64, y: f64, e: *Editor) callconv(.c) void {
+    // GTK can synthesize motion after a redraw even if the pointer didn't move.
+    if (e.x == x and e.y == y) return;
+    e.root.setCursor(null);
     e.x = x;
     e.y = y;
     if (e.paint.selection) |*s| {

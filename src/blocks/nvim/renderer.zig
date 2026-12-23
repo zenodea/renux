@@ -11,7 +11,9 @@ const cairo = @import("cairo");
 const pango = @import("pango");
 const pangocairo = @import("pangocairo");
 const grid = @import("grid.zig");
+const json = @import("../../util/json.zig");
 const images = @import("images.zig");
+const split = @import("split.zig");
 const termview = @import("../../terminal/termview.zig");
 const boxdraw = @import("../../terminal/boxdraw.zig");
 const settings = @import("../../settings/settings.zig");
@@ -34,15 +36,18 @@ fn rect(cr: *cairo.Context, color: u32, alpha: f64, x: f64, y: f64, w: f64, h: f
 
 // File trees reserve a real space after a single-cell Nerd Font icon. Borrow
 // the ink area, not the grid column: hit testing and following text stay put.
-fn iconSpace(cells: []const grid.Cell, i: usize) bool {
-    if (i + 1 >= cells.len or !std.mem.eql(u8, cells[i + 1].text(), " ")) return false;
+fn iconCells(cells: []const grid.Cell, i: usize) ?f64 {
     const glyph = cells[i].text();
-    if (glyph.len < 3 or glyph.len > 4 or (std.unicode.utf8ByteSequenceLength(glyph[0]) catch return false) != glyph.len) return false;
-    const cp = std.unicode.utf8Decode(glyph) catch return false;
-    return switch (cp) {
-        0xe000...0xe09f, 0xe100...0xf8ff, 0xf0000...0xffffd => true,
-        else => false, // Keep Powerline separators and ordinary glyphs on the grid.
-    };
+    if (glyph.len < 3 or glyph.len > 4 or (std.unicode.utf8ByteSequenceLength(glyph[0]) catch return null) != glyph.len) return null;
+    const cp = std.unicode.utf8Decode(glyph) catch return null;
+    switch (cp) {
+        0xe000...0xe09f, 0xe100...0xf8ff, 0xf0000...0xffffd => {},
+        else => return null, // Keep Powerline separators and ordinary glyphs on the grid.
+    }
+    if (i + 1 == cells.len) return 1;
+    const next = cells[i + 1].text();
+    if (next.len == 0) return 2;
+    return if (std.mem.eql(u8, next, " ")) 1.5 else 1;
 }
 
 fn boxCodepoint(text: []const u8) ?u32 {
@@ -86,21 +91,24 @@ fn drawBox(cr: *cairo.Context, cp: u32, color: u32, x: f64, y: f64, w: f64, h: f
     } else boxdraw.draw(cr, cp, x, 0, w, h);
 }
 
-fn shadow(cr: *cairo.Context, w: f64, h: f64, fg: u32) void {
+fn shadow(cr: *cairo.Context, w: f64, h: f64, fg: u32, radius: f64) void {
     cr.save();
     defer cr.restore();
     // Leave the interior alone, including through winblend/pumblend.
     cr.rectangle(-12, -12, w + 24, h + 28);
-    cr.rectangle(0, 0, w, h);
+    draw.roundRect(cr, 0, 0, w, h, radius);
     cr.setFillRule(.even_odd);
     cr.clip();
     for (1..11) |i| {
         const d = px(i);
-        draw.roundRect(cr, -d, -d * 0.5, w + d * 2, h + d * 2, d);
+        draw.roundRect(cr, -d, -d * 0.5, w + d * 2, h + d * 2, radius + d);
         cr.setSourceRgba(0, 0, 0, 0.065 * (1 - d / 11));
         cr.fill();
     }
-    rect(cr, fg, 0.13, -1, -1, w + 2, h + 2);
+    const c = draw.channels(fg);
+    cr.setSourceRgba(c[0], c[1], c[2], 0.13);
+    draw.roundRect(cr, -1, -1, w + 2, h + 2, radius + 1);
+    cr.fill();
 }
 
 // Exact critically damped motion in seconds. Preserve velocity when another
@@ -142,13 +150,23 @@ const Bounds = struct {
     w: f64,
     h: f64,
     float_z: ?i32 = null,
+    radius: f64 = 0,
 
     fn contains(b: Bounds, x: f64, y: f64) bool {
-        return x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h;
+        if (x < b.x or x >= b.x + b.w or y < b.y or y >= b.y + b.h) return false;
+        if (b.radius == 0) return true;
+        const dx = @max(0, b.radius - @min(x - b.x, b.x + b.w - x));
+        const dy = @max(0, b.radius - @min(y - b.y, b.y + b.h - y));
+        return dx * dx + dy * dy <= b.radius * b.radius;
+    }
+
+    fn path(b: Bounds, cr: *cairo.Context) void {
+        if (b.radius == 0) return cr.rectangle(b.x, b.y, b.w, b.h);
+        draw.roundRect(cr, b.x, b.y, b.w, b.h, b.radius);
     }
 
     fn clip(b: Bounds, cr: *cairo.Context) void {
-        cr.rectangle(b.x, b.y, b.w, b.h);
+        b.path(cr);
         cr.clip();
     }
 
@@ -162,7 +180,7 @@ const Bounds = struct {
             if (peer.x >= b.x + b.w + 12 or peer.x + peer.w <= b.x - 12 or
                 peer.y >= b.y + b.h + 16 or peer.y + peer.h <= b.y - 12) continue;
             cr.rectangle(root.x, root.y, root.w, root.h);
-            cr.rectangle(peer.x, peer.y, peer.w, peer.h);
+            peer.path(cr);
             cr.clip();
         }
     }
@@ -173,13 +191,16 @@ const Slide = struct {
     row: i32,
     x: f64 = 0,
     y: f64 = 3,
-    vx: f64 = 0,
-    vy: f64 = 0,
+    remaining: f64,
 
     fn move(s: *Slide, p: *const Paint, g: *const grid.Grid) void {
-        // Follow small moves, but don't fly across the editor when an anchor flips.
-        s.x = std.math.clamp(s.x + px(s.col - g.col) * p.cell_w, -8, 8);
-        s.y = std.math.clamp(s.y + px(s.row - g.row) * p.cell_h, -8, 8);
+        if (s.col == g.col and s.row == g.row) return;
+        // ui2 can park a scratch float thousands of columns off-screen.
+        const root = p.model.grid(1) orelse return;
+        const on_screen = s.col < root.cols and s.row < root.rows and g.col < root.cols and g.row < root.rows;
+        s.x = if (on_screen) s.x + @round(px(s.col) * p.cell_w) - @round(px(g.col) * p.cell_w) else 0;
+        s.y = if (on_screen) s.y + px(s.row - g.row) * p.cell_h else 0;
+        s.remaining = p.position_time;
         s.col = g.col;
         s.row = g.row;
     }
@@ -207,9 +228,9 @@ const Layer = struct {
         gpa.free(l.rows);
     }
 
-    fn queue(l: *Layer, g: *const grid.Grid) void {
+    fn queue(l: *Layer, g: *const grid.Grid, far_lines: i32) void {
         if (g.scroll_rows == 0) return;
-        if (l.top != g.scroll_top or l.bot != g.scroll_bot or l.left != g.scroll_left or l.right != g.scroll_right) {
+        if (g.far_jump or l.top != g.scroll_top or l.bot != g.scroll_bot or l.left != g.scroll_left or l.right != g.scroll_right) {
             l.dy = 0;
             l.velocity = 0;
             l.pending = 0;
@@ -218,7 +239,9 @@ const Layer = struct {
         l.bot = g.scroll_bot;
         l.left = g.scroll_left;
         l.right = g.scroll_right;
-        l.pending +|= g.scroll_rows;
+        // gg/G and search jumps have no intervening rows to animate. Give
+        // them a short directional arrival, not a full screen of unrelated text.
+        l.pending +|= if (g.far_jump) std.math.clamp(g.scroll_rows, -far_lines, far_lines) else g.scroll_rows;
     }
 
     fn shift(l: *Layer, height: f64) void {
@@ -309,19 +332,33 @@ pub const Paint = struct {
     top_rows: u32 = 0,
     pad_x: f64 = 0,
     pad_y: f64 = 0,
+    pad_right: f64 = 0,
+    pad_bottom: f64 = 0,
+    position_time: f64 = 0.15,
+    scroll_time: f64 = 0.3,
+    far_lines: i32 = 1,
+    shadows: bool = true,
+    corner_radius: f64 = 0,
+    stroke_scale: f64 = 1,
+    base_scale: f64 = 1,
+    extra: [4]f64 = @splat(0),
     cell_w: f64 = 1,
     cell_h: f64 = 1,
     baseline: f64 = 0,
+    underline_width: f64 = 1,
     scale: f64 = 1,
     font: ?termview.Font = null,
     layout: ?*pango.Layout = null,
     layers: std.ArrayList(Layer) = .empty,
+    tiles: split.Layout = .{},
+    transition: ?split.Motion = null,
     dirty: bool = true,
     placements: u64 = 0,
     popup_info: bool = true,
     icon_font: ?*pango.FontDescription = null,
     tick: c_uint = 0,
     last_us: i64 = 0,
+    blink: ?struct { cursor: grid.Cursor, mode: u32, on: bool = true, timer: c_uint = 0 } = null,
 
     pub fn init(p: *Paint, area: *gtk.DrawingArea, model: *grid.Model, tv: *termview.TermView) void {
         p.term = tv;
@@ -340,6 +377,7 @@ pub const Paint = struct {
         const p: *Paint = @ptrCast(@alignCast(data.?));
         if (p.tick != 0) p.area.?.as(gtk.Widget).removeTickCallback(p.tick);
         p.tick = 0;
+        p.stopBlink();
         p.area = null;
     }
 
@@ -350,60 +388,119 @@ pub const Paint = struct {
         if (p.font) |*f| f.deinit();
         for (p.layers.items) |*layer| layer.deinit();
         p.layers.deinit(gpa);
+        p.stopSplit();
         p.* = .{};
     }
 
     // Convert Nvim's Family_Name:h14 style to Pango, retaining fallback families.
-    fn guiFont(spec: []const u8, scale: f64) termview.Font {
+    fn guiFont(source: ?termview.Font, spec: []const u8, scale: f64, opts: *cairo.FontOptions) struct { font: termview.Font, tracking: f64 } {
+        if (spec.len == 0) if (source) |f| return .{ .font = f.scaled(scale), .tracking = 0 };
+        var base = if (source) |f| f.scaled(1) else termview.Font.init("Monospace 12");
+        defer base.deinit();
         var names: [256:0]u8 = @splat(0);
         var len: usize = 0;
         var point_size: ?f64 = null;
+        var tracking: f64 = 0;
         var fonts = std.mem.tokenizeScalar(u8, spec, ',');
         while (fonts.next()) |item| {
             var parts = std.mem.splitScalar(u8, item, ':');
             const family = std.mem.trim(u8, parts.next().?, " ");
-            if (family.len == 0 or len + family.len + 1 > names.len) continue;
-            if (len != 0) {
+            if (len + family.len + 1 > names.len) continue;
+            if (len != 0 and family.len != 0) {
                 names[len] = ',';
                 len += 1;
             }
+            var escaped = false;
             for (family) |ch| {
-                names[len] = if (ch == '_') ' ' else ch;
+                if (!escaped and ch == '\\') {
+                    escaped = true;
+                    continue;
+                }
+                names[len] = if (!escaped and ch == '_') ' ' else ch;
+                escaped = false;
                 len += 1;
             }
             while (parts.next()) |part| {
-                if (point_size == null and std.mem.startsWith(u8, part, "h")) {
+                if (part.len == 0) continue;
+                if (part[0] == 'h' or part[0] == 'w') {
                     const points = std.fmt.parseFloat(f64, part[1..]) catch continue;
-                    if (points >= 4 and points <= 96) point_size = points;
+                    if (part[0] == 'h') {
+                        if (point_size == null and points >= 4 and points <= 96) point_size = points;
+                    } else if (@abs(points) <= 96) tracking = points;
+                    continue;
                 }
+                if (std.mem.eql(u8, part, "b")) base.regular.setWeight(.bold);
+                if (std.mem.eql(u8, part, "i")) base.regular.setStyle(.italic);
+                if (std.mem.eql(u8, part, "#e-alias")) opts.setAntialias(.none);
+                if (std.mem.eql(u8, part, "#e-antialias")) opts.setAntialias(.gray);
+                if (std.mem.eql(u8, part, "#e-subpixelantialias")) opts.setAntialias(.subpixel);
+                if (std.mem.eql(u8, part, "#h-none")) opts.setHintStyle(.none);
+                if (std.mem.eql(u8, part, "#h-slight")) opts.setHintStyle(.slight);
+                if (std.mem.eql(u8, part, "#h-normal")) opts.setHintStyle(.medium);
+                if (std.mem.eql(u8, part, "#h-full")) opts.setHintStyle(.full);
             }
         }
-        var base = if (termview.font) |f| f.scaled(1) else termview.Font.init("Monospace 12");
-        defer base.deinit();
-        if (len > 0) base.regular.setFamily(&names);
-        if (point_size) |points| base.regular.setSize(@intFromFloat(points * pango.SCALE));
-        return base.scaled(scale);
+        if (len > 0) {
+            // Leave the pane font and bundled symbols behind explicit fallbacks.
+            var buf: [512]u8 = undefined;
+            const families = if (base.regular.getFamily()) |rest|
+                std.fmt.bufPrintSentinel(&buf, "{s},{s}", .{ names[0..len], std.mem.span(rest) }, 0) catch names[0..len :0]
+            else
+                names[0..len :0];
+            base.regular.setFamily(families.ptr);
+        }
+        if (point_size) |points| base.regular.setSize(@intFromFloat(@round(points * pango.SCALE)));
+        return .{ .font = base.scaled(scale), .tracking = tracking * scale };
+    }
+
+    // Optional GUI globals are sampled with the title, not on every key.
+    // User zoom is relative to the configured scale and survives status polls.
+    pub fn configure(p: *Paint, prefs: ?json.Value) bool {
+        p.position_time = std.math.clamp(json.float(prefs, "position_animation_length") orelse 0.15, 0, 2);
+        p.scroll_time = std.math.clamp(json.float(prefs, "scroll_animation_length") orelse 0.3, 0, 2);
+        p.far_lines = @intCast(std.math.clamp(json.int(prefs, "scroll_animation_far_lines") orelse 1, 0, 64));
+        const shadows = json.boolean(prefs, "floating_shadow") orelse true;
+        const corner = std.math.clamp(json.float(prefs, "floating_corner_radius") orelse 0, 0, 1);
+        const stroke = std.math.clamp(json.float(prefs, "underline_stroke_scale") orelse 1, 0, 8);
+        if (shadows != p.shadows or corner != p.corner_radius or stroke != p.stroke_scale) {
+            p.shadows = shadows;
+            p.corner_radius = corner;
+            p.stroke_scale = stroke;
+            p.dirty = true;
+            if (p.area) |area| area.as(gtk.Widget).queueDraw();
+        }
+        const scale = std.math.clamp(json.float(prefs, "scale_factor") orelse 1, 0.4, 4);
+        var extra: [4]f64 = undefined;
+        inline for (.{ "left", "top", "right", "bottom" }, 0..) |edge, i| {
+            extra[i] = @round(std.math.clamp(json.float(prefs, "padding_" ++ edge) orelse 0, 0, 64));
+        }
+        if (scale == p.base_scale and std.meta.eql(extra, p.extra)) return false;
+        p.extra = extra;
+        p.scale = std.math.clamp(p.scale * scale / p.base_scale, 0.4, 4);
+        p.base_scale = scale;
+        return true;
     }
 
     pub fn fontChanged(p: *Paint) void {
         const layout = p.layout orelse return;
         if (p.font) |*f| f.deinit();
         const custom = std.mem.sliceTo(&p.model.guifont, 0);
-        p.font = if (custom.len != 0) guiFont(custom, p.scale) else if (termview.font) |f| f.scaled(p.scale) else termview.Font.init("Monospace 12");
+        const prefs = &settings.current;
+        const opts = cairo.FontOptions.create();
+        defer opts.destroy();
+        opts.setAntialias(if (prefs.font_smoothing) .default else .none);
+        const gui = guiFont(p.term.fontOf(), custom, p.scale, opts);
+        p.font = gui.font;
         // Prefer the full-width symbols face when installed; the bundled mono
         // face remains the fallback for machines without a Nerd Font.
         if (p.icon_font) |desc| desc.free();
         p.icon_font = p.font.?.regular.copy();
         if (p.icon_font) |desc| if (desc.getFamily()) |family| {
-            var buf: [512]u8 = undefined;
+            desc.setWeight(.normal);
+            desc.setStyle(.normal);
+            var buf: [544]u8 = undefined;
             if (std.fmt.bufPrintSentinel(&buf, "Symbols Nerd Font,{s}", .{std.mem.span(family)}, 0)) |names| desc.setFamily(names.ptr) else |_| {}
         };
-        const prefs = &settings.current;
-        p.pad_x = termview.pad_x;
-        p.pad_y = termview.pad_y;
-        const opts = cairo.FontOptions.create();
-        defer opts.destroy();
-        opts.setAntialias(if (prefs.font_smoothing) .default else .none);
         pangocairo.contextSetFontOptions(layout.getContext(), opts);
         layout.contextChanged();
         layout.setFontDescription(p.font.?.regular);
@@ -413,7 +510,11 @@ pub const Paint = struct {
         var height: c_int = 0;
         layout.getSize(&width, &height);
         const natural = @ceil(px(height) / pango.SCALE);
-        p.cell_w = @max(1, px(width) / pango.SCALE / 40 + prefs.letter_spacing);
+        p.underline_width = boxdraw.lineThickness(natural);
+        const dpi = pangocairo.contextGetResolution(layout.getContext());
+        const advance_px = px(width) / pango.SCALE / 40;
+        const spacing = prefs.letter_spacing + gui.tracking * (if (dpi > 0) dpi else 96) / 72;
+        p.cell_w = @max(1, advance_px + spacing);
         p.cell_h = @max(1, @round(natural * prefs.line_height));
         p.baseline = px(layout.getBaseline()) / pango.SCALE + @floor((p.cell_h - natural) / 2);
         // The overlay's Pango context can round differently from the terminal's.
@@ -425,24 +526,38 @@ pub const Paint = struct {
         const extra = @max(1 - p.cell_h, px(p.model.linespace));
         p.cell_h += extra;
         p.baseline += @floor(extra / 2);
-        termview.setTextAttrs(layout, prefs.letter_spacing);
+        termview.setTextAttrs(layout, @max(1 - advance_px, spacing));
         for (p.layers.items) |*layer| layer.deinit();
         p.layers.clearRetainingCapacity();
+        p.stopSplit();
+        p.tiles = .{};
         p.look.cursor_visible = false;
         p.dirty = true;
         if (p.area) |a| a.as(gtk.Widget).queueDraw();
     }
 
     pub fn zoom(p: *Paint, delta: i32) bool {
-        const next = if (delta == 0) 1 else std.math.clamp(p.scale * std.math.pow(f64, 1.1, px(delta)), 0.4, 4);
+        const next = if (delta == 0) p.base_scale else std.math.clamp(p.scale * std.math.pow(f64, 1.1, px(delta)), 0.4, 4);
         if (next == p.scale) return false;
         p.scale = next;
         p.fontChanged();
         return true;
     }
 
-    pub fn size(p: *const Paint, width: c_int, height: c_int) Size {
-        return .{ .cols = @intFromFloat(@max(0, (px(width) - 2 * p.pad_x) / p.cell_w)), .rows = @intFromFloat(@max(0, (px(height) - 2 * p.pad_y) / p.cell_h)) };
+    // In a small split, drop optional padding before it squeezes out the
+    // command line. Restore it automatically when the split grows again.
+    fn fitPadding(p: *Paint, width: c_int, height: c_int) void {
+        const wide = px(width) >= 2 * termview.pad_x + p.extra[0] + p.extra[2] + 4 * p.cell_w;
+        const tall = px(height) >= 2 * termview.pad_y + p.extra[1] + p.extra[3] + 4 * p.cell_h;
+        p.pad_x = termview.pad_x + if (wide) p.extra[0] else 0;
+        p.pad_right = termview.pad_x + if (wide) p.extra[2] else 0;
+        p.pad_y = termview.pad_y + if (tall) p.extra[1] else 0;
+        p.pad_bottom = termview.pad_y + if (tall) p.extra[3] else 0;
+    }
+
+    pub fn size(p: *Paint, width: c_int, height: c_int) Size {
+        p.fitPadding(width, height);
+        return .{ .cols = @intFromFloat(@max(0, (px(width) - p.pad_x - p.pad_right) / p.cell_w)), .rows = @intFromFloat(@max(0, (px(height) - p.pad_y - p.pad_bottom) / p.cell_h)) };
     }
 
     fn bounds(p: *const Paint, g: *const grid.Grid) Bounds {
@@ -453,6 +568,7 @@ pub const Paint = struct {
             .h = px(g.rows) * p.cell_h,
             .float_z = if (g.visible and g.floating) g.zindex else null,
         };
+        if (g.floating) b.radius = @min(p.corner_radius * p.cell_h, b.w / 2, b.h / 2);
         if (g.floating) for (p.layers.items) |*l| {
             if (l.id != g.id) continue;
             if (l.slide) |s| {
@@ -465,15 +581,20 @@ pub const Paint = struct {
     }
 
     pub fn hit(p: *const Paint, widget_x: f64, widget_y: f64) Hit {
-        const x = widget_x - p.pad_x;
-        const y = widget_y - p.pad_y;
+        var x = widget_x - p.pad_x;
+        var y = widget_y - p.pad_y;
         var result: Hit = .{};
         if (p.area) |a| {
             const w = a.as(gtk.Widget);
-            if (p.menu(px(w.getWidth()) - 2 * p.pad_x, px(w.getHeight()) - 2 * p.pad_y)) |m| {
+            if (p.menu(px(w.getWidth()) - p.pad_x - p.pad_right, px(w.getHeight()) - p.pad_y - p.pad_bottom)) |m| {
                 if (x >= m.x and x < m.x + m.w and y >= m.y and y < m.y + m.h)
                     result.popup = m.first + @as(usize, @intFromFloat((y - m.y) / p.cell_h));
             }
+        }
+        if (p.transition) |m| {
+            const pos = m.map(.{ x, y }, true);
+            x = pos[0];
+            y = pos[1];
         }
         var grids = std.mem.reverseIterator(p.model.grids.items);
         while (grids.next()) |g| {
@@ -495,6 +616,54 @@ pub const Paint = struct {
         return result;
     }
 
+    fn stopSplit(p: *Paint) void {
+        if (p.transition) |m| if (m.previous) |s| s.destroy();
+        p.transition = null;
+    }
+
+    // Capture only on a layout change, before updateLayers releases resized
+    // grids. Row recordings contain no cursor and keep their own font refs.
+    fn outgoing(p: *Paint, m: split.Motion) ?*cairo.Surface {
+        const surface = cairo.Surface.recordingCreate(.color_alpha, &.{ .x = m.lo[0], .y = m.lo[1], .width = m.hi[0] - m.lo[0], .height = m.hi[1] - m.lo[1] });
+        const cr = cairo.Context.create(surface);
+        defer cr.destroy();
+        for (0..p.tiles.len + 1) |i| {
+            if (p.tiles.composed and i != 0) break;
+            const tile = if (i == 0) split.Tile{ .id = 1, .lo = .{ 0, px(p.top_rows) * p.cell_h }, .hi = .{ px(p.tiles.cols) * p.cell_w, px(p.tiles.rows + p.top_rows) * p.cell_h } } else p.tiles.tiles[i - 1];
+            if (tile.hi[0] <= m.lo[0] or tile.lo[0] >= m.hi[0] or tile.hi[1] <= m.lo[1] or tile.lo[1] >= m.hi[1]) continue;
+            const layer = for (p.layers.items) |*l| {
+                if (l.id == tile.id) break l;
+            } else {
+                surface.destroy();
+                return null;
+            };
+            cr.save();
+            cr.translate(tile.lo[0], tile.lo[1]);
+            cr.rectangle(0, 0, tile.hi[0] - tile.lo[0], tile.hi[1] - tile.lo[1]);
+            cr.clip();
+            cr.setOperator(.clear);
+            cr.paint();
+            cr.setOperator(.over);
+            layer.show(p, cr);
+            cr.restore();
+        }
+        return surface;
+    }
+
+    pub fn layoutChanged(p: *Paint, windows: []const std.json.Value) void {
+        const next = split.Layout.read(p.model, windows, .{ p.cell_w, p.cell_h }, p.top_rows);
+        if (p.tiles.same(&next)) return;
+        defer p.tiles = next;
+        const w = p.area.?.as(gtk.Widget);
+        if (p.position_time == 0 or w.getMapped() == 0 or adw.getEnableAnimations(w) == 0) return p.stopSplit();
+        var m = split.Motion.init(&p.tiles, &next) orelse return p.stopSplit();
+        m.remaining = p.position_time;
+        if (p.transition) |old| m.retarget(old);
+        p.stopSplit();
+        m.previous = p.outgoing(m) orelse return;
+        p.transition = m;
+    }
+
     pub fn changed(p: *Paint) void {
         const w = (p.area orelse return).as(gtk.Widget);
         const motion = w.getMapped() != 0 and adw.getEnableAnimations(w) != 0;
@@ -511,7 +680,8 @@ pub const Paint = struct {
             p.selection = null;
         };
         p.dirty = true;
-        var moving = false;
+        if (!motion) p.stopSplit();
+        var moving = p.transition != null;
         var i: usize = 0;
         while (i < p.layers.items.len) {
             const l = &p.layers.items[i];
@@ -521,8 +691,8 @@ pub const Paint = struct {
                 _ = p.layers.swapRemove(i);
                 continue;
             }
-            if (!motion or !g.?.floating) l.slide = null;
-            if (motion) l.queue(g.?) else {
+            if (!motion or !g.?.floating or p.position_time == 0) l.slide = null;
+            if (motion and p.scroll_time > 0) l.queue(g.?, p.far_lines) else {
                 l.pending = 0;
                 l.dy = 0;
                 l.velocity = 0;
@@ -530,10 +700,10 @@ pub const Paint = struct {
             moving = moving or l.pending != 0 or l.dy != 0;
             i += 1;
         }
-        if (motion) for (p.model.grids.items) |*g| {
+        if (motion and p.position_time > 0) for (p.model.grids.items) |*g| {
             if (!g.visible or !g.floating) continue;
             const l = p.layerFor(g) orelse continue;
-            if (l.slide) |*s| s.move(p, g) else l.slide = .{ .col = g.col, .row = g.row };
+            if (l.slide) |*s| s.move(p, g) else l.slide = .{ .col = g.col, .row = g.row, .remaining = p.position_time };
             moving = moving or l.slide.?.x != 0 or l.slide.?.y != 0;
         };
         return moving;
@@ -548,11 +718,16 @@ pub const Paint = struct {
         var moving = false;
         for (p.layers.items) |*l| {
             if (motion) l.shift(p.cell_h) else l.pending = 0;
-            moving = advance(&l.dy, &l.velocity, seconds, 41) or moving;
+            moving = advance(&l.dy, &l.velocity, seconds, 4 / @max(0.001, p.scroll_time)) or moving;
             if (l.slide) |*s| {
-                moving = advance(&s.x, &s.vx, seconds, 72) or moving;
-                moving = advance(&s.y, &s.vy, seconds, 72) or moving;
+                const ratio = split.decay(&s.remaining, p.position_time, seconds);
+                s.x *= ratio;
+                s.y *= ratio;
+                moving = moving or @abs(s.x) >= 0.5 or @abs(s.y) >= 0.5;
             }
+        }
+        if (p.transition) |*m| {
+            if (m.step(seconds, p.position_time)) moving = true else p.stopSplit();
         }
         if (!moving) p.tick = 0;
         w.queueDraw();
@@ -562,23 +737,36 @@ pub const Paint = struct {
     fn paint(_: *gtk.DrawingArea, cr: *cairo.Context, widget_w: c_int, widget_h: c_int, data: ?*anyopaque) callconv(.c) void {
         const p: *Paint = @ptrCast(@alignCast(data.?));
         p.look.cursor_visible = false;
+        defer if (!p.look.cursor_visible) p.stopBlink();
         defer if (termview.on_drawn) |drawn| drawn(p.term);
         // Leave the default background clear so the Renux pane shows through.
-        const width = px(widget_w) - 2 * p.pad_x;
-        const height = px(widget_h) - 2 * p.pad_y;
+        p.fitPadding(widget_w, widget_h);
+        const width = px(widget_w) - p.pad_x - p.pad_right;
+        const height = px(widget_h) - p.pad_y - p.pad_bottom;
         if (width <= 0 or height <= 0) return;
         cr.save();
         defer cr.restore();
         cr.translate(p.pad_x, p.pad_y);
         cr.rectangle(0, 0, width, height);
         cr.clip();
-        images.draw(p, cr, false);
-        p.drawGrids(cr, width, height);
-        images.draw(p, cr, true);
+        if (p.transition) |m| {
+            const live = cairo.Surface.recordingCreate(.color_alpha, &.{ .x = 0, .y = 0, .width = width, .height = height });
+            defer live.destroy();
+            const scene = cairo.Context.create(live);
+            p.drawScene(scene, width, height);
+            scene.destroy();
+            m.show(cr, live, width, height);
+        } else p.drawScene(cr, width, height);
         if (p.menu(width, height)) |m| {
             p.drawMenu(cr, m);
             if (p.popup_info) p.drawInfo(cr, m, width, height);
         }
+    }
+
+    fn drawScene(p: *Paint, cr: *cairo.Context, width: f64, height: f64) void {
+        images.draw(p, cr, false);
+        p.drawGrids(cr, width, height);
+        images.draw(p, cr, true);
     }
 
     fn drawGrids(p: *Paint, cr: *cairo.Context, width: f64, height: f64) void {
@@ -616,7 +804,7 @@ pub const Paint = struct {
                 cr.save();
                 b.excludePeers(cr, root, boxes[0..index]);
                 cr.translate(b.x, b.y);
-                shadow(cr, b.w, b.h, p.model.highlight(0).fg);
+                if (p.shadows) shadow(cr, b.w, b.h, p.model.highlight(0).fg, b.radius);
                 cr.restore();
             }
             b.clip(cr);
@@ -668,6 +856,7 @@ pub const Paint = struct {
         const overlay = g.floating or (g.zindex > 0 and g.id != grid.cmdline_id and g.row >= 0);
         var hash = std.hash.Wyhash.init(@intFromBool(overlay));
         std.hash.autoHash(&hash, p.model.defaults.bg);
+        std.hash.autoHash(&hash, @as(u64, @bitCast(p.stroke_scale)));
         var prev: ?u32 = null;
         var has_image = false;
         for (cells) |*cell| {
@@ -703,10 +892,7 @@ pub const Paint = struct {
             const w = @round(px(b) * p.cell_w) - x;
             if (overlay or hl.bg != p.model.defaults.bg or hl.reverse)
                 rect(cr, hl.bg, 1 - px(hl.blend orelse 0) / 100, x, 0, w, p.cell_h);
-            if (hl.undercurl) {
-                draw.setColor(cr, hl.sp);
-                pangocairo.showErrorUnderline(cr, x, p.cell_h - 3, w, 3);
-            } else if (hl.underline) rect(cr, hl.sp, 1, x, p.cell_h - 2, w, 1);
+            if (hl.underline != .none) p.drawUnderline(cr, hl, x, w);
             if (hl.strikethrough) rect(cr, hl.fg, 1, x, @floor(p.cell_h * 0.55), w, 1);
             a = b;
         }
@@ -746,8 +932,8 @@ pub const Paint = struct {
                     continue;
                 }
                 const wide = a + 1 < cells.len and cells[a + 1].text().len == 0;
-                if (iconSpace(cells, a)) {
-                    p.iconAt(cr, hl, text, x, 0);
+                if (iconCells(cells, a)) |cols| {
+                    p.iconAt(cr, hl, text, x, 0, cols);
                 } else p.textAt(cr, hl, text, x, 0, if (wide) 2 * p.cell_w else p.cell_w);
                 a += 1;
             } else {
@@ -758,14 +944,46 @@ pub const Paint = struct {
         }
     }
 
-    fn iconAt(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, text: []const u8, x: f64, y: f64) void {
+    fn drawUnderline(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, x: f64, w: f64) void {
+        const t = std.math.clamp(@round(p.underline_width * p.stroke_scale), 1, @max(1, @floor(p.cell_h / 3)));
+        const y = @max(0, @min(@round(p.baseline) + 2 * t, p.cell_h - 2 * t));
+        switch (hl.underline) {
+            .none => unreachable,
+            .single => rect(cr, hl.sp, 1, x, y, w, t),
+            .double => {
+                rect(cr, hl.sp, 1, x, @max(0, y - t), w, t);
+                rect(cr, hl.sp, 1, x, y + t, w, t);
+            },
+            .dotted, .dashed => {
+                cr.save();
+                defer cr.restore();
+                draw.setColor(cr, hl.sp);
+                cr.setLineWidth(t);
+                cr.setDash(&.{if (hl.underline == .dotted) t else 3 * t}, 1, x);
+                cr.moveTo(x, y + t / 2);
+                cr.lineTo(x + w, y + t / 2);
+                cr.stroke();
+            },
+            .curly => {
+                // Pango rounds to whole waves, which can spill into the next run.
+                cr.save();
+                defer cr.restore();
+                cr.rectangle(x, y - t, w, 3 * t);
+                cr.clip();
+                draw.setColor(cr, hl.sp);
+                pangocairo.showErrorUnderline(cr, x, y - t, w, 3 * t);
+            },
+        }
+    }
+
+    fn iconAt(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, text: []const u8, x: f64, y: f64, cols: f64) void {
         const layout = p.layout.?;
         layout.setFontDescription(p.icon_font orelse p.font.?.regular);
         layout.setText(@ptrCast(text.ptr), @intCast(text.len));
         var ink: pango.Rectangle = undefined;
         layout.getExtents(&ink, null);
         if (ink.f_width <= 0 or ink.f_height <= 0) return;
-        const extent = @min(1.5 * p.cell_w, 0.8 * p.cell_h);
+        const extent = @min(cols * p.cell_w, 0.8 * p.cell_h);
         const scale = extent * pango.SCALE / px(@max(ink.f_width, ink.f_height));
         cr.save();
         defer cr.restore();
@@ -793,27 +1011,79 @@ pub const Paint = struct {
         pangocairo.showLayout(cr, layout);
     }
 
+    fn stopBlink(p: *Paint) void {
+        if (p.blink) |b| if (b.timer != 0) {
+            _ = glib.Source.remove(b.timer);
+        };
+        p.blink = null;
+    }
+
+    fn blinkTick(data: ?*anyopaque) callconv(.c) c_int {
+        const p: *Paint = @ptrCast(@alignCast(data.?));
+        p.blink.?.timer = 0;
+        p.blink.?.on = !p.blink.?.on;
+        p.area.?.as(gtk.Widget).queueDraw();
+        return 0; // Only another paint of the focused cursor can rearm this.
+    }
+
+    fn blinkVisible(p: *Paint, timing: grid.Cursor.Blink) bool {
+        const c = p.model.cursor;
+        if (p.blink) |b| {
+            if (b.mode != p.model.mode or !std.meta.eql(b.cursor, c)) p.stopBlink();
+        }
+        const delay = if (p.blink) |b| (if (b.on) timing.on else timing.off) else timing.wait;
+        if (p.blink == null) p.blink = .{ .mode = p.model.mode, .cursor = c };
+        const b = &p.blink.?;
+        if (b.timer == 0) b.timer = glib.timeoutAdd(@max(50, delay), &blinkTick, p);
+        return b.on;
+    }
+
+    fn cursorShape(p: *Paint, focused: bool, x: f64, y: f64, w: f64, h: f64) termview.PaneCursor {
+        const c = p.model.cursor;
+        const prefs = &settings.current;
+        const style: c_int = switch (c.shape) {
+            .vertical => 0,
+            .block => 1,
+            .horizontal => 2,
+        };
+        const program = focused and prefs.cursor_style == .program;
+        // Don't also arm the shared terminal blink timer for a timed Nvim mode.
+        var shape: termview.PaneCursor = if (program and prefs.cursor_blink and c.blink != null)
+            .{ .box = .{ x, y, w, h }, .style = style, .visible = p.blinkVisible(c.blink.?) }
+        else shared: {
+            p.stopBlink();
+            break :shared termview.PaneCursor.resolve(p.term, style, x, y, w, h);
+        };
+        if (program and c.shape != .block) {
+            const extent = if (c.shape == .vertical) w else h;
+            const thickness = if (c.percentage == 0) prefs.cursor_width else @max(1, @round(extent * px(c.percentage) / 100));
+            shape.box = if (c.shape == .vertical) .{ x, y, thickness, h } else .{ x, y + h - thickness, w, thickness };
+        }
+        return shape;
+    }
+
     fn cursor(p: *Paint, cr: *cairo.Context, g: *const grid.Grid, bounds_px: Bounds, layer: *const Layer) void {
         const c = p.model.cursor;
         if (p.term.cursor_suspended or c.row >= g.rows or c.col >= g.cols) return;
         const cell = g.cell(c.row, c.col);
         var hl = p.model.highlight(cell.hl);
-        const color = if (termview.cursor_accent != 0) termview.cursor_accent else p.model.defaults.fg;
+        const colors = p.model.cursorColors(termview.cursor_accent);
+        const color = colors.bg;
         const wide = c.col + 1 < g.cols and g.cell(c.row, c.col + 1).text().len == 0;
         const x = @round(px(c.col) * p.cell_w);
         const y = layer.cursorY(c, p.cell_h) orelse return;
         const w = @round(if (wide) 2 * p.cell_w else p.cell_w);
         const h = p.cell_h;
-        const shape = termview.PaneCursor.resolve(p.term, switch (c.shape) {
-            .vertical => 0,
-            .block => 1,
-            .horizontal => 2,
-        }, x, y, w, h);
+        const focused = p.term.active_pane and p.term.widget().hasFocus() != 0;
+        const shape = p.cursorShape(focused, x, y, w, h);
         const box = shape.box;
-        const left = p.pad_x + bounds_px.x + box[0];
-        const top = p.pad_y + bounds_px.y + box[1];
+        const pos = [2]f64{ bounds_px.x + box[0], bounds_px.y + box[1] };
+        const drawn = if (p.transition) |m| m.map(pos, false) else pos;
+        if (p.transition) |m| if (!m.visible(pos, drawn)) return;
+        const left = p.pad_x + drawn[0];
+        const top = p.pad_y + drawn[1];
         p.look = .{
-            .cursor_visible = p.term.active_pane and p.term.widget().hasFocus() != 0,
+            .cursor_visible = focused,
             .cursor_color = color,
             .cursor_style = shape.shaderStyle(),
             .cursor = .{ @floatCast(left), @floatCast(top), @floatCast(box[2]), @floatCast(box[3]) },
@@ -856,14 +1126,14 @@ pub const Paint = struct {
         }
         rect(cr, color, 1, box[0], box[1], box[2], box[3]);
         if (shape.style == 1 and cell.text().len > 0) {
-            hl.fg = if (settings.current.cursor_text_color != 0) settings.current.cursor_text_color else p.model.defaults.bg;
+            hl.fg = if (settings.current.cursor_text_color != 0) settings.current.cursor_text_color else colors.fg;
             if (boxCodepoint(cell.text())) |cp| {
                 drawBox(cr, cp, hl.fg, x, y, w, h);
-            } else if (iconSpace(g.cells[c.row * g.cols ..][0..g.cols], c.col)) {
+            } else if (iconCells(g.cells[c.row * g.cols ..][0..g.cols], c.col)) |cols| {
                 cr.save();
                 cr.rectangle(x, y, w, h);
                 cr.clip();
-                p.iconAt(cr, hl, cell.text(), x, y);
+                p.iconAt(cr, hl, cell.text(), x, y, cols);
                 cr.restore();
             } else p.textAt(cr, hl, cell.text(), x, y, w);
         }
@@ -890,10 +1160,12 @@ pub const Paint = struct {
         // Allow one cell for the scrollbar and independently rounded columns.
         const w = @min(width, @ceil(px(@max(cols + 1, 16)) * p.cell_w));
         const h = px(count) * p.cell_h;
-        const y = if (below >= px(count) or below >= above) (row + 1) * p.cell_h else row * p.cell_h - h;
+        const pos = [2]f64{ x + @round(px(pop.col) * p.cell_w), row * p.cell_h + dy };
+        const drawn = if (p.transition) |m| m.map(pos, false) else pos;
+        const y = drawn[1] + (if (below >= px(count) or below >= above) p.cell_h else -h);
         return .{
-            .x = std.math.clamp(x + @round((px(pop.col) - 1) * p.cell_w), 0, width - w),
-            .y = std.math.clamp(y + dy, 0, height - h),
+            .x = std.math.clamp(drawn[0] - @round(p.cell_w), 0, width - w),
+            .y = std.math.clamp(y, 0, height - h),
             .w = w,
             .h = h,
             .first = first,
@@ -951,8 +1223,9 @@ pub const Paint = struct {
         cr.save();
         defer cr.restore();
         cr.translate(m.x, m.y);
-        shadow(cr, m.w, m.h, p.model.highlight(0).fg);
-        cr.rectangle(0, 0, m.w, m.h);
+        const radius = @min(p.corner_radius * p.cell_h, m.w / 2, m.h / 2);
+        if (p.shadows) shadow(cr, m.w, m.h, p.model.highlight(0).fg, radius);
+        draw.roundRect(cr, 0, 0, m.w, m.h, radius);
         cr.clip();
         const pop = &p.model.popup;
         const layout = p.layout.?;
@@ -1008,6 +1281,63 @@ test "Neovim motion is frame-rate independent and settles without overshoot" {
     try std.testing.expect(d == 0 and v == 0);
 }
 
+test "timed guicursor sizes feed the shader and motion restarts blinkwait" {
+    const saved = settings.current;
+    defer settings.current = saved;
+    settings.current.cursor_style = .program;
+    settings.current.cursor_blink = true;
+    var model = grid.Model.init(std.testing.allocator);
+    defer model.deinit();
+    model.cursor = .{ .shape = .vertical, .percentage = 30, .blink = .{ .wait = 700, .on = 250, .off = 400 } };
+    var p: Paint = .{ .model = &model };
+    defer p.stopBlink();
+    const bar = p.cursorShape(true, 20, 40, 10, 20);
+    try std.testing.expectEqual([4]f64{ 20, 40, 3, 20 }, bar.box);
+    try std.testing.expectEqual(2, bar.shaderStyle());
+    const timer = p.blink.?.timer;
+    p.blink.?.on = false;
+    try std.testing.expect(!p.cursorShape(true, 20, 40, 10, 20).visible);
+    try std.testing.expectEqual(timer, p.blink.?.timer);
+    model.cursor.col += 1;
+    try std.testing.expect(p.cursorShape(true, 30, 40, 10, 20).visible);
+    try std.testing.expect(timer != p.blink.?.timer);
+    model.cursor.shape = .horizontal;
+    const line = p.cursorShape(true, 30, 40, 10, 20);
+    try std.testing.expectEqual([4]f64{ 30, 54, 10, 6 }, line.box);
+    try std.testing.expectEqual(3, line.shaderStyle());
+    model.cursor.percentage = 1;
+    try std.testing.expectEqual(1, p.cursorShape(true, 30, 40, 10, 20).box[3]);
+}
+
+test "far jumps replace queued scrolling; a zero length never leaves a stale offset" {
+    var layer: Layer = .{ .id = 1, .rows = &.{}, .cols = 80, .pending = 5, .dy = 40, .velocity = 30 };
+    var g: grid.Grid = .{ .id = 1, .scroll_rows = -22, .scroll_bot = 22, .scroll_right = 80, .far_jump = true };
+    layer.queue(&g, 1);
+    try std.testing.expect(layer.pending == -1 and layer.dy == 0 and layer.velocity == 0);
+    g.scroll_rows = 22;
+    layer.queue(&g, 0);
+    try std.testing.expectEqual(0, layer.pending);
+    g.far_jump = false;
+    layer.queue(&g, 1);
+    try std.testing.expectEqual(22, layer.pending);
+}
+
+test "GUI preferences support zero durations and preserve local zoom during live changes" {
+    const prefs = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\{"scale_factor":1.5,"position_animation_length":0,"scroll_animation_length":0,"scroll_animation_far_lines":0,"padding_left":8,"floating_shadow":false}
+    , .{});
+    defer prefs.deinit();
+    var p = Paint{ .scale = 1.25 };
+    try std.testing.expect(p.configure(prefs.value));
+    try std.testing.expect(p.position_time == 0 and p.scroll_time == 0 and p.far_lines == 0 and !p.shadows);
+    try std.testing.expectEqual(1.875, p.scale);
+    try std.testing.expectEqual(8, p.extra[0]);
+    try std.testing.expect(!p.configure(prefs.value));
+    try std.testing.expect(p.configure(null));
+    try std.testing.expectEqual(1.25, p.scale);
+    try std.testing.expect(p.position_time == 0.15 and p.scroll_time == 0.3 and p.shadows);
+}
+
 test "cursor follows the rounded scroll offset only inside the moving rectangle" {
     const layer: Layer = .{ .id = 1, .rows = &.{}, .cols = 10, .dy = 7.6, .top = 1, .bot = 4, .left = 2, .right = 8 };
     try std.testing.expectEqual(48, layer.cursorY(.{ .col = 2, .row = 2 }, 20).?);
@@ -1021,9 +1351,18 @@ test "Neovim grid fitting, hit testing and overlays share one inset" {
     defer model.deinit();
     const win = try model.overlay(grid.cmdline_id, 12, 4, 2, 1);
     win.focusable = true;
-    var p: Paint = .{ .model = &model, .cell_w = 10, .cell_h = 20, .top_rows = 1, .pad_x = 6, .pad_y = 4 };
+    const previous_x = termview.pad_x;
+    const previous_y = termview.pad_y;
+    defer termview.pad_x = previous_x;
+    defer termview.pad_y = previous_y;
+    termview.pad_x = 6;
+    termview.pad_y = 4;
+    var p: Paint = .{ .model = &model, .cell_w = 10, .cell_h = 20, .top_rows = 1, .extra = .{ 0, 64, 0, 64 } };
     defer p.deinit();
+    try std.testing.expectEqual(Size{ .cols = 12, .rows = 8 }, p.size(132, 296));
+    try std.testing.expectEqual(68, p.pad_y);
     try std.testing.expectEqual(Size{ .cols = 12, .rows = 8 }, p.size(132, 168));
+    try std.testing.expectEqual(4, p.pad_y);
     try std.testing.expectEqual(Size{ .cols = 0, .rows = 0 }, p.size(1, 2));
     try std.testing.expectEqual(Hit{}, p.hit(16, 63));
     try std.testing.expectEqual(Hit{ .grid = win.id, .col = 1, .row = 1 }, p.hit(26, 84));
@@ -1039,16 +1378,100 @@ fn redraw(model: *grid.Model, events: []const u8) !void {
     try std.testing.expect(try model.apply(parsed.value));
 }
 
+test "guifont applies styles, fallback families and fractional point spacing at pane zoom" {
+    const saved = settings.current;
+    defer settings.current = saved;
+    settings.current.custom_style_fonts = false;
+    settings.current.font_features = &.{};
+    settings.current.ligatures = false;
+    settings.current.font_smoothing = true;
+    settings.current.letter_spacing = 0.25;
+    settings.current.line_height = 1;
+    var term: termview.TermView = undefined;
+    term.own_font = termview.Font.init("Monospace 11");
+    defer term.own_font.?.deinit();
+    term.cell_w = 9;
+    term.cell_h = 18;
+    term.baseline = 14;
+    var model = grid.Model.init(std.testing.allocator);
+    defer model.deinit();
+    const image = cairo.Surface.recordingCreate(.color_alpha, null);
+    defer image.destroy();
+    const cr = cairo.Context.create(image);
+    defer cr.destroy();
+    const layout = pangocairo.createLayout(cr);
+    pangocairo.contextSetResolution(layout.getContext(), 144);
+    var p: Paint = .{ .term = &term, .model = &model, .layout = layout, .scale = 2 };
+    defer p.deinit();
+    const spec = "First_Font,Second\\ Font:h11.5:b:i:#h-normal:#e-alias";
+    @memcpy(model.guifont[0..spec.len], spec);
+    p.fontChanged();
+    const desc = p.font.?.regular;
+    try std.testing.expect(std.mem.startsWith(u8, std.mem.span(desc.getFamily().?), "First Font,Second Font,Monospace"));
+    try std.testing.expectEqual(23 * pango.SCALE, desc.getSize());
+    try std.testing.expectEqual(.bold, desc.getWeight());
+    try std.testing.expectEqual(.italic, desc.getStyle());
+    try std.testing.expectEqual(.normal, p.icon_font.?.getStyle());
+    try std.testing.expectEqual(.normal, p.icon_font.?.getWeight());
+    const opts = pangocairo.contextGetFontOptions(layout.getContext()).?;
+    try std.testing.expectEqual(.none, opts.getAntialias());
+    try std.testing.expectEqual(.medium, opts.getHintStyle());
+    const original = p.cell_w;
+    const width = ":w-0.5:wNaN:winf";
+    @memcpy(model.guifont[spec.len..][0..width.len], width);
+    p.fontChanged();
+    try std.testing.expectEqual(original - 2, p.cell_w);
+    model.guifont[0] = 0;
+    try std.testing.expect(p.zoom(0));
+    try std.testing.expectEqual(11 * pango.SCALE, p.font.?.regular.getSize());
+    try std.testing.expectEqual(.normal, p.font.?.regular.getStyle());
+    try std.testing.expectEqual(term.cell_w, p.cell_w);
+    try std.testing.expectEqual(term.cell_h, p.cell_h);
+}
+
 test "Nerd icons borrow only spare space and never widen adjacent text or separators" {
     var cells: [2]grid.Cell = @splat(.{});
     cells[0].set("\u{f024b}");
-    try std.testing.expect(iconSpace(&cells, 0));
-    try std.testing.expect(!iconSpace(cells[0..1], 0));
+    try std.testing.expectEqual(1.5, iconCells(&cells, 0).?);
+    try std.testing.expectEqual(1, iconCells(cells[0..1], 0).?);
     cells[1].set("x");
-    try std.testing.expect(!iconSpace(&cells, 0));
+    try std.testing.expectEqual(1, iconCells(&cells, 0).?);
+    cells[1].set("");
+    try std.testing.expectEqual(2, iconCells(&cells, 0).?);
     cells[1].set(" ");
     cells[0].set("\u{e0b0}");
-    try std.testing.expect(!iconSpace(&cells, 0));
+    try std.testing.expect(iconCells(&cells, 0) == null);
+}
+
+test "Neovim underline styles keep their patterns, thickness and special colors" {
+    var model = grid.Model.init(std.testing.allocator);
+    defer model.deinit();
+    try redraw(&model,
+        \\[["grid_resize",[1,5,1]], ["busy_start",[]],
+        \\ ["hl_attr_define",[1,{"underline":true}],[2,{"underdouble":true,"special":255}],
+        \\ [3,{"underdotted":true,"foreground":65280}],[4,{"underdashed":true}],[5,{"undercurl":true}]],
+        \\ ["grid_line",[1,0,0,[[" ",1],[" ",2],[" ",3],[" ",4],[" ",5]]]], ["flush",[]]]
+    );
+    var p: Paint = .{ .model = &model, .cell_w = 12, .cell_h = 32, .baseline = 24, .underline_width = boxdraw.lineThickness(32) };
+    defer p.deinit();
+    var pixels: [32][60]u32 = @splat(@splat(0));
+    const image = cairo.Surface.imageCreateForData(@ptrCast(&pixels), .argb32, 60, 32, 60 * 4);
+    defer image.destroy();
+    const cr = cairo.Context.create(image);
+    defer cr.destroy();
+    p.drawGrids(cr, 60, 32);
+    image.flush();
+    try std.testing.expectEqual(0xffffffff, pixels[28][0]);
+    try std.testing.expectEqual(0xffffffff, pixels[29][0]);
+    try std.testing.expectEqual(0xff0000ff, pixels[26][12]);
+    try std.testing.expectEqual(0, pixels[28][12]);
+    try std.testing.expectEqual(0xff0000ff, pixels[30][12]);
+    try std.testing.expectEqual(0xff00ff00, pixels[28][24]);
+    try std.testing.expectEqual(0, pixels[28][26]);
+    try std.testing.expectEqual(0xffffffff, pixels[28][40]);
+    try std.testing.expectEqual(0, pixels[28][42]);
+    for (pixels[26..]) |row| try std.testing.expectEqual(0, row[47]);
+    try std.testing.expect(!std.mem.allEqual(u32, pixels[26][48..], 0));
 }
 
 test "transparent window hides stale root pixels when a split closes" {
@@ -1134,9 +1557,9 @@ test "floating layers move independently, hit where drawn and snap with reduced 
         \\[["win_float_pos",[2,12,"NW",1,1,20,true,50],[3,13,"NW",1,2,1,true,60]], ["flush",[]]]
     );
     try std.testing.expect(p.updateLayers(true));
-    try std.testing.expectEqual(192, p.bounds(model.grid(2).?).x);
-    try std.testing.expectEqual(18, p.bounds(model.grid(3).?).x);
-    try std.testing.expectEqual(2, p.hit(193, 15).grid);
+    try std.testing.expectEqual(10, p.bounds(model.grid(2).?).x);
+    try std.testing.expectEqual(20, p.bounds(model.grid(3).?).x);
+    try std.testing.expectEqual(2, p.hit(11, 15).grid);
     try std.testing.expect(!p.updateLayers(false));
     try std.testing.expectEqual(1, p.hit(193, 15).grid);
     try std.testing.expectEqual(3, p.hit(11, 21).grid);

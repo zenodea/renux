@@ -1580,6 +1580,7 @@ pub const TermView = struct {
     /// Sends a key press to the program, remembering which key on the keyboard it came from
     /// (0 when unknown). A key already held is sent as a repeat.
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
+        if (v.editor) |e| e.typing();
         const now = glib.getMonotonicTime();
         if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
         last_press = now;
@@ -3317,6 +3318,7 @@ pub const TermView = struct {
         if (v.preedit) |p| gpa.free(p);
         v.preedit = null;
         v.server.sendFocus(v.session_id, v.block_id, false);
+        if (v.editor) |e| e.root.setCursor(null);
         v.widget().queueDraw();
     }
 };

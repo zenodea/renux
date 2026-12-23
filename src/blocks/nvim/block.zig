@@ -137,6 +137,7 @@ pub const Editor = struct {
 
     fn resetInput(e: *Editor) void {
         scrolling.stopCoast(e);
+        e.root.setCursor(null);
         e.wheel = .{ 0, 0 };
         e.count = 0;
         e.button = null;
@@ -222,11 +223,12 @@ pub const Editor = struct {
             return e.schedule(500);
         };
         const w = e.term.widget();
+        if (w.getWidth() <= 0 or w.getHeight() <= 0) return e.schedule(100);
+        // An oversized guifont or scale can temporarily fit no cells. Keep
+        // polling so the command that resets it can reach the renderer.
         const fit = e.size(w.getWidth(), w.getHeight());
-        if (fit.cols < 2 or fit.rows < 2) return e.schedule(100);
         if (e.term.copy_mode != null) return e.schedule(200);
-        const events = e.events[0..e.count];
-        e.count = 0;
+        const events = input.batch(e.events[0..e.count]);
         e.pending = true;
         e.requested = true;
         const mode: []const u8 = if (e.enable) "graphical" else "auto";
@@ -235,8 +237,10 @@ pub const Editor = struct {
             .session_id = e.term.session_id,
             .block_id = e.term.block_id,
             .method = "gui",
-            .args = .{ .client = &e.client, .seq = e.seq, .cols = fit.cols, .rows = fit.rows, .events = events, .mode = mode },
+            .args = .{ .client = &e.client, .seq = e.seq, .cols = @max(2, fit.cols), .rows = @max(2, fit.rows), .events = events, .mode = mode },
         }, 2500, control.Callback.of(Editor, e, received));
+        if (e.count > events.len) std.mem.copyForwards(Event, &e.events, e.events[events.len..e.count]);
+        e.count -|= events.len;
     }
 
     fn failed(e: *Editor, reason: []const u8) void {
@@ -315,6 +319,10 @@ pub const Editor = struct {
         } else if (seq <= 1 or seq - 1 != e.seq) return e.failed(invalid);
         e.seq = seq;
         e.paint.popup_info = json.boolean(result.ok, "popup_info") orelse true;
+        if (e.paint.configure(json.get(result.ok, "prefs")) and e.replacement == null) {
+            e.paint.fontChanged();
+            e.refit();
+        }
         const redraw = json.get(result.ok, "redraw") orelse return e.failed(invalid);
         if (redraw != .array) return e.failed(invalid);
         const changed = redraw.array.items.len != 0;
@@ -339,6 +347,8 @@ pub const Editor = struct {
                     e.refit();
                 }
                 e.failures = 0;
+                if (!e.model.mousehide) e.root.setCursor(null);
+                e.paint.layoutChanged(json.array(result.ok, "windows"));
                 e.paint.changed();
             }
             partial = !flush;
@@ -388,5 +398,6 @@ pub const Editor = struct {
         e.term.widget().getClipboard().setText(@ptrCast(text.items.ptr));
     }
 
+    pub const typing = input.typing;
     pub const openDropped = input.openDropped;
 };

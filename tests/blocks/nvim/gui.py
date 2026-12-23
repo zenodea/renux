@@ -67,6 +67,13 @@ with tempfile.TemporaryDirectory() as tmp:
     Path('.config/nvim').mkdir(parents=True)
     Path('.config/nvim/init.lua').write_text('''
 vim.o.mouse = 'a'
+vim.g.inputs, vim.g.focus = '', ''
+for _, name in ipairs({'<C-j>', '<M-j>', '<D-LeftMouse>'}) do
+  vim.keymap.set('n', name, function() vim.g.inputs = vim.g.inputs .. name end)
+end
+vim.api.nvim_create_autocmd({'FocusLost', 'FocusGained'}, {callback=function(ev)
+  vim.g.focus = ev.event
+end})
 vim.keymap.set('n', '<F6>', function()
   vim.api.nvim_set_hl(0, 'Normal', {fg='#ffffff', bg='#bd16ac'})
   vim.api.nvim_set_hl(0, 'Fixture', {bg='#426391'})
@@ -150,6 +157,60 @@ end})
             x.sync()
             wait('resize', lambda: gui()['width'] != ui['width'])
 
+            # Observe the actual pointer, not the editor's text caret.
+            x.xfixes_query_version()
+            def pointer_visible():
+                return any(x.xfixes_get_cursor_image(win).cursor_image)
+
+            fake_input(x, X.MotionNotify, x=580, y=95)
+            x.sync()
+            wait('pointer in editor', pointer_visible)
+            key('l')
+            wait('mousehide', lambda: not pointer_visible())
+            fake_input(x, X.MotionNotify, x=590, y=95)
+            x.sync()
+            wait('pointer motion', pointer_visible)
+            key('l')
+            wait('typing again', lambda: not pointer_visible())
+            query("execute('set nomousehide')")
+            wait('nomousehide', pointer_visible)
+            key('0')
+            wait('typing with the pointer visible', lambda: query('col(".")') == 1 and pointer_visible())
+            query("execute('set mousehide')")
+            key('Control_L', 'j')
+            key('Alt_L', 'j')
+            wait('PTY key modifiers', lambda: query('g:inputs') == '<C-j><M-j>')
+            other = x.screen().root.create_window(0, 0, 25, 25, 0, X.CopyFromParent)
+            other.map()
+            other.set_input_focus(X.RevertToParent, X.CurrentTime)
+            x.sync()
+            wait('focus loss', lambda: query('g:focus') == 'FocusLost' and pointer_visible())
+            win.set_input_focus(X.RevertToParent, X.CurrentTime)
+            x.sync()
+            wait('focus gain', lambda: query('g:focus') == 'FocusGained')
+            other.destroy()
+
+            super_key = x.keysym_to_keycode(XK.string_to_keysym('Super_L'))
+            fake_input(x, X.KeyPress, super_key)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.ButtonRelease, 1)
+            fake_input(x, X.KeyRelease, super_key)
+            x.sync()
+            wait('Super click', lambda: query('g:inputs') == '<C-j><M-j><D-LeftMouse>')
+            # A fast drag can arrive entirely between GUI polls. The press
+            # still sets the Visual anchor, not the final mouse position.
+            fake_input(x, X.MotionNotify, x=549, y=120)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.MotionNotify, x=604, y=166)
+            fake_input(x, X.ButtonRelease, 1)
+            x.sync()
+            wait('Visual drag', lambda: query('mode() == "v" && line("v") < line(".")'))
+            key('Escape')
+            key('g')
+            key('g')
+            key('0')
+            wait('back at start', lambda: query('[mode(), line("."), col(".")]') == ['n', 1, 1])
+
             # Trigger a fresh redraw and verify actual Xvfb pixels, not only editor state.
             query("execute('set mouse=')")
             key('F6')
@@ -203,6 +264,25 @@ end})
                 return (gui() or {}).get('chan', channel) != channel
 
             wait('reconnect after channel loss', reconnected)
+
+            # Track the original buffer's highlight, not just Nvim's final
+            # logical window position. Opening and closing must both slide.
+            def marker_x():
+                row = win.get_image(520, 190, 520, 1, X.ZPixmap, 0xffffffff).data
+                return row.find(bytes.fromhex('916342ff') * 2) // 4
+
+            def split_motion(command):
+                start = time.monotonic()
+                seen = [marker_x()]
+                query(f"execute('{command}')")
+                while time.monotonic() - start < .45:
+                    seen.append(marker_x())
+                    time.sleep(.004)
+                assert min(seen) >= 0 and len(set(seen)) > 2, (command, set(seen))
+                return seen[0], seen[-1]
+
+            left, right = split_motion('topleft 18vnew')
+            assert right > left and split_motion('close') == (right, left)
             # A Kitty image travels over the TUI stream, not the GUI's text grid.
             if query("exists('*nvim_ui_send')"):
                 import base64
@@ -263,6 +343,10 @@ end})
             wait('GUI font and line spacing', lambda: gui()['height'] < rows)
             query("execute('set guifont= linespace=0')")
             wait('restore Renux metrics', lambda: gui()['height'] == rows)
+            query("execute('let g:neovide_scale_factor = 1.25')")
+            wait('GUI scale factor', lambda: gui()['height'] < rows)
+            query("execute('unlet g:neovide_scale_factor')")
+            wait('restore local zoom', lambda: gui()['height'] == rows)
             if query("exists('*nvim_ui_send')"):
                 # Snacks uses virtual placements. The foreground encodes the
                 # image ID, combining marks the row and column.

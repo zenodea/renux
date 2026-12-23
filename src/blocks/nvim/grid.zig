@@ -49,6 +49,23 @@ fn flag(v: Value, key: []const u8) bool {
     return field == .bool and field.bool;
 }
 
+const Underline = enum {
+    none,
+    single,
+    double,
+    dotted,
+    dashed,
+    curly,
+
+    fn fromFlags(h: Value) Underline {
+        if (flag(h, "undercurl")) return .curly;
+        if (flag(h, "underdouble")) return .double;
+        if (flag(h, "underdotted")) return .dotted;
+        if (flag(h, "underdashed")) return .dashed;
+        return if (flag(h, "underline")) .single else .none;
+    }
+};
+
 pub const Highlight = struct {
     fg: u32 = unset,
     bg: u32 = unset,
@@ -56,8 +73,7 @@ pub const Highlight = struct {
     reverse: bool = false,
     bold: bool = false,
     italic: bool = false,
-    underline: bool = false,
-    undercurl: bool = false,
+    underline: Underline = .none,
     strikethrough: bool = false,
     // An explicit zero overrides 'pumblend' for this highlight.
     blend: ?u8 = null,
@@ -68,8 +84,11 @@ pub const Cursor = struct {
     row: u32 = 0,
     col: u32 = 0,
     shape: enum { block, horizontal, vertical } = .block,
-    percentage: u8 = 100,
+    percentage: u8 = 0,
     hl: u32 = 0,
+    blink: ?Blink = null,
+
+    pub const Blink = struct { wait: u32, on: u32, off: u32 };
 };
 
 pub const Cell = struct {
@@ -111,6 +130,7 @@ pub const Grid = struct {
     margins: [4]u32 = @splat(0),
     viewport_delta: ?i32 = null,
     scroll_rows: i32 = 0,
+    far_jump: bool = false,
     scroll_top: u32 = 0,
     scroll_bot: u32 = 0,
     scroll_left: u32 = 0,
@@ -164,6 +184,7 @@ pub const Grid = struct {
         g.cols = cols;
         g.rows = rows;
         g.scroll_rows = 0;
+        g.far_jump = false;
         g.viewport_delta = null;
     }
 
@@ -235,7 +256,12 @@ pub const Grid = struct {
         g.scroll_bot = g.rows - bottom;
         g.scroll_left = left;
         g.scroll_right = g.cols - right;
-        const height: i32 = @intCast(g.scroll_bot - top);
+        g.setDelta(delta);
+    }
+
+    fn setDelta(g: *Grid, delta: i32) void {
+        const height: i32 = @intCast(g.scroll_bot - g.scroll_top);
+        g.far_jump = @abs(delta) > height;
         g.scroll_rows = std.math.clamp(delta, -height, height);
     }
 };
@@ -346,6 +372,7 @@ const Event = enum {
     msg_set_pos,
     win_viewport,
     win_viewport_margins,
+    renux_viewport,
     hl_attr_define,
     hl_group_set,
     default_colors_set,
@@ -375,6 +402,7 @@ pub const Model = struct {
     pmenu: u32 = 0,
     pmenu_sel: u32 = 0,
     pumblend: u8 = 0,
+    mousehide: bool = true,
     mousemoveevent: bool = false,
     guifont: [256:0]u8 = @splat(0),
     linespace: i32 = 0,
@@ -408,7 +436,19 @@ pub const Model = struct {
         if (h.fg >= unset) h.fg = m.defaults.fg;
         if (h.bg >= unset) h.bg = m.defaults.bg;
         if (h.reverse) std.mem.swap(u32, &h.fg, &h.bg);
-        if (h.sp >= unset) h.sp = if (h.underline and !h.undercurl) h.fg else m.defaults.sp;
+        if (h.sp >= unset) h.sp = switch (h.underline) {
+            .none, .curly => m.defaults.sp,
+            else => h.fg,
+        };
+        return h;
+    }
+
+    pub fn cursorColors(m: *const Model, accent: u32) Highlight {
+        const id = m.cursor.hl;
+        var h = if (id != 0 and id < m.attrs.items.len) m.attrs.items[id] else Highlight{};
+        if (h.reverse) return m.highlight(id);
+        if (h.bg >= unset) h.bg = if (accent != 0) accent else m.defaults.fg;
+        if (h.fg >= unset) h.fg = m.defaults.bg;
         return h;
     }
 
@@ -429,8 +469,7 @@ pub const Model = struct {
             .reverse = flag(h, "reverse"),
             .bold = flag(h, "bold"),
             .italic = flag(h, "italic"),
-            .underline = flag(h, "underline") or flag(h, "underdouble") or flag(h, "underdotted") or flag(h, "underdashed"),
-            .undercurl = flag(h, "undercurl"),
+            .underline = Underline.fromFlags(h),
             .strikethrough = flag(h, "strikethrough"),
             .blend = if (h.object.contains("blend")) @intCast(@min(100, uint(h, "blend", 0))) else null,
         };
@@ -449,8 +488,12 @@ pub const Model = struct {
                 if (v == .string) mode.shape = std.meta.stringToEnum(@TypeOf(mode.shape), v.string) orelse .block;
             }
             const pct = uint(info, "cell_percentage", 0);
-            mode.percentage = if (pct > 0 and pct <= 100) @intCast(pct) else if (mode.shape == .block) 100 else 25;
+            if (pct <= 100) mode.percentage = @intCast(pct);
             mode.hl = uint(info, "attr_id", 0);
+            const wait = uint(info, "blinkwait", 0);
+            const on = uint(info, "blinkon", 0);
+            const off = uint(info, "blinkoff", 0);
+            if (wait != 0 and on != 0 and off != 0) mode.blink = .{ .wait = wait, .on = on, .off = off };
         }
     }
 
@@ -572,6 +615,21 @@ pub const Model = struct {
             .win_viewport_margins => {
                 for (&g.margins, 2..) |*margin, i| margin.* = try number(u32, a, i);
             },
+            .renux_viewport => {
+                // A composed root can hold multiple windows. A real grid_scroll
+                // is more precise (pinned margins) and already supplies the delta.
+                if (id != 1 or g.scroll_rows != 0) return;
+                const x = try number(u32, a, 1);
+                const y = try number(u32, a, 2);
+                const w = try number(u32, a, 3);
+                const h = try number(u32, a, 4);
+                if (w == 0 or h == 0 or w > g.cols -| x or h > g.rows -| y) return;
+                g.scroll_top = y;
+                g.scroll_bot = y + h;
+                g.scroll_left = x;
+                g.scroll_right = x + w;
+                g.setDelta(try number(i32, a, 5));
+            },
             .win_viewport => if (a.len > 7) {
                 const delta = try number(i32, a, 7);
                 g.viewport_delta = (g.viewport_delta orelse 0) +| delta;
@@ -585,6 +643,7 @@ pub const Model = struct {
         if (m.flushed) {
             for (m.grids.items) |*g| {
                 g.scroll_rows = 0;
+                g.far_jump = false;
                 g.viewport_delta = null;
             }
             m.flushed = false;
@@ -619,6 +678,10 @@ pub const Model = struct {
                             m.font_changed = m.font_changed or m.linespace != extra;
                             m.linespace = extra;
                         }
+                        if (std.mem.eql(u8, option, "mousehide")) {
+                            if (a.len < 2 or a[1] != .bool) return invalid;
+                            m.mousehide = a[1].bool;
+                        }
                         if (std.mem.eql(u8, option, "mousemoveevent")) {
                             if (a.len < 2 or a[1] != .bool) return invalid;
                             m.mousemoveevent = a[1].bool;
@@ -649,6 +712,7 @@ pub const Model = struct {
         m.cursor.shape = mode.shape;
         m.cursor.percentage = mode.percentage;
         m.cursor.hl = mode.hl;
+        m.cursor.blink = mode.blink;
         std.mem.sort(Grid, m.grids.items, {}, Grid.before);
         for (m.grids.items) |*g| g.resolved = false;
         for (m.grids.items) |*g| {
@@ -684,7 +748,7 @@ test "linegrid owns clusters, repeats highlights and resolves default colors on 
     try testing.expectEqualStrings("x", g.cell(0, 5).text());
     try testing.expectEqualStrings(" ", g.cell(1, 1).text());
     const h = m.highlight(g.cell(0, 2).hl);
-    try testing.expect(h.bold and h.undercurl and h.fg == 8 and h.bg == 6 and h.sp == 9);
+    try testing.expect(h.bold and h.underline == .curly and h.fg == 8 and h.bg == 6 and h.sp == 9);
     try testing.expectEqual(7, m.highlight(g.cell(0, 3).hl).fg);
     _ = try feed(&m, "[[\"grid_resize\",[1,4,3]],[\"flush\",[]]]");
     try testing.expectEqualStrings("Z", m.grid(1).?.cell(1, 2).text());
@@ -712,17 +776,17 @@ test "popup blend distinguishes an opaque highlight override and mouse options t
     var m = Model.init(testing.allocator);
     defer m.deinit();
     _ = try feed(&m,
-        \\[["option_set",["pumblend",30],["mousemoveevent",true]], ["mouse_on",[]],
+        \\[["option_set",["pumblend",30],["mousemoveevent",true],["mousehide",false]], ["mouse_on",[]],
         \\ ["hl_attr_define",[1,{}],[2,{"blend":0}],[3,{"blend":100}]], ["flush",[]]]
     );
-    try testing.expect(m.mouse_on and m.mousemoveevent);
+    try testing.expect(m.mouse_on and m.mousemoveevent and !m.mousehide);
     try testing.expectEqual(30, m.highlight(1).blend orelse m.pumblend);
     try testing.expectEqual(0, m.highlight(2).blend orelse m.pumblend);
     try testing.expectEqual(100, m.highlight(3).blend.?);
     _ = try feed(&m,
-        \\[["mouse_off",[]],["option_set",["mousemoveevent",false]], ["flush",[]]]
+        \\[["mouse_off",[]],["option_set",["mousemoveevent",false],["mousehide",true]], ["flush",[]]]
     );
-    try testing.expect(!m.mouse_on and !m.mousemoveevent);
+    try testing.expect(!m.mouse_on and !m.mousemoveevent and m.mousehide);
 }
 
 test "scroll copies only the rectangle; viewport wins without counting the same movement twice" {
@@ -746,6 +810,48 @@ test "scroll copies only the rectangle; viewport wins without counting the same 
     try testing.expectEqualStrings("c", g.cell(3, 2).text());
     _ = try feed(&m, "[[\"flush\",[]]]");
     try testing.expectEqual(0, g.scroll_rows);
+}
+
+test "far jumps use the correct window and never count a composed scroll twice" {
+    var m = Model.init(testing.allocator);
+    defer m.deinit();
+    _ = try feed(&m,
+        \\[ ["grid_resize",[1,10,8],[2,4,6]], ["win_viewport",[2,10,0,6,0,0,100,-7]],
+        \\  ["renux_viewport",[1,5,1,5,6,80]], ["flush",[]]]
+    );
+    const root = m.grid(1).?;
+    try testing.expect(root.far_jump and root.scroll_left == 5 and root.scroll_bot == 7);
+    try testing.expect(m.grid(2).?.far_jump and m.grid(2).?.scroll_rows == -6);
+    _ = try feed(&m,
+        \\[ ["grid_scroll",[1,1,7,5,10,2,0]], ["renux_viewport",[1,5,1,5,6,2]],
+        \\  ["win_viewport",[2,10,6,12,6,0,100,6]], ["flush",[]]]
+    );
+    try testing.expect(!root.far_jump and root.scroll_rows == 2);
+    try testing.expect(!m.grid(2).?.far_jump and m.grid(2).?.scroll_rows == 6);
+}
+
+test "guicursor colors, percentages and timings follow the active mode" {
+    var m = Model.init(testing.allocator);
+    defer m.deinit();
+    _ = try feed(&m,
+        \\[ ["default_colors_set",[11,22,33]], ["hl_attr_define",[1,{"foreground":0,"background":75}],[2,{"reverse":true}],[3,{"background":0}]],
+        \\ ["mode_info_set",[true,[{"attr_id":1,"blinkwait":700,"blinkon":250,"blinkoff":400},
+        \\ {"attr_id":2,"blinkwait":700,"blinkon":0,"blinkoff":400},{"attr_id":3},{"attr_id":4,"cell_percentage":101}]]], ["flush",[]]]
+    );
+    try testing.expectEqual(Cursor.Blink{ .wait = 700, .on = 250, .off = 400 }, m.cursor.blink.?);
+    try testing.expectEqual(75, m.cursorColors(99).bg);
+    try testing.expectEqual(0, m.cursorColors(99).fg);
+    _ = try feed(&m, "[[\"mode_change\",[\"insert\",1]],[\"flush\",[]]]");
+    try testing.expect(m.cursor.blink == null);
+    try testing.expectEqual(11, m.cursorColors(99).bg);
+    try testing.expectEqual(22, m.cursorColors(99).fg);
+    _ = try feed(&m, "[[\"mode_change\",[\"replace\",2]],[\"flush\",[]]]");
+    try testing.expectEqual(0, m.cursorColors(99).bg);
+    try testing.expectEqual(22, m.cursorColors(99).fg);
+    _ = try feed(&m, "[[\"mode_change\",[\"visual\",3]],[\"flush\",[]]]");
+    try testing.expectEqual(0, m.cursor.percentage);
+    try testing.expectEqual(99, m.cursorColors(99).bg);
+    try testing.expectEqual(11, m.cursorColors(0).bg);
 }
 
 test "cursor modes, popup and command line layer" {

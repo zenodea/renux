@@ -2,7 +2,7 @@
 
 [Host plugin setup](README.md#native-blocks)
 
-The [native block](../../src/blocks/nvim/block.zig) manages the connection. `grid.zig` and `chrome.zig` interpret redraw events, `renderer.zig` paints the cells, and `images.zig` composites graphics from the terminal stream. `input.zig` handles pointer events and file drops; `scroll.zig` handles trackpad and wheel gestures. The [host adapter](../../scripts/rex_blocks/nvim/ui.py) attaches to Neovim's private socket.
+The [native block](../../src/blocks/nvim/block.zig) manages the connection. `grid.zig` and `chrome.zig` interpret redraw events, `renderer.zig` paints the cells, `split.zig` animates layout changes, and `images.zig` composites graphics from the terminal stream. `input.zig` handles pointer events and file drops; `scroll.zig` handles trackpad and wheel gestures. The [host adapter](../../scripts/rex_blocks/nvim/ui.py) attaches to Neovim's private socket.
 
 Run the plugin on the **Rex host** using a Python interpreter with `msgpack`. For example, from the checkout:
 
@@ -17,9 +17,25 @@ Renux attaches a second UI to the running editor. Neovim supplies window grids, 
 
 **Images:** Renux draws Kitty graphics from the same block's terminal stream. For `snacks.nvim` the host requests direct transfers (`SNACKS_GHOSTTY=1`, `SNACKS_SSH=1` unless already configured), so the client never needs to open the host's image paths. Image conversion and when to show a hover or inline preview remain the plugin's responsibility. On the first Unicode image placeholder, Renux switches the block to a single Neovim-composed grid so the terminal receives the image positions as well as the pixels.
 
-**Input and display:** Trackpad scrolling uses Renux's scroll speed and Neovim's `mousescroll`; a flick coasts unless animations are disabled. Neovim receives pointer moves when `mousemoveevent` and mouse reporting are enabled. Drop up to 16 local files under the editor's working directory to open them (8 MiB each); dropping local files into a remote editor does not upload them. The block uses the terminal's font by default, supports `guifont` family lists with `:h` point sizes, and honors `linespace`. Independently positioned floating windows animate only in multigrid mode.
+**Input and display:** Trackpad scrolling uses Renux's scroll speed and Neovim's `mousescroll`; a flick coasts unless animations are disabled. Neovim receives pointer moves when `mousemoveevent` and mouse reporting are enabled. Drop up to 16 local files under the editor's working directory to open them (8 MiB each); dropping local files into a remote editor does not upload them. The block uses your pane font by default. `guifont` accepts fallback families, fractional `:h` size and `:w` spacing in points, `:b` and `:i` styles, and hinting and antialiasing options. For example, `:set guifont=Monospace:h13.5:w0.5`. Renux also honors `linespace` and `mousehide`. Set the Renux cursor style to **Program** to use Neovim's `guicursor` shapes and percentages. Custom blink timings apply when blinking is enabled.
 
 With `ui2`, Noice, a custom tabline or custom completion layout (`pumheight`, `pumborder` or `completeitemalign`), Renux lets Neovim compose the screen. GTK still renders the cells and draws the Renux cursor. Renux checks for other attached Lua UI plugins at connection time; toggle the graphical view if a plugin loads later. When image placeholders disappear and no custom layout is needed, the editor returns to separate window grids.
+
+### Motion and GUI preferences
+
+Opening, resizing or closing an editor split moves the divider and adjacent text together. This also works for a file tree such as `:Lexplore` when Neovim draws everything into one grid. The host tracks tiled window positions while the GUI is attached. It removes the redraw callback on detach. Independent floating-window motion, shadows and rounded corners require multigrid mode. Complex layout replacements, tab switches and whole-pane resizes can snap to the new layout.
+
+Renux follows [Neovide's motion defaults](https://neovide.dev/configuration.html#position-animation-length): 0.15 seconds for window movement, a 0.3-second scroll setting and one line of motion for jumps beyond the viewport. Reduced motion takes precedence. No configuration changes are required. To override these values in a running editor, for example:
+
+```vim
+:let g:neovide_position_animation_length = 0.20
+:let g:neovide_scroll_animation_length = 0.25
+:let g:neovide_scroll_animation_far_lines = 0
+```
+
+Set either duration to zero to disable that animation. Other supported `g:neovide_` options are `scale_factor`, `padding_left`, `padding_right`, `padding_top`, `padding_bottom`, `floating_shadow`, `floating_corner_radius` and `underline_stroke_scale`. These are sampled with the editor title. `Ctrl+0` resets local zoom to the configured scale. Renux does **not** set `g:neovide`: code inside a Neovide-only conditional will not run automatically. Pane transparency, cursor effects and desktop shortcuts remain under Renux control.
+
+### Commands and shortcuts
 
 In multigrid mode, `Page Up` and `Page Down` scroll long messages, and `Esc` closes them. With `completeopt` set to include `popup`, the selected item's documentation appears beside the suggestions when space permits. If Neovim mouse input is disabled, drag to select visible text in a grid and use `Ctrl+Shift+C` to copy it.
 

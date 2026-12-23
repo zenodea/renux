@@ -37,8 +37,62 @@ local compose = (ui and ui.cfg and ui.cfg.enable == true)
     or (vim.fn.exists('+completeitemalign') == 1 and vim.o.completeitemalign ~= 'abbr,kind,menu')
 local n = vim.fn.expand('%:t')
 local title = (n == '' and '[No Name]' or n) .. (vim.bo.modified and ' [+]' or '')
+-- Read compatible settings without claiming to be Neovide or changing globals.
+local prefs = {}
+for _, key in ipairs({'position_animation_length', 'scroll_animation_length',
+    'scroll_animation_far_lines', 'scale_factor', 'floating_shadow',
+    'floating_corner_radius', 'underline_stroke_scale',
+    'padding_top', 'padding_bottom', 'padding_left', 'padding_right'}) do
+    local value = vim.g['neovide_' .. key]
+    if type(value) == 'boolean' or (type(value) == 'number' and value >= 0 and value <= 1000) then
+        prefs[key] = value
+    end
+end
 return {compose, vim.api.nvim_get_option_info2('guifont', {}).default, title,
-    vim.tbl_contains(vim.opt.completeopt:get(), 'popup')}
+    vim.tbl_contains(vim.opt.completeopt:get(), 'popup'), prefs}
+'''
+# A composed redraw has no win_pos. Sample before Nvim emits that redraw: a
+# query after flush can already see the next split. winlayout omits floats.
+_WINDOWS = '''
+local chan = ...
+local api = vim.api
+local function layout()
+    local windows = {}
+    local function visit(node)
+        local w = node[2]
+        if node[1] == 'leaf' then
+            local width, height = api.nvim_win_get_width(w), api.nvim_win_get_height(w)
+            if width > 0 and height > 0 then
+                local pos = api.nvim_win_get_position(w)
+                windows[#windows+1] = {w, pos[2], pos[1], width, height}
+            end
+        else
+            for _, child in ipairs(w) do
+                if #windows >= 256 then break end
+                visit(child)
+            end
+        end
+    end
+    visit(vim.fn.winlayout())
+    return windows
+end
+local current = layout()
+local ns = api.nvim_create_namespace('')
+api.nvim_create_autocmd('UILeave', {callback = function()
+    if vim.v.event.chan == chan then
+        api.nvim_set_decoration_provider(ns, {})
+        return true
+    end
+end})
+api.nvim_set_decoration_provider(ns, {on_start = function()
+    local ok, windows = pcall(layout)
+    if ok and not vim.deep_equal(current, windows) then
+        current = windows
+        pcall(vim.rpcnotify, chan, 'renux_windows', windows)
+    end
+    return false
+end})
+return current
 '''
 # Match the plugin's compact ASCII JSON. Msgpack trees can't contain cycles.
 _encode = json.JSONEncoder(separators=(',', ':'), allow_nan=False, check_circular=False).encode
@@ -84,6 +138,8 @@ class View:
         self.seq = self.pending = self.next_status = 0
         self.title = None
         self.queue = deque()
+        self.windows = []
+        self.prefs = {}
         self.timer = None
         self.attached = asyncio.Event()
         self.task = asyncio.create_task(self.receive(reader))
@@ -147,8 +203,9 @@ class View:
                             self.send([0, 3, 'nvim_exec_lua', [_STATUS, []]])
                             continue
                         self.next_status = loop.time() + .5
-                        if isinstance(msg[3], list) and len(msg[3]) == 4:
-                            configured, self.default_font, title, popup_info = msg[3]
+                        if isinstance(msg[3], list) and len(msg[3]) == 5:
+                            configured, self.default_font, title, popup_info, prefs = msg[3]
+                            self.prefs = prefs if isinstance(prefs, dict) else {}
                             self.configured = configured is True
                             self.popup_info = popup_info is True
                             if isinstance(title, str) and title.isprintable():
@@ -166,13 +223,35 @@ class View:
                             self.probe = False
                             if self.widgets:
                                 self.composed = True
-                                self.attached.set()
                             else:
                                 # Renegotiating override in place can deliver grid_line
                                 # before grid_resize on reconnect. Start a fresh frame.
                                 self.send([0, 4, 'nvim_ui_detach', []])
+                                continue
+                        if self.composed:
+                            self.send([0, 5, 'nvim_get_chan_info', [0]])
                         else:
                             self.attached.set()
+                    elif msg[:2] in ([1, 5], [1, 6]) and msg[2] is not None:
+                        # Missing layout notifications must not disable the editor.
+                        self.attached.set()
+                    elif msg[:2] == [1, 5]:
+                        chan = msg[3]['id']
+                        if not _number(chan, 2147483647) or not chan:
+                            return
+                        self.send([0, 6, 'nvim_exec_lua', [_WINDOWS, [chan]]])
+                    elif msg[:2] in ([1, 6], [2, 'renux_windows']):
+                        windows = msg[3] if msg[0] == 1 else msg[2][0]
+                        if not isinstance(windows, list) or len(windows) > 256 or not all(
+                                isinstance(w, list) and len(w) == 5 and all(_number(n, 2147483647) for n in w)
+                                for w in windows):
+                            return
+                        if msg[0] == 1:
+                            # The initial flush is already queued when ui_attach replies.
+                            self.windows.extend(windows)
+                            self.attached.set()
+                        else:
+                            self.windows = windows
                     elif msg[:2] == [1, 4]:
                         # The probe can emit a final partial flush before detach.
                         if msg[2] is not None:
@@ -188,7 +267,15 @@ class View:
                             # Even without multigrid, Nvim can report viewport changes for
                             # private windows. Only grid 1 is rendered in this mode.
                             if self.composed and event[0].startswith('win_'):
-                                continue
+                                if event[0] != 'win_viewport':
+                                    continue
+                                # A far jump can redraw every row with no grid_scroll.
+                                # Map that private viewport to its part of the root.
+                                tiles = {w[0]: w[1:] for w in self.windows}
+                                event = ['renux_viewport', *([1, *tiles[a[1]], a[7]] for a in event[1:]
+                                                             if len(a) > 7 and a[7] and a[1] in tiles)]
+                                if len(event) == 1:
+                                    continue
                             # Nvim 0.13 supplies a nonempty platform default even when
                             # the user has not opted out of the terminal's font.
                             if event[0] == 'option_set':
@@ -208,11 +295,12 @@ class View:
                                     self.images(event)
                                 elif event[0] == 'flush':
                                     self.placeholders = any(self.image_rows.values())
+                            windows = self.windows if event[0] == 'flush' and (self.composed or self.probe) else None
                             length = len(encoded) + 1
                             self.pending += length
                             if length > _REPLY_LIMIT or self.pending > _BACKLOG_LIMIT:
                                 return
-                            self.queue.append((length, event))
+                            self.queue.append((length, event, windows))
         except (OSError, ValueError, TypeError, IndexError, KeyError, RecursionError, msgpack.BufferFull):
             pass
         finally:
@@ -223,19 +311,21 @@ class View:
         # Don't return the beginning of another frame after a flush. Large
         # frames can span multiple replies; clients paint only on flush.
         count = flushed = length = 0
-        for size, event in self.queue:
+        for size, event, layout in self.queue:
             length += size
-            if length > _REPLY_LIMIT:
+            # Only one layout goes on the wire, including the first queued
+            # flush, which predates the response to our layout request.
+            if length + (len(_encode(layout)) if layout else 0) > _REPLY_LIMIT:
                 break
             count += 1
             if event[0] == 'flush':
                 flushed = count
-        out = []
+        out, windows = [], None
         for _ in range(flushed or count):
-            size, event = self.queue.popleft()
+            size, event, windows = self.queue.popleft()
             self.pending -= size
             out.append(event)
-        return out
+        return out, windows
 
     def close(self):
         if self.timer:
@@ -343,8 +433,13 @@ async def poll(editor, args):
             view.timer.cancel()
         view.timer = loop.call_later(_IDLE, _detach, views, client)
         view.seq += 1
-        result = {'seq': view.seq, 'redraw': view.redraw(), 'composed': view.composed,
+        redraw, windows = view.redraw()
+        result = {'seq': view.seq, 'redraw': redraw, 'composed': view.composed,
                   'popup_info': view.popup_info}
+        if windows is not None:
+            result['windows'] = windows
+        if view.prefs:
+            result['prefs'] = view.prefs
         if view.title:
             result['title'] = view.title
         return result
