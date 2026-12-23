@@ -1269,6 +1269,10 @@ pub const TermView = struct {
     }
 
     fn queueOutput(v: *TermView) void {
+        if (v.browser) |b| if (b.visible()) {
+            if (v.term()) |t| t.readModes();
+            return;
+        };
         // Keep keyboard/paste modes current without drawing the hidden TUI.
         // Its output is also an early signal that a GUI redraw is ready.
         if (v.editor) |e| if (e.visible()) {

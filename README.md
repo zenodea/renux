@@ -162,11 +162,17 @@ launches can still open hidden blocks. Hide everything to skip the picker and op
 terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
 File Browser and Viewer use Rex's own blocks.
 
-**Browser** opens a [local WebKitGTK pane](docs/blocks/browser.md) above a Rex
-terminal. Install WebKitGTK 6.0 on your desktop (`webkitgtk-6.0` on Arch) and update
-the block plugin on the Rex host. Press `Ctrl+L` to enter an address, `F12` for
-Web Inspector and `Ctrl+Shift+U` to switch between the page and the terminal.
-The terminal can share a link, not the page's cookies, form data or history.
+**Browser** opens [Chromium](docs/blocks/browser.md) inline for local Rex sessions
+when built with `-Dchromium=true`. Press `Ctrl+L` for an address, `F12` for
+DevTools or `Ctrl+Shift+U` for an interactive Kitty view of the same page.
+Use `Ctrl+Shift+Enter` to open an address in desktop Chromium instead, without
+changing your default browser or sharing its profile with the block.
+For remote sessions or builds without the local renderer, enter a URL in the
+terminal to browse on the Rex host. Anyone attached to the block can control
+the shared page. Don't use it for private information. Use the bottom-left **Agent** tab to allow [Rex actions](docs/blocks/browser.md#rex-actions), even before loading a page.
+New panes start **Private**. **Control** lets agents open the first site and act
+without further prompts across websites, even while the pane is hidden. Select
+**Private** to stop access.
 
 **Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's
@@ -325,6 +331,10 @@ zig build test
 
 The program is `zig-out/bin/renux`. Add `-Ddev` for the development hooks: screenshots, the
 test script and the frame log.
+
+For [inline Chromium](docs/blocks/browser.md#build-and-check), install the additional
+Wayland dependencies and build with `-Dchromium=true`. The ordinary and Nix builds
+use the terminal browser and do not require wlroots.
 
 `zig build test-upload` checks file uploads against a disposable local Rex server. It needs
 `rex` (API revision 11 or newer) and Python 3; it does not use your running sessions.

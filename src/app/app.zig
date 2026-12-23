@@ -1362,7 +1362,7 @@ pub const App = struct {
     }
 
     // A newly restored browser can still have focus in the sidebar. Apply the
-    // same shortcut rules there as when WebKit already owns keyboard focus.
+    // same shortcut rules there as when the page already owns keyboard focus.
     fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, mods: u4) bool {
         const b = tv.browser orelse return false;
         const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();

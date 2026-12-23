@@ -1,0 +1,275 @@
+#include "pane.h"
+#include <gdk/wayland/gdkwayland.h>
+#include <linux/input-event-codes.h>
+#include <wlr/interfaces/wlr_keyboard.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_xdg_shell.h>
+#include <math.h>
+
+struct input {
+    struct wlr_seat *seat;
+    struct wlr_surface **target;
+    struct wlr_keyboard keyboard;
+    double px, py;
+    unsigned scrolling;
+    GtkEventController *focus, *keys, *move, *buttons, *wheel;
+};
+
+static void focus_in(GtkEventController *ctl, struct input *in) {
+    (void)ctl;
+    if (*in->target && in->seat->keyboard_state.focused_surface != *in->target)
+        wlr_seat_keyboard_notify_enter(in->seat, *in->target, in->keyboard.keycodes,
+                                       in->keyboard.num_keycodes, &in->keyboard.modifiers);
+}
+
+static void send_key(struct input *in, uint32_t time, uint32_t code, bool down) {
+    struct wlr_keyboard_key_event event = {
+        .time_msec = time,
+        .keycode = code,
+        .update_state = true,
+        .state = down ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED,
+    };
+    struct wlr_keyboard_modifiers before = in->keyboard.modifiers;
+    wlr_seat_keyboard_notify_key(in->seat, time, code, event.state);
+    wlr_keyboard_notify_key(&in->keyboard, &event);
+    if (memcmp(&before, &in->keyboard.modifiers, sizeof before))
+        wlr_seat_keyboard_notify_modifiers(in->seat, &in->keyboard.modifiers);
+}
+
+void renux_zoom(GtkWidget *picture, int direction) {
+    struct input *in = g_object_get_data(G_OBJECT(picture), "renux-input");
+    if (!in || !*in->target)
+        return;
+    gtk_widget_grab_focus(picture);
+    focus_in(in->focus, in);
+    uint32_t time = (uint32_t)(g_get_monotonic_time() / 1000);
+    bool ctrl = wlr_keyboard_get_modifiers(&in->keyboard) & WLR_MODIFIER_CTRL;
+    uint32_t key = direction > 0 ? KEY_KPPLUS : direction < 0 ? KEY_KPMINUS : KEY_0;
+    if (!ctrl)
+        send_key(in, time, KEY_LEFTCTRL, true);
+    send_key(in, time, key, true);
+    send_key(in, time, key, false);
+    if (!ctrl)
+        send_key(in, time, KEY_LEFTCTRL, false);
+}
+
+static void focus_out(GtkEventController *ctl, struct input *in) {
+    clipboard_cancel(gtk_event_controller_get_widget(ctl));
+    struct wlr_seat_pointer_state *pointer = &in->seat->pointer_state;
+    while (pointer->button_count)
+        wlr_seat_pointer_notify_button(in->seat, gtk_event_controller_get_current_event_time(ctl),
+            pointer->buttons[0].button, WL_POINTER_BUTTON_STATE_RELEASED);
+    wlr_seat_pointer_notify_frame(in->seat);
+    while (in->keyboard.num_keycodes)
+        send_key(in, gtk_event_controller_get_current_event_time(ctl), in->keyboard.keycodes[0],
+                 false);
+    wlr_seat_keyboard_notify_clear_focus(in->seat);
+}
+
+static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) {
+    GdkEventType type = gdk_event_get_event_type(event);
+    if (type != GDK_KEY_PRESS && type != GDK_KEY_RELEASE)
+        return FALSE;
+    guint hardware = gdk_key_event_get_keycode(event);
+    if (hardware < 8 || !*in->target)
+        return FALSE;
+    uint32_t code = hardware - 8; // XKB -> evdev
+    bool held = false;
+    for (size_t i = 0; i < in->keyboard.num_keycodes; ++i)
+        if (in->keyboard.keycodes[i] == code)
+            held = true;
+    // Chromium handles repeat; ignore releases of shortcuts intercepted in capture.
+    if (held == (type == GDK_KEY_PRESS))
+        return held;
+    focus_in(ctl, in);
+    if (!held) clipboard_key(gtk_event_controller_get_widget(ctl), in->seat, event);
+    send_key(in, gtk_event_controller_get_current_event_time(ctl), code, !held);
+    return TRUE;
+}
+
+static void point(GtkEventController *ctl, double x, double y, struct input *in) {
+    GtkWidget *widget = gtk_event_controller_get_widget(ctl);
+    in->px = x;
+    in->py = y;
+    if (!*in->target)
+        return;
+    x *= (double)(*in->target)->current.width / MAX(1, gtk_widget_get_width(widget));
+    y *= (double)(*in->target)->current.height / MAX(1, gtk_widget_get_height(widget));
+    struct wlr_xdg_surface *base = wlr_xdg_surface_try_from_wlr_surface(*in->target);
+    double sx, sy;
+    struct wlr_surface *hit = base ? wlr_xdg_surface_surface_at(base, x, y, &sx, &sy) : NULL;
+    if (!hit) {
+        wlr_seat_pointer_notify_clear_focus(in->seat);
+        return;
+    }
+    wlr_seat_pointer_notify_enter(in->seat, hit, sx, sy);
+    wlr_seat_pointer_notify_motion(in->seat, gtk_event_controller_get_current_event_time(ctl),
+                                   sx, sy);
+}
+
+static void motion(GtkEventController *ctl, double x, double y, struct input *in) {
+    point(ctl, x, y, in);
+    wlr_seat_pointer_notify_frame(in->seat);
+}
+
+// GTK can focus a pane before Chromium has mapped its first surface.
+void sync_input(GtkWidget *widget) {
+    struct input *in = g_object_get_data(G_OBJECT(widget), "renux-input");
+    if (!in)
+        return;
+    if (gtk_widget_has_focus(widget))
+        focus_in(in->focus, in);
+    if (gtk_event_controller_motion_contains_pointer(GTK_EVENT_CONTROLLER_MOTION(in->move)))
+        motion(in->move, in->px, in->py, in);
+}
+
+static void leave(GtkEventController *ctl, struct input *in) {
+    (void)ctl;
+    wlr_seat_pointer_notify_clear_focus(in->seat);
+    wlr_seat_pointer_notify_frame(in->seat);
+}
+
+static void click(GtkGestureSingle *gesture, double x, double y, struct input *in, bool down) {
+    static const uint32_t codes[] = {
+        [1] = BTN_LEFT, [2] = BTN_MIDDLE, [3] = BTN_RIGHT, [8] = BTN_SIDE, [9] = BTN_EXTRA};
+    guint b = gtk_gesture_single_get_current_button(gesture);
+    if (b >= G_N_ELEMENTS(codes) || !codes[b] || !*in->target)
+        return;
+    GtkEventController *ctl = GTK_EVENT_CONTROLLER(gesture);
+    if (down) {
+        clipboard_cancel(gtk_event_controller_get_widget(ctl));
+        gtk_widget_grab_focus(gtk_event_controller_get_widget(ctl));
+        focus_in(ctl, in);
+    }
+    point(ctl, x, y, in);
+    wlr_seat_pointer_notify_button(
+        in->seat, gtk_event_controller_get_current_event_time(ctl), codes[b],
+        down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+    wlr_seat_pointer_notify_frame(in->seat);
+}
+
+static void pressed(GtkGestureSingle *gesture, int count, double x, double y, struct input *in) {
+    (void)count;
+    click(gesture, x, y, in, true);
+}
+
+static void released(GtkGestureSingle *gesture, int count, double x, double y, struct input *in) {
+    (void)count;
+    click(gesture, x, y, in, false);
+}
+
+static void axis(struct input *in, uint32_t time, enum wl_pointer_axis which, double delta,
+                 bool wheel) {
+    if (!wheel && delta)
+        in->scrolling |= 1u << which;
+    wlr_seat_pointer_notify_axis(in->seat, time, which, wheel ? delta * 10 : delta,
+                                 wheel ? (int32_t)round(delta * WLR_POINTER_AXIS_DISCRETE_STEP) : 0,
+                                 wheel ? WL_POINTER_AXIS_SOURCE_WHEEL
+                                       : WL_POINTER_AXIS_SOURCE_FINGER,
+                                 WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+}
+
+static gboolean scroll(GtkEventControllerScroll *ctl, double dx, double dy, struct input *in) {
+    if (!*in->target)
+        return FALSE;
+    // A popup may have appeared underneath a stationary pointer.
+    point(GTK_EVENT_CONTROLLER(ctl), in->px, in->py, in);
+    bool wheel = gtk_event_controller_scroll_get_unit(ctl) == GDK_SCROLL_UNIT_WHEEL;
+    uint32_t time = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(ctl));
+    if (dx)
+        axis(in, time, WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx, wheel);
+    if (dy)
+        axis(in, time, WL_POINTER_AXIS_VERTICAL_SCROLL, dy, wheel);
+    wlr_seat_pointer_notify_frame(in->seat);
+    return TRUE;
+}
+
+static void scroll_end(GtkEventController *ctl, struct input *in) {
+    uint32_t time = gtk_event_controller_get_current_event_time(ctl);
+    if (in->scrolling & (1u << WL_POINTER_AXIS_HORIZONTAL_SCROLL))
+        axis(in, time, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 0, false);
+    if (in->scrolling & (1u << WL_POINTER_AXIS_VERTICAL_SCROLL))
+        axis(in, time, WL_POINTER_AXIS_VERTICAL_SCROLL, 0, false);
+    if (in->scrolling)
+        wlr_seat_pointer_notify_frame(in->seat);
+    in->scrolling = 0;
+}
+
+bool attach_input(GtkWidget *widget, struct wlr_seat *seat, struct wlr_surface **surface) {
+    if (!seat || !surface || g_object_get_data(G_OBJECT(widget), "renux-input"))
+        return false;
+    GdkSeat *host = gdk_display_get_default_seat(gtk_widget_get_display(widget));
+    GdkDevice *device = host ? gdk_seat_get_keyboard(host) : NULL;
+    struct xkb_keymap *map =
+        GDK_IS_WAYLAND_DEVICE(device) ? gdk_wayland_device_get_xkb_keymap(device) : NULL;
+    if (map) {
+        xkb_keymap_ref(map);
+    } else {
+        struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        if (!ctx)
+            return false;
+        map = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        xkb_context_unref(ctx);
+        if (!map)
+            return false;
+    }
+    struct input *in = g_new0(struct input, 1);
+    in->seat = seat;
+    in->target = surface;
+    static const struct wlr_keyboard_impl impl = {.name = "gtk"};
+    wlr_keyboard_init(&in->keyboard, &impl, "GTK keyboard");
+    bool ok = wlr_keyboard_set_keymap(&in->keyboard, map);
+    xkb_keymap_unref(map);
+    if (!ok) {
+        wlr_keyboard_finish(&in->keyboard);
+        g_free(in);
+        return false;
+    }
+    wlr_keyboard_set_repeat_info(&in->keyboard, 25, 500);
+    wlr_seat_set_keyboard(seat, &in->keyboard);
+    wlr_seat_set_capabilities(seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+
+    g_object_set_data(G_OBJECT(widget), "renux-input", in);
+    in->focus = gtk_event_controller_focus_new();
+    g_signal_connect(in->focus, "enter", G_CALLBACK(focus_in), in);
+    g_signal_connect(in->focus, "leave", G_CALLBACK(focus_out), in);
+    gtk_widget_add_controller(widget, in->focus);
+    // Leave Rex's window-level capture handlers first in the event path.
+    in->keys = gtk_event_controller_legacy_new();
+    g_signal_connect(in->keys, "event", G_CALLBACK(key), in);
+    gtk_widget_add_controller(widget, in->keys);
+    in->move = gtk_event_controller_motion_new();
+    g_signal_connect(in->move, "enter", G_CALLBACK(motion), in);
+    g_signal_connect(in->move, "motion", G_CALLBACK(motion), in);
+    g_signal_connect(in->move, "leave", G_CALLBACK(leave), in);
+    gtk_widget_add_controller(widget, in->move);
+    in->buttons = GTK_EVENT_CONTROLLER(gtk_gesture_click_new());
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(in->buttons), 0);
+    g_signal_connect(in->buttons, "pressed", G_CALLBACK(pressed), in);
+    g_signal_connect(in->buttons, "released", G_CALLBACK(released), in);
+    gtk_widget_add_controller(widget, in->buttons);
+    in->wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+    g_signal_connect(in->wheel, "scroll", G_CALLBACK(scroll), in);
+    g_signal_connect(in->wheel, "scroll-end", G_CALLBACK(scroll_end), in);
+    gtk_widget_add_controller(widget, in->wheel);
+    return true;
+}
+
+void detach_input(GtkWidget *widget) {
+    struct input *in = g_object_steal_data(G_OBJECT(widget), "renux-input");
+    if (!in)
+        return;
+    focus_out(in->focus, in);
+    scroll_end(in->wheel, in);
+    leave(in->move, in);
+    GtkEventController *controllers[] = {in->focus, in->keys, in->move, in->buttons, in->wheel};
+    for (size_t i = 0; i < G_N_ELEMENTS(controllers); ++i) {
+        g_signal_handlers_disconnect_by_data(controllers[i], in);
+        gtk_widget_remove_controller(widget, controllers[i]);
+    }
+    wlr_seat_set_keyboard(in->seat, NULL);
+    wlr_keyboard_finish(&in->keyboard);
+    g_free(in);
+}

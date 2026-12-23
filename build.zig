@@ -14,7 +14,9 @@ pub fn build(b: *std.Build) void {
     // The version, from build.zig.zon, and whether the development hooks are built in:
     // `-Ddev` adds the test script, screenshots and the frame log, which releases leave out.
     const dev = b.option(bool, "dev", "Build in the development hooks (RENUX_SCRIPT, RENUX_SHOT, RENUX_PERF)") orelse false;
+    const chromium = target.result.os.tag == .linux and (b.option(bool, "chromium", "Build the local Chromium pane (requires wlroots 0.20)") orelse false);
     const options = b.addOptions();
+    options.addOption(bool, "chromium", chromium);
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption(bool, "dev", dev);
     options.addOption([]const u8, "cursor_smear", @embedFile("data/shaders/cursor-smear.glsl"));
@@ -84,6 +86,26 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (target.result.os.tag == .linux) {
+        if (chromium) {
+            const pane = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+            pane.addCSourceFiles(.{
+                .root = b.path("src/blocks/web"),
+                .files = &.{ "pane.c", "input.c", "clipboard.c" },
+                .flags = &.{ "-std=gnu17", "-DWLR_USE_UNSTABLE" },
+            });
+            pane.linkSystemLibrary("wlroots-0.20", .{ .use_pkg_config = .force });
+            for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1" }) |lib|
+                pane.linkSystemLibrary(lib, .{});
+            const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
+            const dir = "lib/renux/chromium-pane/";
+            b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
+            b.installFile("src/blocks/web/child.py", dir ++ "child.py");
+            b.installFile("src/blocks/web/mirror.py", dir ++ "mirror.py");
+            b.installFile("src/blocks/web/downloads.py", dir ++ "downloads.py");
+            for ([_][]const u8{ "__init__.py", "runtime.py", "actions.py", "dom.py", "diagnostics.py" }) |name|
+                b.installFile(b.fmt("scripts/rex_blocks/web/{s}", .{name}), b.fmt("{s}web/{s}", .{ dir, name }));
+        }
+
         const launcher = b.createModule(.{
             .root_source_file = b.path("src/single_launch.zig"),
             .target = target,

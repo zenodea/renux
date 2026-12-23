@@ -1,0 +1,202 @@
+//! Each local block owns the renderer and the helper's two control pipes.
+//! Only small toolbar messages pass here. Chromium pixels stay on Wayland.
+const std = @import("std");
+const gtk = @import("gtk");
+const glib = @import("glib");
+const gio = @import("gio");
+const gobject = @import("gobject");
+const json = @import("../../util/json.zig");
+const Browser = @import("block.zig").Browser;
+const gpa = std.heap.c_allocator;
+const Open = *const fn ([*:0]const u8, [*:0]const u8, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
+const Zoom = *const fn (*gtk.Widget, c_int) callconv(.c) void;
+var module: ?*anyopaque = null;
+
+pub const Page = struct {
+    pub const Access = enum { private, observe, control };
+
+    owner: ?*Browser = null,
+    root: *gtk.Widget,
+    child: *gio.Subprocess,
+    input: *gio.DataInputStream,
+    output: *gio.OutputStream,
+    cancel: *gio.Cancellable,
+    queued: std.ArrayList(u8) = .empty,
+    writing: std.ArrayList(u8) = .empty,
+    refs: usize = 1,
+    closed: bool = false,
+    failed: bool = false,
+    active: bool = true,
+    url: [:0]const u8 = "",
+    title: [:0]const u8 = "",
+    loading: bool = false,
+    back: bool = false,
+    forward: bool = false,
+    inspector: bool = false,
+    mirrored: bool = false,
+    shareable: bool = true,
+    blank: bool = true,
+    access: Access = .private,
+    decision_id: [:0]const u8 = "",
+    summary: [:0]const u8 = "",
+    download: [:0]const u8 = "",
+    guid: [:0]const u8 = "",
+    ready: bool = false,
+    received_bytes: i64 = 0,
+
+    pub fn create(id: []const u8) ?*Page {
+        if (!@import("build_options").chromium) return null;
+        var exe: [4096]u8 = undefined;
+        const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
+        var buf: [4200]u8 = undefined;
+        const lib_path = std.fmt.bufPrintSentinel(&buf, "{s}/../lib/renux/chromium-pane/pane.so", .{exe[0..n]}, 0) catch return null;
+        const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
+        module = lib;
+        const open: Open = @ptrCast(std.c.dlsym(lib, "renux_chromium_pane_v1") orelse return null);
+        const script = std.fmt.bufPrintSentinel(&buf, "{s}/../lib/renux/chromium-pane/child.py", .{exe[0..n]}, 0) catch return null;
+        if (glib.fileTest(script.ptr, .{ .is_regular = true }) == 0) return null;
+        var block_buf: [128]u8 = undefined;
+        const block = std.fmt.bufPrintSentinel(&block_buf, "{s}", .{id}, 0) catch return null;
+        const p = gpa.create(Page) catch return null;
+        var child: ?*gio.Subprocess = null;
+        const root = open(script.ptr, block.ptr, &child) orelse {
+            gpa.destroy(p);
+            return null;
+        };
+        const process = child.?;
+        p.* = .{ .root = root, .child = process, .input = gio.DataInputStream.new(process.getStdoutPipe().?), .output = process.getStdinPipe().?, .cancel = gio.Cancellable.new() };
+        _ = p.output.as(gobject.Object).ref();
+        root.as(gobject.Object).setDataFull("renux-page", p, &dispose);
+        p.read();
+        return p;
+    }
+    pub fn fromWidget(w: *gtk.Widget) *Page {
+        return @ptrCast(@alignCast(w.as(gobject.Object).getData("renux-page").?));
+    }
+    pub fn zoom(p: *Page, direction: c_int) void {
+        const apply: Zoom = @ptrCast(std.c.dlsym(module.?, "renux_zoom") orelse return);
+        apply(p.root.getFirstChild() orelse return, direction);
+    }
+    fn dispose(ctx: ?*anyopaque) callconv(.c) void {
+        const p: *Page = @ptrCast(@alignCast(ctx.?));
+        p.closed = true;
+        p.cancel.cancel();
+        p.release();
+    }
+    fn release(p: *Page) void {
+        p.refs -= 1;
+        if (p.refs != 0) return;
+        p.input.as(gobject.Object).unref();
+        p.output.as(gobject.Object).unref();
+        p.cancel.as(gobject.Object).unref();
+        p.writing.deinit(gpa);
+        p.queued.deinit(gpa);
+        if (p.decision_id.len != 0) gpa.free(p.decision_id);
+        if (p.summary.len != 0) gpa.free(p.summary);
+        if (p.download.len != 0) gpa.free(p.download);
+        if (p.guid.len != 0) gpa.free(p.guid);
+        if (p.url.len != 0) gpa.free(p.url);
+        if (p.title.len != 0) gpa.free(p.title);
+        gpa.destroy(p);
+    }
+    pub fn revoke(p: *Page) void {
+        p.enqueue(.{ .op = "agentAccess", .mode = "private" });
+    }
+    pub fn switchView(p: *Page, graphical: bool) void {
+        p.active = graphical;
+        p.enqueue(.{ .op = "terminal", .show = !graphical, .blank = p.blank });
+    }
+    pub fn send(p: *Page, command: anytype) void {
+        if (p.active) p.enqueue(command);
+    }
+    fn enqueue(p: *Page, command: anytype) void {
+        if (p.closed or p.failed or p.owner == null) return;
+        const text = std.json.Stringify.valueAlloc(gpa, command, .{}) catch return p.fail();
+        defer gpa.free(text);
+        // Never silently drop an access change. Fail closed on a stuck pipe.
+        if (p.queued.items.len + text.len > 128 * 1024) return p.fail();
+        p.queued.ensureUnusedCapacity(gpa, text.len + 1) catch return p.fail();
+        p.queued.appendSliceAssumeCapacity(text);
+        p.queued.appendAssumeCapacity('\n');
+        if (p.writing.items.len == 0) p.flush();
+    }
+    fn flush(p: *Page) void {
+        std.mem.swap(std.ArrayList(u8), &p.queued, &p.writing);
+        p.refs += 1;
+        p.output.writeAllAsync(p.writing.items.ptr, p.writing.items.len, 0, p.cancel, &sent, p);
+    }
+    fn sent(_: ?*gobject.Object, result: *gio.AsyncResult, ctx: ?*anyopaque) callconv(.c) void {
+        const p: *Page = @ptrCast(@alignCast(ctx.?));
+        defer p.release();
+        p.writing.clearRetainingCapacity();
+        if (p.output.writeAllFinish(result, null, null) == 0) return p.fail();
+        if (!p.closed and p.queued.items.len > 0) p.flush();
+    }
+    fn fail(p: *Page) void {
+        if (p.closed or p.failed) return;
+        p.failed = true;
+        if (@import("builtin").os.tag == .linux) p.child.sendSignal(15);
+        p.mirrored = false;
+        if (p.owner) |b| b.sync();
+    }
+    fn read(p: *Page) void {
+        p.refs += 1;
+        p.input.readLineAsync(0, p.cancel, &received, p);
+    }
+    fn received(_: ?*gobject.Object, result: *gio.AsyncResult, ctx: ?*anyopaque) callconv(.c) void {
+        const p: *Page = @ptrCast(@alignCast(ctx.?));
+        defer p.release();
+        var len: usize = 0;
+        const line = p.input.readLineFinish(result, &len, null) orelse return p.fail();
+        defer glib.free(line);
+        if (p.closed or p.failed) return;
+        p.read();
+        if (len > 65536) return;
+        const parsed = std.json.parseFromSlice(json.Value, gpa, line[0..len], .{}) catch return;
+        defer parsed.deinit();
+        const msg = parsed.value;
+        const event = json.str(msg, "event") orelse return;
+        if (std.mem.eql(u8, event, "error")) {
+            if (p.root.getFirstChild()) |view| view.as(gobject.Object).setData("renux-inspector", null);
+            if (p.owner) |b| b.term.server.notifyMessage(json.str(msg, "message") orelse "Chromium could not complete that action");
+            return;
+        } else if (std.mem.eql(u8, event, "find")) {
+            if (p.owner) |b| b.findResult(json.str(msg, "text") orelse "", json.boolean(msg, "matched") orelse false);
+            return;
+        } else if (std.mem.eql(u8, event, "agent")) {
+            p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
+            replace(&p.decision_id, json.str(msg, "id") orelse "");
+            replace(&p.summary, json.str(msg, "summary") orelse "");
+        } else if (std.mem.eql(u8, event, "download")) {
+            const state = json.str(msg, "state") orelse return;
+            p.ready = std.mem.eql(u8, state, "ready");
+            const pending = p.ready or std.mem.eql(u8, state, "downloading");
+            replace(&p.download, if (pending) json.str(msg, "name") orelse "Download" else "");
+            replace(&p.guid, if (pending) json.str(msg, "guid") orelse "" else "");
+            p.received_bytes = json.int(msg, "received") orelse 0;
+            if (p.owner) |b| {
+                if (std.mem.eql(u8, state, "saved")) b.term.server.notifyMessage("Saved to Downloads");
+                if (std.mem.eql(u8, state, "failed")) b.term.server.notifyMessage("Download failed");
+            }
+        } else if (std.mem.eql(u8, event, "unshared")) {
+            p.shareable = false;
+        } else if (std.mem.eql(u8, event, "mirror")) {
+            p.mirrored = json.boolean(msg, "active") orelse false;
+        } else if (std.mem.eql(u8, event, "state")) {
+            replace(&p.url, json.str(msg, "url") orelse "");
+            replace(&p.title, json.str(msg, "title") orelse "");
+            p.blank = json.boolean(msg, "blank") orelse false;
+            p.loading = json.boolean(msg, "loading") orelse false;
+            p.back = json.boolean(msg, "back") orelse false;
+            p.forward = json.boolean(msg, "forward") orelse false;
+            p.inspector = json.boolean(msg, "inspector") orelse false;
+        } else return;
+        if (p.owner) |b| b.sync();
+    }
+    fn replace(slot: *[:0]const u8, value: []const u8) void {
+        if (std.mem.eql(u8, slot.*, value)) return;
+        const next = if (value.len == 0) "" else gpa.dupeSentinel(u8, value, 0) catch return;
+        if (slot.len != 0) gpa.free(slot.*);
+        slot.* = next;
+    }
+};
