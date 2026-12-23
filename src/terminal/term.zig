@@ -5,6 +5,8 @@ const glib = @import("glib");
 
 const gpa = std.heap.c_allocator;
 const longest_hold_us = 1_000_000;
+// Placement generations are local to a render state, which reconnect replaces.
+var next_revision: u64 = 0;
 
 /// How an underline is drawn, matching SGR 4:n and GhosttySgrUnderline. Non-exhaustive,
 /// so a style a newer libghostty knows about decodes instead of tripping an assert; the
@@ -60,6 +62,7 @@ pub const Image = struct {
     id: u32 = 0,
     generation: u64 = 0,
     above_text: bool = false,
+    virtual: bool = false,
     z: i32 = 0,
     col: i32 = 0,
     row: i32 = 0,
@@ -124,6 +127,11 @@ pub const Term = struct {
     image_iter: c.GhosttyRenderStateImageIterator = null,
     /// Kitty graphics images on screen, as of the last render.
     images: std.ArrayList(Image) = .empty,
+    images_dirty: bool = true,
+    image_cell: [2]f64 = .{ 1, 1 },
+    placements_generation: u64 = 0,
+    image_revision: u64 = 0,
+
     /// The palette last given to `setColors`, kept because a style's color can be an
     /// index into it and the render state hands those over unresolved.
     palette: ?[256]u32 = null,
@@ -218,6 +226,40 @@ pub const Term = struct {
         return .{ .width = w, .height = h, .format = @intCast(format), .data = ptr[0..len] };
     }
 
+    pub fn hasGraphics(self: *Term) bool {
+        if (self.images.items.len != 0) return true;
+        var graphics: c.GhosttyKittyGraphics = null;
+        var generation: u64 = 0;
+        if (c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, @ptrCast(&graphics)) == c.GHOSTTY_SUCCESS and graphics != null)
+            _ = c.ghostty_kitty_graphics_get(graphics, c.GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION, &generation);
+        return generation != 0;
+    }
+
+    // The graphical editor needs Kitty placements, not a second copy of all text.
+    pub fn refreshImages(self: *Term) void {
+        if (!self.images_dirty or !self.hasGraphics()) return;
+        if (c.ghostty_render_state_update(self.rs, self.term) != c.GHOSTTY_SUCCESS) return;
+        self.images_dirty = false;
+        var generation: u64 = 0;
+        if (c.ghostty_render_state_get(self.rs, c.GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION, &generation) == c.GHOSTTY_SUCCESS and generation != 0 and self.placements_generation == generation) return;
+        self.placements_generation = generation;
+        next_revision +%= 1;
+        self.image_revision = next_revision;
+        self.readImages();
+        if (self.images.items.len != 0) {
+            // Use the server's actual cell size, including during a resize or remote zoom.
+            var cols: u16 = 0;
+            var rows: u16 = 0;
+            var width: u32 = 0;
+            var height: u32 = 0;
+            _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_COLS, &cols);
+            _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+            _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_WIDTH_PX, &width);
+            _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_HEIGHT_PX, &height);
+            self.image_cell = .{ @floatFromInt(@max(1, width / @max(1, cols))), @floatFromInt(@max(1, height / @max(1, rows))) };
+        }
+    }
+
     fn readImages(self: *Term) void {
         self.images.clearRetainingCapacity();
         if (self.image_iter == null) return;
@@ -242,6 +284,8 @@ pub const Term = struct {
             };
             _ = c.ghostty_render_state_image_get_multi(self.image_iter, keys.len, &keys, @ptrCast(&values), null);
             if (protocol != c.GHOSTTY_IMAGE_PROTOCOL_KITTY) continue;
+            var kind: c.GhosttyRenderStateKittyPlacementKind = 0;
+            im.virtual = c.ghostty_render_state_image_get(self.image_iter, c.GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND, &kind) == c.GHOSTTY_SUCCESS and kind == c.GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL;
             im.above_text = layer == c.GHOSTTY_RENDER_STATE_IMAGE_LAYER_ABOVE_TEXT;
             self.images.append(gpa, im) catch return;
         }
@@ -262,10 +306,13 @@ pub const Term = struct {
     }
 
     pub fn write(self: *Term, data: []const u8) void {
-        if (data.len > 0) c.ghostty_terminal_vt_write(self.term, data.ptr, data.len);
+        if (data.len == 0) return;
+        self.images_dirty = true;
+        c.ghostty_terminal_vt_write(self.term, data.ptr, data.len);
     }
 
     pub fn resize(self: *Term, cols: u16, rows: u16, cell_w: u32, cell_h: u32) void {
+        self.images_dirty = true;
         _ = c.ghostty_terminal_resize(self.term, cols, rows, cell_w, cell_h);
     }
 

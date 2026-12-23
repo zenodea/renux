@@ -21,6 +21,7 @@ const termview = @import("../terminal/termview.zig");
 const programs = @import("../icons/programs.zig");
 const Server = server_mod.Server;
 const Workspace = @import("../ui/workspace.zig").Workspace;
+const block_picker = @import("../ui/block_picker.zig");
 const settings = @import("../settings/settings.zig");
 const themes = @import("../theme/themes.zig");
 const theme = @import("../theme/theme.zig");
@@ -40,7 +41,7 @@ const gpa = std.heap.c_allocator;
 /// The window's corner radius while see-through, which the Mac's frosted glass matches.
 const window_radius = 12;
 
-const css =
+const css = @embedFile("../blocks/markdown/style.css") ++
     \\window.renux, window.renux .sidebar-pane { background-color: @renux_shell; }
     \\*, *:focus-visible, *:focus-within { outline: none; outline-width: 0; }
     \\.close-session-confirmation button:focus { outline: 2px solid @window_fg_color; outline-offset: -3px; }
@@ -651,6 +652,7 @@ pub const App = struct {
         a.applyTheme();
         useAppIcon();
         a.window = adw.ApplicationWindow.new(a.app.as(gtk.Application));
+        _ = gdk.Clipboard.signals.changed.connect(a.window.as(gtk.Widget).getClipboard(), ?*anyopaque, &clipboardChanged, null, .{});
         const win = a.window.as(gtk.Window);
         _ = gtk.Window.signals.close_request.connect(win, *App, &closingWindow, a, .{});
         win.setDefaultSize(1180, 760);
@@ -973,8 +975,6 @@ pub const App = struct {
             if (a.single == null) settings.addHost(settings.labelFor(url), url);
             _ = a.addHost(settings.labelFor(url), url);
         };
-        updates_app = a;
-        updates.changed = &updateKnown;
         if (a.hosts.items.len == 0) {
             if (a.single != null) a.singleError("Install Rex to open a local window") else a.stack.setVisibleChildName("connect");
         }
@@ -1404,15 +1404,23 @@ pub const App = struct {
         // Find in the pane: Command+F on a Mac, Ctrl+Shift+F elsewhere, as terminals have it.
         const find_mods: u4 = if (builtin.os.tag == .macos) keys.super else keys.ctrl | keys.shift;
         if ((keyval == 'f' or keyval == 'F') and mods == find_mods) {
-            a.openFind();
+            if (tv.document) |doc| doc.search.open(false) else a.openFind();
             return .taken;
         }
         const focus = a.window.as(gtk.Root).getFocus();
         if (focus) |f| {
-            if (f == pane) return .left;
+            if (f == pane or ws.inPicker(f)) return .left;
             inline for (.{ gtk.Text, gtk.TextView }) |T| {
                 if (f.getAncestor(T.getGObjectType()) != null) return .left;
             }
+            if (tv.document) |doc| if (!termview.chordPending() and f.isAncestor(doc.root) != 0) {
+                if (keyval == gdk.KEY_Tab or keyval == gdk.KEY_ISO_Left_Tab) return .left;
+                if (keyval == gdk.KEY_Return or keyval == gdk.KEY_space) {
+                    if (f.getAncestor(gtk.Button.getGObjectType()) != null or f.getAncestor(gtk.Expander.getGObjectType()) != null) return .left;
+                }
+                // Preserve text selection: do not transfer focus to the hidden terminal.
+                if (doc.key(keyval, mods)) return .taken;
+            };
         }
         if (keys.isModifier(keyval)) return .left;
         // With the keyboard in the activity panel, its keys move through the rows there. Any
@@ -1722,20 +1730,8 @@ pub const App = struct {
         for (a.hosts.items) |h| updates.check(h.server.rex_version);
     }
 
-    /// Says once, for each release, that a server could be updated to it. A Mac's Rex updates
-    /// itself, so only servers that get Rex from a package are spoken for.
-    fn announceUpdate(a: *App) void {
-        if (a.single != null) return;
-        for (a.hosts.items) |h| {
-            const s = h.server;
-            const newer = updates.available(s.rex_version) orelse continue;
-            const platform = s.platform orelse continue;
-            if (std.mem.startsWith(u8, platform, "darwin")) continue;
-            if (std.mem.eql(u8, settings.current.rex_update_told, newer)) continue;
-            var buf: [256]u8 = undefined;
-            s.notifyMessage(std.fmt.bufPrint(&buf, "Rex {s} is out. Update Rex on {s} with that computer's package manager.", .{ newer, h.label }) catch continue);
-            settings.setString(&settings.current.rex_update_told, newer);
-        }
+    fn clipboardChanged(_: *gdk.Clipboard, _: ?*anyopaque) callconv(.c) void {
+        server_mod.Server.clipboardChanged();
     }
 
     fn serverChanged(ctx: *anyopaque, what: server_mod.Change, session_id: ?[]const u8) void {
@@ -1771,7 +1767,6 @@ pub const App = struct {
                     a.showState();
                 }
                 a.rebuildSidebar();
-                a.announceUpdate();
             },
             .session_created => if (here) {
                 if (session_id == null) {
@@ -1844,6 +1839,7 @@ pub const App = struct {
             if (a.theme_for) |old| if (std.meta.eql(old, colors.?)) return;
         }
         a.theme_for = colors;
+        @import("../blocks/markdown/block.zig").theme_generation +%= 1;
         // A forced scheme that the theme doesn't match uses a plain palette of that brightness.
         var source = colors orelse @import("../rex/stream.zig").Colors{};
         const theme_dark = theme.Palette.from(source).dark;
@@ -4456,7 +4452,10 @@ pub const App = struct {
             const tv = ws.focusedView() orelse return false;
             horizontal = tv.widget().getWidth() >= tv.widget().getHeight() * 2;
         } else if (!horizontal and !eql(u8, dir, "down") and !eql(u8, dir, "up")) return false;
-        t[0].newSplit(t[1], t[2], horizontal, eql(u8, dir, "left") or eql(u8, dir, "up"));
+        const before = eql(u8, dir, "left") or eql(u8, dir, "up");
+        if (settings.current.split_picker and block_picker.enabled()) {
+            a.workspace.?.pickSplit(horizontal, before);
+        } else t[0].newSplit(t[1], t[2], horizontal, before);
         return true;
     }
 
@@ -4960,16 +4959,15 @@ pub const App = struct {
     }
 
     fn splitRight(a: *App) void {
-        const t = a.target() orelse return;
-        t[0].newSplit(t[1], t[2], true, false);
+        _ = a.splitToward("right");
     }
 
     fn splitDown(a: *App) void {
-        const t = a.target() orelse return;
-        t[0].newSplit(t[1], t[2], false, false);
+        _ = a.splitToward("down");
     }
 
     fn closePane(a: *App) void {
+        if (a.workspace) |ws| if (ws.cancelPicker()) return;
         const t = a.target() orelse return;
         t[0].closeBlock(t[1], t[2]);
     }
@@ -5038,11 +5036,70 @@ pub const App = struct {
     }
 
     fn newWindow(a: *App) void {
+        a.chooseWindow(.current);
+    }
+
+    const WindowOrigin = union(enum) { current, sidebar: []const u8, overview };
+    const WindowPicker = struct {
+        app: *App,
+        dialog: *adw.Dialog,
+        origin: WindowOrigin,
+        done: bool = false,
+
+        fn destroy(data: ?*anyopaque) callconv(.c) void {
+            const p: *WindowPicker = @ptrCast(@alignCast(data.?));
+            if (p.origin == .sidebar) gpa.free(p.origin.sidebar);
+            gpa.destroy(p);
+        }
+
+        fn chosen(ctx: *anyopaque, index: ?usize) void {
+            const p: *WindowPicker = @ptrCast(@alignCast(ctx));
+            if (p.done) return;
+            p.done = true;
+            if (index) |i| p.app.createWindowBlock(p.origin, @fromBackingInt(@intCast(i)));
+            _ = p.dialog.close();
+        }
+    };
+
+    /// Decide before asking Rex for a window. Cancel never starts a placeholder
+    /// shell or changes the selected host, session or overview tile.
+    pub fn chooseWindow(a: *App, origin: WindowOrigin) void {
+        if (!settings.current.window_picker or !block_picker.enabled()) return a.createWindowBlock(origin, .terminal);
+        const p = gpa.create(WindowPicker) catch return;
+        var owned = origin;
+        if (origin == .sidebar) owned.sidebar = gpa.dupe(u8, origin.sidebar) catch return gpa.destroy(p);
+        const dialog = adw.Dialog.new();
+        p.* = .{ .app = a, .dialog = dialog, .origin = owned };
+        dialog.as(gobject.Object).setDataFull("renux-new-window", p, &WindowPicker.destroy);
+        dialog.setTitle("New Window");
+        dialog.setContentWidth(464);
+        dialog.setContentHeight(block_picker.windowHeight());
+        const toolbar = adw.ToolbarView.new();
+        toolbar.addTopBar(adw.HeaderBar.new().as(gtk.Widget));
+        const picker = block_picker.create(p, WindowPicker.chosen);
+        picker.removeCssClass("pane-card");
+        toolbar.setContent(picker);
+        dialog.setChild(toolbar.as(gtk.Widget));
+        dialog.present(a.window.as(gtk.Widget));
+        block_picker.focus(picker);
+    }
+
+    fn createWindowBlock(a: *App, origin: WindowOrigin, block: Server.SplitBlock) void {
+        switch (origin) {
+            .overview => return a.overview.newTab(block),
+            .sidebar => |id| {
+                const host = a.hostOfSession(id) orelse return;
+                a.selectHost(host);
+                a.auto_picked = false;
+                setSlot(&a.session_id, id);
+            },
+            .current => {},
+        }
         const s = a.server orelse return;
         const sid = a.session_id orelse return;
-        const shown = a.shownWindow();
+        const shown = if (origin == .current) a.shownWindow() else null;
         setSlot(&a.window_id, null); // follow the new active window
-        s.newWindow(sid, if (shown) |w| w.id else null);
+        s.newWindow(sid, if (shown) |w| w.id else null, block, null);
     }
 
     /// Asks for the new session's name first; left empty, the server picks one.
@@ -5227,6 +5284,7 @@ pub const App = struct {
     }
 
     fn openFind(a: *App) void {
+        if (a.workspace) |ws| _ = ws.cancelPicker();
         if (a.focusedFind()) |f| f.open();
     }
 
@@ -5427,7 +5485,7 @@ pub const App = struct {
             \\.window-background {{ border-radius: {d}px; background-color: alpha(@renux_shell, {d:.2}); }}
             \\window.tight .workspace {{ background-color: transparent; }}
             \\.pane-card, .layer-card {{ background-color: transparent; }}
-            \\.pane-card .pane-title {{ background-color: alpha(@view_bg_color, {d:.2}); }}
+            \\.pane-card .pane-title, .pane-card .renux-document, .pane-card .renux-nvim, window.renux .renux-block-picker {{ background-color: alpha(@view_bg_color, {d:.2}); }}
             \\.board-column {{ background-color: alpha(@view_bg_color, {d:.2}); }}
             \\.board-card {{ background-color: alpha(@window_fg_color, 0.05); }}
             \\.board-card:hover {{ background-color: alpha(@window_fg_color, 0.09); }}
@@ -5597,14 +5655,7 @@ pub const App = struct {
     }
 
     fn newWindowIn(a: *App, session_id: []const u8) void {
-        // The sidebar lists every host's sessions, so the session may be on another host than
-        // the one shown. Asked of the shown host, its server knows no such session.
-        if (a.hostOfSession(session_id)) |h| a.selectHost(h);
-        const s = a.server orelse return;
-        a.auto_picked = false;
-        setSlot(&a.session_id, session_id);
-        setSlot(&a.window_id, null); // follow the new active window
-        s.newWindow(session_id, null);
+        a.chooseWindow(.{ .sidebar = session_id });
     }
 
     fn toggleSession(a: *App, session_id: []const u8) void {
@@ -6419,11 +6470,6 @@ fn setSlot(slot: *?[]u8, value: ?[]const u8) void {
 // terminal capture another app's window without asking.
 
 var shot_app: ?*App = null;
-var updates_app: ?*App = null;
-
-fn updateKnown() void {
-    if (updates_app) |a| a.announceUpdate();
-}
 
 fn installShotHook(a: *App) void {
     shot_app = a;
@@ -6632,7 +6678,11 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
                 // As a real key goes: the window hears it first, and may keep it.
                 switch (a.routeKey(keyval, mods)) {
                     .taken => {},
-                    .left => _ = target.handleKey(keyval, mods),
+                    .left => if ((a.workspace orelse ws).picker) |pick| {
+                        if (mods == 0) _ = @import("../ui/block_picker.zig").key(pick.widget, keyval);
+                    } else {
+                        _ = target.handleKey(keyval, mods);
+                    },
                     .to_pane => {
                         _ = target.widget().grabFocus();
                         _ = target.handleKey(keyval, mods);

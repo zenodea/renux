@@ -26,6 +26,7 @@ const Section = struct { title: [:0]const u8, icon: icons.Kind, build: *const fn
 const sections = [_]Section{
     .{ .title = "Server", .icon = .server, .build = serverPage },
     .{ .title = "Interface", .icon = .interface, .build = interfacePage },
+    .{ .title = "Blocks", .icon = .overview, .build = blocksPage },
     .{ .title = "Themes", .icon = .palette, .build = themesPage },
     .{ .title = "Effects", .icon = .effects, .build = effectsPage },
     .{ .title = "Terminal", .icon = .terminal, .build = terminalPage },
@@ -44,7 +45,7 @@ const Ctx = struct {
     stack: *gtk.Stack,
     list: *gtk.ListBox,
     arena: std.heap.ArenaAllocator,
-    /// Pages are built when first shown, so opening Settings doesn't build all seven.
+    /// Pages are built when first shown, so opening Settings doesn't build them all.
     built: [sections.len]bool = @splat(false),
     banner: *adw.Banner,
     tick: c_uint = 0,
@@ -595,6 +596,28 @@ fn interfacePage(ctx: *Ctx) *gtk.Widget {
 
     const go = group(p, "Go to Anything");
     switchRow(ctx, go, "Show recently used paths", &settings.current.recent_paths_shown, null);
+    return p.as(gtk.Widget);
+}
+
+// Blocks.
+
+fn blocksPage(ctx: *Ctx) *gtk.Widget {
+    const p = page();
+    const st = &settings.current;
+    const picker = group(p, "Block picker");
+    switchRow(ctx, picker, "Choose a block when splitting a pane", &st.split_picker, null);
+    noteSwitchRow(ctx, picker, "Choose a block when opening a window", "For the first pane only. Windows opened with a command skip the picker.", &st.window_picker, null);
+
+    const blocks = group(p, "Blocks in the picker");
+    blocks.setDescription("Agents and the API can still open hidden blocks. Turn off every block to skip the picker and open a terminal.");
+    switchRow(ctx, blocks, "Terminal", &st.picker_terminal, null);
+    switchRow(ctx, blocks, "Yazi", &st.picker_yazi, null);
+    switchRow(ctx, blocks, "Nvim", &st.picker_nvim, null);
+    switchRow(ctx, blocks, "Lazygit", &st.picker_lazygit, null);
+    switchRow(ctx, blocks, "File Browser", &st.picker_browser, null);
+    switchRow(ctx, blocks, "Viewer", &st.picker_viewer, null);
+    switchRow(ctx, blocks, "Markdown", &st.picker_markdown, null);
+    switchRow(ctx, blocks, "System", &st.picker_system, null);
     return p.as(gtk.Widget);
 }
 
@@ -1575,6 +1598,7 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     }
     ctx.syncDeveloperRows();
     const experiments = group(p, "Experiments");
+    noteSwitchRow(ctx, experiments, "Pinch to zoom", "Magnify the area under the pointer without changing the font or line breaks. Scroll with two fingers to pan. Press Ctrl+0 to reset.", &st.pinch_to_zoom, App.redrawAllPub);
     switchRow(ctx, experiments, "Smooth scrolling in full-screen programs", &st.program_scroll_glide, App.redrawAllPub);
     return p.as(gtk.Widget);
 }

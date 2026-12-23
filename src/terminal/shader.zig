@@ -240,6 +240,13 @@ pub const Pane = struct {
     /// Where the shader leaves the pane's glass, for the desktop's blur to follow.
     shape: Shape = .{},
 
+    /// The next cursor starts a new trail. Keep textures and the pane shader's clock.
+    pub fn forgetCursor(p: *Pane) void {
+        p.current_cursor = @splat(0);
+        p.previous_cursor = @splat(0);
+        p.smear_drawn = false;
+    }
+
     /// Frees the pane's textures, such as when it closes.
     pub fn deinit(p: *Pane) void {
         p.shape.rows.deinit(gpa);
@@ -1128,6 +1135,21 @@ test "smear measures each move from the last box, including skipped moves" {
     const defaults = Smear.fromSource(bundled, bundled) orelse return error.NoDefaults;
     try expect(defaults.min_jump == 0 and defaults.duration > 0 and defaults.opacity > 0);
     try expect(Smear.fromSource("edited", bundled) == null);
+}
+
+test "a split picker breaks the trail but the next move still smears" {
+    const smear: Smear = .{ .min_jump = 1, .duration = 0.12, .opacity = 0.85 };
+    var p: Pane = .{ .smear_drawn = true };
+    var look: Look = .{ .cursor = .{ 8, 12, 8, 20 }, .cursor_visible = true };
+    trackCursor(&p, 600, 1, &look);
+    p.forgetCursor();
+    try std.testing.expect(!p.smear_drawn);
+    look.cursor[0] = 640;
+    trackCursor(&p, 600, 1, &look);
+    try std.testing.expect(!smear.visible(&p, 0));
+    look.cursor[1] += 40;
+    trackCursor(&p, 600, 1, &look);
+    try std.testing.expect(smear.visible(&p, 0));
 }
 
 test "a shader's adjustable numbers are read from its marked constants" {

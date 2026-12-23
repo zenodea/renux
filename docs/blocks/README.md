@@ -1,0 +1,110 @@
+# Authoring Rex blocks with callable methods
+
+Verified on Linux with `rex 1.1.0-snapshot.3642` (server API revision 64) using disposable Rex servers, temporary configuration directories and Renux on a private X display. The examples below describe this build, not a stable protocol. No live configuration is required for the tests.
+
+Rex announced [external block plugins in preview.1](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.1) and [Lua blocks in preview.2](https://www.superlogical.com/rex/changelog#server-1.1.0-preview.2). Both work in this snapshot. The [CLI reference](https://www.superlogical.com/rex/docs/reference/cli) and [server API](https://www.superlogical.com/rex/docs/reference/api) cover discovery and invocation. The following authoring details come from local tests.
+
+## Working Lua example
+
+Use a separate configuration directory for testing. Its `init.lua` declares a module, **not** the block itself:
+
+```lua
+rex.plugin{ name = 'notes', module = 'notes' }
+```
+
+The module name is not a filename. Rex looks for `notes.lua` or `notes/init.lua` relative to this config. `rex.block_type` and `rex.tui` were available in the plugin module, not directly in `init.lua`. `rex config check /path/to/init.lua` resolves the module but does not prove the block runs.
+
+Put this in `notes.lua` beside `init.lua`:
+
+```lua
+local function state(block)
+  return { text = block.state.text or 'Hello from Rex' }
+end
+
+rex.block_type {
+  name = 'dev.renux.notes',
+  title = 'Notes',
+  draw = function(block, screen)
+    screen:print(1, 1, state(block).text)
+  end,
+  methods = {
+    state = { description = 'Read the displayed note.', run = state },
+    set_text = {
+      description = 'Replace the displayed note.',
+      args = { text = 'string' },
+      run = function(block, args)
+        block.state.text = args.text
+        return state(block)
+      end,
+    },
+  },
+}
+```
+
+With the test server running this config and an existing test session, set `url` to its private server address and `sid` to that session's ID:
+
+```sh
+rex -S "$url" block types --json
+bid=$(rex -S "$url" block new -s "$sid" dev.renux.notes)
+rex -S "$url" block inspect "$bid" --json
+rex -S "$url" block call -b "$bid" set_text '{"text":"Updated by rex block call"}'
+rex -S "$url" block call -b "$bid" state
+```
+
+Both calls returned `{"text":"Updated by rex block call"}`. The already-open Renux pane redrew with that text. `block inspect` exposed `set_text`. An empty object failed validation with `bad_request` and left the note unchanged.
+
+- `draw` made the flavor advertise `ui: ["terminal"]`; `ui = {"terminal"}` alone did not in the Lua test.
+- Use `args` to declare method inputs. Without it the test handler received an empty arguments table. Rex turned `args = { text = 'string' }` into an input schema requiring a string.
+- `block.state` carried the value from one call to the next. This test did not check restart persistence.
+
+## External process: verified control messages
+
+A second test used `rex.plugin{ name = 'notes', command = { '/usr/bin/python3', '/path/to/plugin.py' } }`. On this Linux build `REX_PLUGIN_PIPES` supplied comma-separated read and write descriptors (`3,4` in the test), not stdin and stdout. Each message was one newline-terminated JSON object. Flush after writing.
+
+1. Rex sent `hello` with `api_revision`, `rex_version`, `name`, `state_dir`, `scratch_dir`, `host_id` and `data_endpoint`.
+2. The process replied with `welcome`, `api_revision: 64`, its own `version`, and a `creators` array. Each test creator had `name`, `title`, `description`, `flavors` and `api.methods`. The creator `dev.renux.notes` plus the short flavor `page` appeared as `dev.renux.notes.page` in `rex block types`. The method entry held `description`, `input_schema` and `output_schema`.
+3. Rex sent `block.create` with a request `id`, `session_id`, `block_id`, `creator`, `flavor`, `timeout_ms` and `caller`. Replying with `{"type":"reply","id":1,"result":{}}` for request 1 created a real block.
+4. `rex block call -b "$bid" state` sent `block.call` with `id`, `block_id`, `method`, `args` and `caller`. A `reply` with the matching ID and `result: {"text":"hello from notes"}` reached the CLI. Separate `block.event` messages reported lifecycle changes.
+5. Opening the terminal UI produced `terminal.open` with a stream ID, size, environment and a per-stream token. The plugin connects to the Unix socket at `hello.data_endpoint`, writes byte `1` and the decoded 16-byte base64url token for that stream, then writes raw terminal output. Never log these tokens. Rex sends input with a one-byte kind and a four-byte big-endian payload length. Kind `1` carries bytes; kind `2` carries four big-endian 32-bit values: columns, rows, cell width and cell height. The control pipe carries event acknowledgments (`ack` with block ID and sequence), cancellation, `data.closed` and shutdown. `data.closed` counts terminal output bytes, not the header. `terminal_result: "done"` closes the block when the program exits.
+
+## Native blocks
+
+[`scripts/rex_blocks/plugin.py`](../../scripts/rex_blocks/plugin.py) runs each program on its own pseudo-terminal. Each block has a private temporary directory and targets its own running app. Only the optional graphical Nvim view needs an extra Python package (`msgpack`). Tested on Linux with Python 3.14, Nvim 0.13, Yazi and ya 26.9.1, Lazygit 0.68 and Git. The code uses Python 3.11+ and Nvim 0.11+ APIs. Use the tested tool versions or newer for the app-specific controls. Run `python3 tests/blocks/integration.py` to exercise the methods in a disposable server with a temporary home and test repository.
+
+This is opt-in. Use only on a trusted Rex server: clients with block access can read unsaved text, paths, selections and diagnostics and can open files. This is a new block creator, not a way to add methods to existing shells. Plugin restart and server snapshot restoration of editor contents are **not** implemented. Save changes before restarting the plugin or server. Prefer a disposable session for evaluation.
+
+To try it, point the test server's `init.lua` at a stable, trusted checkout on the Rex host. Replace the absolute path below, keep all `scripts/rex_blocks/` modules together, and use a Python 3.11+ interpreter:
+
+```lua
+rex.plugin {
+  name = 'renux',
+  command = { '/usr/bin/python3', '-B', '/absolute/path/to/renux/scripts/rex_blocks/plugin.py' },
+}
+```
+
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. The picker checks for the requested flavor. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while Markdown reports the missing plugin. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+
+The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
+
+```sh
+bid=$(rex -S "$url" block new -s "$sid" dev.renux.nvim.editor '{"cwd":"/absolute/project"}')
+rex -S "$url" block inspect "$bid" --json
+rex -S "$url" block call -b "$bid" state
+rex -S "$url" block call -b "$bid" open '{"path":"src/main.zig","line":42}'
+rex -S "$url" block call -b "$bid" read '{"line":42,"count":10}'
+rex -S "$url" block call -b "$bid" buffers
+rex -S "$url" block call -b "$bid" selection
+rex -S "$url" block call -b "$bid" diagnostics
+rex -S "$url" block call -b "$bid" highlight '{"line":42,"count":3}'
+```
+
+`selection` is the active Visual selection. `open` accepts existing regular files up to 8 MiB under the editor's current directory. `read` returns unsaved lines, not a disk read. A timeout does not mean Neovim cancelled a command; check `state` before retrying.
+
+For `dev.renux.yazi.browser`, use `selected` for the visible selection and `cd`, `reveal` or `select` for navigation. For `dev.renux.lazygit.repository`, `status`, `staged` and `diff` use Git in the launch repository. `open_diff` uses Lazygit's private socket to request a **commit** diff for a specific line. No method stages, discards or commits changes.
+
+- [Graphical Neovim](nvim.md)
+- [Markdown](markdown.md)
+
+### System
+
+`dev.renux.system.monitor` runs Overtop (also checked in `~/.cargo/bin`), then btop or top on Linux. `state` reports `backend`, `cwd` and `capabilities`. `hardware`, `processes {"limit":10}` and `inspect {"pid":1234}` return read-only metrics. Overtop supplies JSON; the Linux fallback reads `/proc`. The process list is ordered by resident memory and capped at 50; it excludes full command lines, executable paths and environment variables. `history {"since":"1h","limit":20}` requires Overtop and previously recorded samples. The plugin does not start a recording daemon or alter services.

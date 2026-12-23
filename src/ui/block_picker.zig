@@ -1,0 +1,324 @@
+//! A new split or window, before it has a block. Keep button focus as the selection so Tab,
+//! arrow keys and the viewport's scroll-to-focus all agree about which tile Enter opens.
+const std = @import("std");
+const gtk = @import("gtk");
+const adw = @import("adw");
+const gdk = @import("gdk");
+const gobject = @import("gobject");
+const cairo = @import("cairo");
+const settings = @import("../settings/settings.zig");
+const icons = @import("../icons/icons.zig");
+const programs = @import("../icons/programs.zig");
+const draw = @import("../util/draw.zig");
+const Rgb = @import("../theme/theme.zig").Rgb;
+
+const names = [_][:0]const u8{
+    "Terminal",     "Yazi",   "Nvim",     "Lazygit",
+    "File Browser", "Viewer", "Markdown", "System",
+};
+const Choose = *const fn (*anyopaque, ?usize) void;
+
+// Snapshot the visible order on open. The caller expects the original index,
+// even if preferences change while this picker still has focus.
+const Choices = struct {
+    indices: [names.len]usize = undefined,
+    len: usize = 0,
+
+    fn filtered(show: [names.len]bool) Choices {
+        var choices: Choices = .{};
+        for (show, 0..) |visible, i| {
+            if (!visible) continue;
+            choices.indices[choices.len] = i;
+            choices.len += 1;
+        }
+        return choices;
+    }
+
+    fn current() Choices {
+        const s = &settings.current;
+        return filtered(.{
+            s.picker_terminal, s.picker_yazi,   s.picker_nvim,     s.picker_lazygit,
+            s.picker_browser,  s.picker_viewer, s.picker_markdown, s.picker_system,
+        });
+    }
+};
+
+pub fn enabled() bool {
+    return Choices.current().len != 0;
+}
+
+fn gridHeight(len: usize) c_int {
+    return switch (len) {
+        0...2 => 170,
+        3, 4 => 330,
+        5, 6 => 410,
+        else => 480,
+    };
+}
+
+pub fn windowHeight() c_int {
+    return gridHeight(Choices.current().len) + 48;
+}
+
+const Picker = struct {
+    ctx: *anyopaque,
+    choose: Choose,
+    choices: Choices,
+    buttons: [names.len]*gtk.Widget = undefined,
+
+    fn free(data: ?*anyopaque) callconv(.c) void {
+        const p: *Picker = @ptrCast(@alignCast(data.?));
+        std.heap.c_allocator.destroy(p);
+    }
+
+    fn clicked(button: *gtk.Button, p: *Picker) callconv(.c) void {
+        for (p.buttons[0..p.choices.len], 0..) |w, at| {
+            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.indices[at]);
+        }
+    }
+
+    fn from(root: *gtk.Widget) ?*Picker {
+        return @ptrCast(@alignCast(root.as(gobject.Object).getData("renux-picker") orelse return null));
+    }
+};
+
+fn keyPressed(_: *gtk.EventControllerKey, keyval: c_uint, _: c_uint, mods: gdk.ModifierType, root: *gtk.Widget) callconv(.c) c_int {
+    if (mods.control_mask or mods.alt_mask or mods.super_mask or mods.meta_mask) return 0;
+    return @intFromBool(key(root, keyval));
+}
+
+/// Unmodified keys, shared by the controller and the development script driver.
+pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
+    const p = Picker.from(root) orelse return false;
+    const len = p.choices.len;
+    if (len == 0 and keyval != gdk.KEY_Escape) return false;
+    const at = for (p.buttons[0..len], 0..) |w, i| {
+        if (w.isFocus() != 0) break i;
+    } else 0;
+    switch (keyval) {
+        gdk.KEY_Escape => p.choose(p.ctx, null),
+        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.indices[at]),
+        else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
+    }
+    return true;
+}
+
+fn step(at: usize, len: usize, keyval: c_uint) ?usize {
+    return switch (keyval) {
+        'h', gdk.KEY_Left, gdk.KEY_KP_Left => at & ~@as(usize, 1),
+        'l', gdk.KEY_Right, gdk.KEY_KP_Right => @min(at | 1, len - 1),
+        'k', gdk.KEY_Up, gdk.KEY_KP_Up => if (at >= 2) at - 2 else at,
+        // The final unpaired tile spans both columns. Reach it from either side.
+        'j', gdk.KEY_Down, gdk.KEY_KP_Down => if (at / 2 < (len - 1) / 2) @min(at + 2, len - 1) else at,
+        else => null,
+    };
+}
+
+test "picker navigation stays in its column and stops at the edges" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(?usize, 0), step(0, 8, 'h'));
+    try expect(@as(?usize, 1), step(0, 8, 'l'));
+    try expect(@as(?usize, 3), step(1, 8, 'j'));
+    try expect(@as(?usize, 5), step(3, 8, gdk.KEY_Down));
+    try expect(@as(?usize, 7), step(5, 8, 'j'));
+    try expect(@as(?usize, 7), step(7, 8, gdk.KEY_Down));
+    try expect(@as(?usize, 6), step(7, 8, gdk.KEY_Left));
+    try expect(@as(?usize, 6), step(6, 8, 'j'));
+    try expect(@as(?usize, 4), step(6, 8, gdk.KEY_Up));
+    try expect(@as(?usize, 6), step(4, 8, gdk.KEY_KP_Down));
+    try expect(@as(?usize, 7), step(6, 8, 'l'));
+    try expect(@as(?usize, 5), step(7, 8, 'k'));
+    try expect(@as(?usize, 2), step(4, 8, 'k'));
+}
+
+test "filtered picker keeps original indices and navigates an unpaired last tile" {
+    const choices = Choices.filtered(.{ false, true, false, false, true, false, false, true });
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 7 }, choices.indices[0..choices.len]);
+    const expect = std.testing.expectEqual;
+    try expect(@as(?usize, 2), step(0, choices.len, 'j'));
+    try expect(@as(?usize, 2), step(1, choices.len, gdk.KEY_Down));
+    try expect(@as(?usize, 2), step(2, choices.len, gdk.KEY_Right));
+    try expect(@as(?usize, 0), step(2, choices.len, 'k'));
+    try expect(@as(?usize, null), step(2, choices.len, gdk.KEY_Tab));
+    for ("hjkl") |keyval| try expect(@as(?usize, 0), step(0, 1, keyval));
+    try expect(0, Choices.filtered(@splat(false)).len);
+}
+
+/// The caller owns `ctx` and may remove the picker inside `choose`. Escape passes null.
+pub fn create(ctx: *anyopaque, choose: Choose) *gtk.Widget {
+    const bin = adw.BreakpointBin.new();
+    const root = bin.as(gtk.Widget);
+    installCss(root.getDisplay());
+    root.addCssClass("pane-card");
+    root.addCssClass("focused");
+    root.addCssClass("renux-block-picker");
+    root.setFocusable(1);
+    root.setSizeRequest(1, 1);
+    const p = std.heap.c_allocator.create(Picker) catch @panic("OOM");
+    p.* = .{ .ctx = ctx, .choose = choose, .choices = Choices.current() };
+    const len = p.choices.len;
+    root.as(gobject.Object).setDataFull("renux-picker", p, &Picker.free);
+
+    // In shallow, wide splits put each icon beside its label rather than scrolling.
+    const compact = adw.Breakpoint.new(adw.BreakpointCondition.parse("max-height: 390sp or max-width: 290sp"));
+    // File Browser needs more room when promoted to a large tile.
+    const large_browser = std.mem.indexOfScalar(usize, p.choices.indices[0..@min(len, 4)], 4) != null;
+    const shallow = adw.Breakpoint.new(adw.BreakpointCondition.parse(if (large_browser)
+        "max-height: 320sp and min-width: 380sp"
+    else
+        "max-height: 320sp and min-width: 320sp"));
+    const grid = gtk.Grid.new();
+    grid.setColumnHomogeneous(1);
+    grid.setColumnSpacing(10);
+    grid.setRowSpacing(10);
+    // The first four visible choices fill the primary rows, regardless of block type.
+    for (p.choices.indices[0..len], 0..) |i, at| {
+        const primary = at < 4;
+        const button = gtk.Button.new();
+        const w = button.as(gtk.Widget);
+        p.buttons[at] = w;
+        w.setCursorFromName("pointer");
+        if (i == 0) w.addCssClass("terminal");
+        if (primary) w.setVexpand(1) else w.addCssClass("minor");
+        const content = gtk.Box.new(.vertical, if (primary) 8 else 4);
+        content.as(gtk.Widget).setValign(.center);
+        content.as(gtk.Widget).setHalign(.center);
+        shallow.addSetters(content.as(gobject.Object), "orientation", @backingInt(gtk.Orientation.horizontal), @as(?*anyopaque, null));
+        content.append(iconFor(i, if (primary) 40 else 22));
+        const label = gtk.Label.new(names[i].ptr);
+        label.setEllipsize(.end);
+        content.append(label.as(gtk.Widget));
+        button.setChild(content.as(gtk.Widget));
+        _ = gtk.Button.signals.clicked.connect(button, *Picker, &Picker.clicked, p, .{});
+        const row = if (primary) at / 2 else at / 2 + 1; // Skip the divider.
+        const unpaired = at % 2 == 0 and at + 1 == len;
+        grid.attach(w, @intCast(at % 2), @intCast(row), if (unpaired) 2 else 1, 1);
+    }
+    if (len > 4) {
+        const divider = gtk.Box.new(.horizontal, 12);
+        for (0..2) |i| {
+            if (i == 1) divider.append(gtk.Label.new("More blocks").as(gtk.Widget));
+            const line = gtk.Separator.new(.horizontal).as(gtk.Widget);
+            line.setHexpand(1);
+            line.setValign(.center);
+            divider.append(line);
+        }
+        divider.as(gtk.Widget).addCssClass("guide");
+        grid.attach(divider.as(gtk.Widget), 0, 2, 2, 1);
+        for ([_]*adw.Breakpoint{ compact, shallow }) |bp| {
+            bp.addSetters(divider.as(gobject.Object), "visible", @as(c_int, 0), @as(?*anyopaque, null));
+        }
+    }
+
+    // Keep short lists centered. On a small split hide the divider before
+    // resorting to scrolling, and never let the picker push the other split out of place.
+    const height = adw.Clamp.new();
+    height.as(gtk.Orientable).setOrientation(.vertical);
+    height.setMaximumSize(gridHeight(len));
+    height.setChild(grid.as(gtk.Widget));
+    const width = adw.Clamp.new();
+    width.setMaximumSize(if (len == 1) 240 else 472);
+    width.setChild(height.as(gtk.Widget));
+    const scroll = gtk.ScrolledWindow.new();
+    scroll.setChild(width.as(gtk.Widget));
+    bin.setChild(scroll.as(gtk.Widget));
+    for ([_]*adw.Breakpoint{ compact, shallow }) |bp| {
+        bp.addSetters(grid.as(gobject.Object), "row-spacing", @as(c_uint, 6), grid.as(gobject.Object), "column-spacing", @as(c_uint, 6), @as(?*anyopaque, null));
+        bin.addBreakpoint(bp);
+    }
+
+    const keys = gtk.EventControllerKey.new();
+    keys.as(gtk.EventController).setPropagationPhase(.capture);
+    _ = gtk.EventControllerKey.signals.key_pressed.connect(keys, *gtk.Widget, &keyPressed, root, .{});
+    root.addController(keys.as(gtk.EventController));
+    _ = gtk.Widget.signals.map.connect(root, ?*anyopaque, &mapped, null, .{});
+    return root;
+}
+
+/// Select the first visible block, even before the first allocation.
+pub fn focus(root: *gtk.Widget) void {
+    const p = Picker.from(root) orelse return;
+    if (p.choices.len == 0 or p.buttons[0].grabFocus() == 0) _ = root.grabFocus();
+}
+
+fn mapped(root: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
+    if (adw.getEnableAnimations(root) != 0) root.addCssClass("arriving");
+}
+
+fn iconFor(i: usize, size: c_int) *gtk.Widget {
+    switch (i) {
+        0 => return icons.image(.terminal, size),
+        4 => {
+            const folder = gtk.Image.newFromIconName("folder-open-symbolic");
+            folder.setPixelSize(size);
+            return folder.as(gtk.Widget);
+        },
+        5 => return icons.image(.eye, size),
+        7 => return icons.image(.host_desktop, size),
+        else => {
+            const area = gtk.DrawingArea.new();
+            area.setContentWidth(size);
+            area.setContentHeight(size);
+            area.setDrawFunc(if (i == 6) &drawMarkdown else &drawProgram, @ptrFromInt(i), null);
+            area.as(gtk.Widget).setHalign(.center);
+            return area.as(gtk.Widget);
+        },
+    }
+}
+
+fn drawMarkdown(area: *gtk.DrawingArea, cr: *cairo.Context, width: c_int, _: c_int, _: ?*anyopaque) callconv(.c) void {
+    const scale = @as(f64, @floatFromInt(width)) / 22;
+    cr.scale(scale, scale);
+    var rgba: gdk.RGBA = undefined;
+    area.as(gtk.Widget).getColor(&rgba);
+    draw.setRgba(cr, rgba, 1);
+    cr.setLineWidth(1.8);
+    cr.setLineJoin(.round);
+    draw.roundRect(cr, 1, 4, 20, 14, 2);
+    cr.moveTo(5, 14.5);
+    cr.lineTo(5, 8);
+    cr.lineTo(8, 12);
+    cr.lineTo(11, 8);
+    cr.lineTo(11, 14.5);
+    cr.moveTo(16, 7.5);
+    cr.lineTo(16, 14);
+    cr.moveTo(13.5, 11);
+    cr.lineTo(16, 14);
+    cr.lineTo(18.5, 11);
+    cr.stroke();
+}
+
+fn drawProgram(area: *gtk.DrawingArea, cr: *cairo.Context, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+    const icon = programs.iconFor(null, names[@intFromPtr(data)]);
+    var rgba: gdk.RGBA = undefined;
+    area.as(gtk.Widget).getColor(&rgba);
+    const ink = Rgb.fromRgba(&rgba);
+    const brand = Rgb.of(programs.tileColor(icon, ink.luma() > 0.5, ink.pack()));
+    programs.drawGlyph(cr, icon, 0, 0, 40, brand.mix(ink, 0.18).pack());
+}
+
+fn installCss(display: *gdk.Display) void {
+    const obj = display.as(gobject.Object);
+    if (obj.getData("renux-picker-css") != null) return;
+    const css = gtk.CssProvider.new();
+    defer css.as(gobject.Object).unref();
+    css.loadFromString(
+        \\.renux-block-picker { color: @view_fg_color; }
+        \\.renux-block-picker grid { padding: 10px; }
+        \\.renux-block-picker .guide { font-size: 0.92em; color: @renux_secondary; }
+        \\.renux-block-picker button { padding: 5px; border-radius: 14px; font-weight: 600; font-size: 1.1em; color: @view_fg_color;
+        \\  background: alpha(@view_fg_color, 0.06); border: 1px solid @renux_stroke_subtle; box-shadow: none; transition: background-color 120ms ease-out; }
+        \\.renux-block-picker .terminal drawingarea { color: @accent_bg_color; }
+        \\.renux-block-picker button.minor { border-radius: 11px; padding: 5px 3px; min-height: 36px; font-weight: 400; font-size: 0.95em; background-color: alpha(@view_fg_color, 0.03); color: @renux_secondary; }
+        \\.renux-block-picker button:hover { background-color: alpha(@view_fg_color, 0.1); border-color: @renux_stroke; color: @view_fg_color; }
+        \\.renux-block-picker:focus button:first-child, .renux-block-picker button:focus { border-color: @accent_bg_color; box-shadow: inset 0 0 0 1px @accent_bg_color; outline: none; background-color: alpha(@accent_bg_color, 0.12); color: @view_fg_color; }
+        \\.renux-block-picker button:active { background-color: alpha(@accent_bg_color, 0.22); }
+        \\.renux-block-picker.arriving button.minor { animation: renux-block-rise 190ms cubic-bezier(0.2, 0.75, 0.25, 1) backwards; }
+        \\.renux-block-picker.arriving button.minor:nth-child(6) { animation-delay: 40ms; }
+        \\.renux-block-picker.arriving button.minor:nth-child(7) { animation-delay: 80ms; }
+        \\.renux-block-picker.arriving button.minor:nth-child(8) { animation-delay: 120ms; }
+        \\@keyframes renux-block-rise { from { opacity: 0.15; transform: translateY(15px); } to { opacity: 1; transform: none; } }
+    );
+    gtk.StyleContext.addProviderForDisplay(display, css.as(gtk.StyleProvider), gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    obj.setData("renux-picker-css", css);
+}

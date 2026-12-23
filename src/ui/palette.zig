@@ -29,7 +29,7 @@ const local = [_]struct { title: [:0]const u8, action: [:0]const u8, words: []co
     .{ .title = "Toggle sidebar", .action = "app.toggle-sidebar", .words = "hide show" },
     .{ .title = "Overview", .action = "app.overview", .words = "all tabs windows zoom out grid expose mission" },
     .{ .title = "Tight layout", .action = "app.tight", .words = "compact tmux relaxed" },
-    .{ .title = "Settings", .action = "app.settings", .words = "preferences font" },
+    .{ .title = "Settings", .action = "app.settings", .words = "preferences font blocks picker" },
 };
 
 const small_actions = [_]struct { title: []const u8, name: []const u8, category: []const u8 }{
@@ -116,6 +116,11 @@ pub const Palette = struct {
         _ = gtk.SearchEntry.signals.activate.connect(p.entry, *Palette, &enter, p, .{});
         _ = gtk.SearchEntry.signals.stop_search.connect(p.entry, *Palette, &stop, p, .{});
         _ = adw.Dialog.signals.closed.connect(p.dialog, *Palette, &closed, p, .{});
+
+        if (p.editor() != null) {
+            p.add("Toggle Nvim graphical view", "Neovim", "", "terminal gui fallback", "nvim.toggle", true, null);
+            p.add("Preview current Markdown buffer", "Neovim", "", "nvim follow unsaved split", "nvim.preview", true, null);
+        }
 
         // An action without a title is a call a program makes, such as reading a terminal's
         // screen, not a command for a person to run; those stay out of the list.
@@ -209,7 +214,18 @@ pub const Palette = struct {
         };
     }
 
+    fn editor(p: *Palette) ?*@import("../blocks/nvim/block.zig").Editor {
+        const tv = (@import("cursor_layer.zig").current orelse return null)() orelse return null;
+        if (tv.server != p.server or !std.mem.eql(u8, p.session_id, tv.session_id) or !std.mem.eql(u8, p.block_id orelse return null, tv.block_id)) return null;
+        return tv.editor;
+    }
+
     fn runRex(p: *Palette, server: *Server, name: []const u8) void {
+        if (std.mem.eql(u8, name, "nvim.toggle") or std.mem.eql(u8, name, "nvim.preview")) {
+            const e = p.editor() orelse return server.notifyMessage("Focus the Nvim pane first");
+            if (std.mem.eql(u8, name, "nvim.toggle")) return e.toggle();
+            return server.previewNvim(p.session_id, p.block_id.?);
+        }
         const a = for (server.actions) |a| {
             if (std.mem.eql(u8, a.name, name)) break a;
         } else {

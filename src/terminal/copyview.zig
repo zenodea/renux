@@ -24,6 +24,10 @@ pub const Session = struct {
 };
 
 pub fn enter(v: *tv.TermView) bool {
+    if (v.editor) |e| if (e.visible()) {
+        v.server.notifyMessage("Use Nvim Visual mode and Ctrl+Shift+C to copy, or switch to the terminal view");
+        return true;
+    };
     if (v.copy_mode != null) return true;
     const live = v.term() orelse return false;
     v.copy_mode = Session.create(live) orelse {

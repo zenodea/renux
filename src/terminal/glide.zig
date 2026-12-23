@@ -26,6 +26,99 @@ const rest_px_per_second = 5.0;
 
 pub const Direction = enum { up, down, either };
 
+/// Programs consume whole wheel steps, but one step can move several rows.
+pub const Wheel = struct {
+    rows_per_step: f64 = 1,
+    pending: f64 = 0,
+    rest: f64 = 0,
+    buffered: f64 = 0,
+    asked_us: i64 = 0,
+    learning: bool = true,
+
+    pub fn input(w: *Wheel, rows: f64, now: i64) f64 {
+        // Let the first step tell us the distance before sending a whole flick.
+        // Don't stall programs whose redraw we can't recognize.
+        w.buffered += rows;
+        if (w.learning and w.pending != 0) {
+            if (now - w.asked_us < 50_000) return 0;
+            w.learning = false;
+        }
+        const take = if (w.learning) std.math.clamp(w.buffered, -1, 1) else w.buffered;
+        w.buffered -= take;
+        w.rest += take;
+        // An unexpectedly large reply is credit against the next movement, never
+        // a reason to synthesize a wheel event in the opposite direction.
+        if (take * w.rest <= 0) return 0;
+        // Fractional trackpad deltas can add up to a hair over a whole step.
+        const steps = std.math.sign(take) * @ceil(@abs(w.rest) / w.rows_per_step - 1e-9);
+        if (steps == 0) return 0;
+        w.rest -= steps * w.rows_per_step;
+        w.pending += steps;
+        w.asked_us = now;
+        return steps;
+    }
+
+    pub fn answered(w: *Wheel, rows: isize) void {
+        const moved: f64 = @floatFromInt(rows);
+        if (w.pending * moved <= 0) return;
+        w.learning = false;
+        const waiting = @abs(w.pending);
+        const steps = std.math.clamp(@round(@abs(moved) / w.rows_per_step), 1, waiting) * std.math.sign(moved);
+        w.rest += steps * w.rows_per_step - moved;
+        w.pending -= steps;
+        if (waiting == 1) w.rows_per_step = std.math.clamp(@abs(moved), 1, most_rows_behind);
+    }
+
+    /// Ease the last fraction of a step onto the program's actual row boundary.
+    pub fn settle(w: *Wheel, seconds: f64, cell_h: f64) void {
+        if (w.pending != 0 or w.buffered != 0) return;
+        w.rest *= @exp(-20 * seconds);
+        if (@abs(w.rest) * cell_h < rest_px) w.rest = 0;
+    }
+
+    pub fn targetRows(w: Wheel) f64 {
+        return w.buffered + w.rest + w.pending * w.rows_per_step;
+    }
+};
+
+test "a three-row program gets one step for three rows of forward input" {
+    var w: Wheel = .{};
+    try std.testing.expectEqual(1, w.input(2, 0));
+    try std.testing.expectEqual(0, w.input(0.25, 5_000));
+    try std.testing.expectEqual(2.25, w.targetRows());
+    w.answered(3);
+    try std.testing.expectEqual(0, w.input(0, 16_000));
+    try std.testing.expectEqual(-0.75, w.targetRows());
+    try std.testing.expectEqual(0, w.input(0.75, 20_000));
+    try std.testing.expectEqual(-1, w.input(-0.5, 30_000));
+}
+
+test "fractional input doesn't buy an extra step and release settles at any refresh rate" {
+    var w: Wheel = .{};
+    try std.testing.expectEqual(1, w.input(0.2, 0));
+    w.answered(3);
+    for (1..15) |i| try std.testing.expectEqual(0, w.input(0.2, @intCast(i * 10_000)));
+    try std.testing.expectEqual(1, w.input(0.2, 150_000));
+    w.answered(3);
+    var fast = w;
+    w.settle(1.0 / 60.0, 20);
+    try std.testing.expect(w.rest < 0 and w.rest > fast.rest);
+    fast.settle(1.0 / 120.0, 20);
+    fast.settle(1.0 / 120.0, 20);
+    try std.testing.expectApproxEqAbs(w.rest, fast.rest, 1e-9);
+    for (0..20) |_| w.settle(1.0 / 60.0, 20);
+    try std.testing.expectEqual(0, w.targetRows());
+}
+
+test "an unrecognized first redraw releases the flick, and a late overshoot cannot reverse it" {
+    var w: Wheel = .{};
+    try std.testing.expectEqual(1, w.input(2, 0));
+    try std.testing.expectEqual(1, w.input(0, 50_000));
+    w.answered(6);
+    try std.testing.expectEqual(0, w.input(0.2, 60_000));
+    try std.testing.expectEqual(0, w.input(0.2, 70_000));
+}
+
 pub const Band = struct {
     top: usize,
     bottom: usize,
@@ -126,14 +219,7 @@ fn wasCovered(covered: []const Still, row: usize, x: usize) bool {
     return false;
 }
 
-fn follows(old: []const Cell, new: []const Cell, cols: usize, y: usize, source: usize, covered: []const Still) bool {
-    const here = rowOf(new, cols, y);
-    const from = rowOf(old, cols, source);
-    return compare(here, from) != .different or movedUnderSomethingStill(here, from, rowOf(old, cols, y)) or
-        matchesWhereItShowed(here, from, source, covered);
-}
-
-const Run = struct { start: usize, last: usize, moved: usize };
+const Run = struct { start: usize, last: usize, moved: usize, exact: usize };
 
 fn longestRun(old: []const Cell, new: []const Cell, cols: usize, rows: usize, by: isize, covered: []const Still) ?Run {
     const from: usize = if (by < 0) @intCast(-by) else 0;
@@ -144,7 +230,12 @@ fn longestRun(old: []const Cell, new: []const Cell, cols: usize, rows: usize, by
     var y = from;
     while (y < to) : (y += 1) {
         const source: usize = @intCast(@as(isize, @intCast(y)) + by);
-        if (!follows(old, new, cols, y, source, covered)) {
+        const here = rowOf(new, cols, y);
+        const prev = rowOf(old, cols, source);
+        const match = compare(here, prev);
+        if (match == .different and !movedUnderSomethingStill(here, prev, rowOf(old, cols, y)) and
+            !matchesWhereItShowed(here, prev, source, covered))
+        {
             gap += 1;
             if (gap > bridged_rows) {
                 if (run) |r| if (best == null or r.moved > best.?.moved) {
@@ -156,10 +247,12 @@ fn longestRun(old: []const Cell, new: []const Cell, cols: usize, rows: usize, by
         }
         gap = 0;
         const moved = @intFromBool(!stayed(old, new, cols, y));
+        const exact = if (match == .same) moved else 0;
         if (run) |*r| {
             r.last = y;
             r.moved += moved;
-        } else run = .{ .start = y, .last = y, .moved = moved };
+            r.exact += exact;
+        } else run = .{ .start = y, .last = y, .moved = moved, .exact = exact };
     }
     if (run) |r| if (best == null or r.moved > best.?.moved) {
         best = r;
@@ -173,29 +266,58 @@ pub fn find(old: []const Cell, new: []const Cell, cols: usize, rows: usize, dire
     var best: ?Shift = null;
     var best_moved: usize = 0;
     var runner_up: usize = 0;
+    var best_exact: ?Shift = null;
+    var exact: usize = 0;
+    var next_exact: usize = 0;
     var distance: isize = 1;
     while (distance <= reach) : (distance += 1) {
         for ([_]isize{ distance, -distance }) |by| {
             if ((by > 0 and direction == .down) or (by < 0 and direction == .up)) continue;
             const run = longestRun(old, new, cols, rows, by, covered) orelse continue;
-            if (run.moved <= best_moved) {
-                runner_up = @max(runner_up, run.moved);
-                continue;
-            }
-            runner_up = best_moved;
-            best_moved = run.moved;
-            best = .{ .rows = by, .band = if (by > 0)
+            const shift: Shift = .{ .rows = by, .band = if (by > 0)
                 .{ .top = run.start, .bottom = run.last + 1 + @as(usize, @intCast(by)) }
             else
                 .{ .top = run.start - @as(usize, @intCast(-by)), .bottom = run.last + 1 } };
+            if (run.moved > best_moved) {
+                runner_up = best_moved;
+                best_moved = run.moved;
+                best = shift;
+            } else runner_up = @max(runner_up, run.moved);
+            if (run.exact > exact) {
+                next_exact = exact;
+                exact = run.exact;
+                best_exact = shift;
+            } else next_exact = @max(next_exact, run.exact);
         }
     }
-    if (best_moved < least_moved_rows or best_moved < runner_up * lead_over_runner_up) return null;
-    return best;
+    if (best_moved < least_moved_rows) return null;
+    if (best_moved >= runner_up * lead_over_runner_up) return best;
+    // Numbered lines can all be near-matches. Break the tie only if most of the
+    // moving rows match exactly at one distance and not at competing distances.
+    if (exact >= least_moved_rows and exact * 2 > best_moved and exact >= next_exact * lead_over_runner_up) return best_exact;
+    return null;
 }
 
+/// Images have their own placement, between the grid's background and text or
+/// above both. Neither the live grid nor its saved strips should drag them along.
+pub const Picture = struct {
+    background: ?*gsk.RenderNode = null,
+    text: ?*gsk.RenderNode = null,
+
+    fn ref(p: Picture) Picture {
+        if (p.background) |n| _ = n.ref();
+        if (p.text) |n| _ = n.ref();
+        return p;
+    }
+
+    fn unref(p: Picture) void {
+        if (p.background) |n| n.unref();
+        if (p.text) |n| n.unref();
+    }
+};
+
 const Strip = struct {
-    picture: *gsk.RenderNode,
+    picture: Picture,
     row: usize,
     at: isize,
     gaps: [most_gaps]Still = undefined,
@@ -229,7 +351,8 @@ pub const Glide = struct {
     cells: std.ArrayList(Cell) = .empty,
     cols: u16 = 0,
     rows: u16 = 0,
-    picture: ?*gsk.RenderNode = null,
+    picture: ?Picture = null,
+    images: std.ArrayList(struct { placement: term_mod.Image, rides: bool }) = .empty,
     strips: std.ArrayList(Strip) = .empty,
     still: std.ArrayList(Still) = .empty,
     remembered: std.ArrayList(Still) = .empty,
@@ -263,6 +386,7 @@ pub const Glide = struct {
         if (g.picture) |p| p.unref();
         g.picture = null;
         g.cells.clearAndFree(gpa);
+        g.images.clearAndFree(gpa);
         g.strips.clearAndFree(gpa);
         g.still.clearAndFree(gpa);
         g.remembered.clearAndFree(gpa);
@@ -284,6 +408,10 @@ pub const Glide = struct {
             g.known = null;
             g.proposed = null;
             g.votes = 0;
+        } else if (std.mem.eql(u8, std.mem.sliceAsBytes(g.cells.items), std.mem.sliceAsBytes(cells))) {
+            // Animation ticks redraw the same grid; only program output can move rows.
+            g.cursor_row = f.cursor_y;
+            return null;
         } else if (armed) |direction| {
             if (find(g.cells.items, cells, f.cols, f.rows, direction, g.remembered.items)) |seen| {
                 const band = g.settled(seen.band, cells);
@@ -306,11 +434,31 @@ pub const Glide = struct {
         return found;
     }
 
+    /// Only carry an image when the program moved that same placement by the
+    /// observed distance. If the list was reordered, prefer the program's position.
+    pub fn trackImages(g: *Glide, images: []const term_mod.Image, shift: ?Shift) void {
+        const old_len = g.images.items.len;
+        g.images.resize(gpa, images.len) catch {
+            g.images.clearRetainingCapacity();
+            return;
+        };
+        for (g.images.items, images, 0..) |*track, im, i| {
+            var rides = false;
+            if (g.moving() and i < old_len) {
+                const prev = track.placement;
+                if (prev.id == im.id and prev.generation == im.generation and prev.col == im.col and prev.sx == im.sx and prev.sy == im.sy) {
+                    rides = if (shift) |s| s.band.holds(im.row) and @as(isize, im.row) + s.rows == prev.row else track.rides and prev.row == im.row;
+                }
+            }
+            track.* = .{ .placement = im, .rides = rides };
+        }
+    }
+
     pub fn cursorShift(g: *const Glide, px: Pixels) f64 {
         return if (g.cursor_rides) px.distance(g.offset) else 0;
     }
 
-    pub fn keep(g: *Glide, picture: ?*gsk.RenderNode) void {
+    pub fn keep(g: *Glide, picture: Picture) void {
         if (g.picture) |p| p.unref();
         g.picture = picture;
     }
@@ -379,7 +527,7 @@ pub const Glide = struct {
         const cols: usize = g.cols;
         const covered = gpa.dupe(Still, g.remembered.items) catch return;
         defer gpa.free(covered);
-        g.findColumns(shift.band, new);
+        g.findColumns(shift, new);
         var y = shift.band.top;
         while (y < shift.band.bottom) : (y += 1) {
             const source = @as(isize, @intCast(y)) + shift.rows;
@@ -411,25 +559,42 @@ pub const Glide = struct {
         }
     }
 
-    fn findColumns(g: *Glide, band: Band, new: []const Cell) void {
+    fn findColumns(g: *Glide, shift: Shift, new: []const Cell) void {
         const old = g.cells.items;
         const cols: usize = g.cols;
+        const band = shift.band;
         const rows = band.bottom - band.top;
         if (rows < least_rows_for_a_column) return;
+        var fixed: ?Columns = null;
+        var edge = true;
         for (0..cols) |x| {
-            var unchanged: usize = 0;
-            var text: usize = 0;
+            var changed: usize = 0;
+            var stayed_here: usize = 0;
+            var rules: usize = 0;
             for (band.top..band.bottom) |y| {
                 const cell = new[y * cols + x];
-                unchanged += @intFromBool(sameCell(cell, old[y * cols + x]));
-                text += @intFromBool(isText(cell));
+                const same = sameCell(cell, old[y * cols + x]);
+                changed += @intFromBool(!same);
+                rules += @intFromBool(switch (cell.cp) {
+                    '|', '│', '┃', '║', '▏', '▕' => true,
+                    else => false,
+                });
+                const source = @as(isize, @intCast(y)) + shift.rows;
+                if (same and band.holds(source) and !sameCell(cell, old[@as(usize, @intCast(source)) * cols + x])) stayed_here += 1;
             }
-            if (unchanged + rows_a_column_may_change < rows or text * 2 < rows) continue;
-            const spans = g.columns.items;
-            if (spans.len > 0 and spans[spans.len - 1].to == x) {
-                spans[spans.len - 1].to = x + 1;
-            } else g.columns.append(gpa, .{ .from = x, .to = x + 1 }) catch return;
+            // Repeated digits in a line number match both positions. Only pin text
+            // that fits its old position better than the scrolling row, or a divider.
+            const divider = rules * 2 >= rows and changed <= rows_a_column_may_change;
+            if (divider or (stayed_here > changed and changed <= rows_a_column_may_change)) {
+                // Join sparse columns of a stationary split, including its blank gaps.
+                if (fixed) |*span| span.to = x + 1 else fixed = .{ .from = if (edge) 0 else x, .to = x + 1 };
+            } else if (changed != 0) {
+                if (fixed) |span| g.columns.append(gpa, span) catch return;
+                fixed = null;
+                edge = false;
+            }
         }
+        if (fixed) |span| g.columns.append(gpa, .{ .from = span.from, .to = cols }) catch return;
     }
 
     fn inStillColumn(g: *const Glide, x: usize) bool {
@@ -513,37 +678,45 @@ pub const Glide = struct {
         return true;
     }
 
-    pub fn draw(g: *const Glide, sn: *gtk.Snapshot, content: *gsk.RenderNode, at: Place) void {
+    pub fn draw(g: *const Glide, sn: *gtk.Snapshot, picture: Picture, at: Place, comptime layer: std.meta.FieldEnum(Picture)) void {
+        const content = @field(picture, @tagName(layer));
+        if (!g.moving()) {
+            if (content) |node| sn.appendNode(node);
+            return;
+        }
         const offset = at.px.distance(g.offset);
         const top = at.row(g.band.top);
         const bottom = at.row(g.band.bottom);
-        clipped(sn, content, at.w, 0, top, 0);
-        clipped(sn, content, at.w, bottom, at.h, 0);
+        if (content) |node| {
+            clipped(sn, node, at.w, 0, top, 0);
+            clipped(sn, node, at.w, bottom, at.h, 0);
+        }
         pushRows(sn, at.w, top, bottom);
         defer sn.pop();
         var x: f64 = 0;
         for (g.columns.items) |span| {
             const left = at.column(span.from);
-            g.drawBetween(sn, content, at, offset, x, left);
+            g.drawBetween(sn, content, at, offset, x, left, layer);
             x = at.column(span.to);
-            boxed(sn, content, left, x, top, bottom, 0);
+            if (content) |node| boxed(sn, node, left, x, top, bottom, 0);
         }
-        g.drawBetween(sn, content, at, offset, x, at.w);
-        for (g.still.items) |part| {
-            boxed(sn, content, at.column(part.from), at.column(part.to), at.row(part.row), at.row(part.row + 1), 0);
-        }
+        g.drawBetween(sn, content, at, offset, x, at.w, layer);
+        if (content) |node| for (g.still.items) |part| {
+            boxed(sn, node, at.column(part.from), at.column(part.to), at.row(part.row), at.row(part.row + 1), 0);
+        };
     }
 
-    fn drawBetween(g: *const Glide, sn: *gtk.Snapshot, content: *gsk.RenderNode, at: Place, offset: f64, left: f64, right: f64) void {
+    fn drawBetween(g: *const Glide, sn: *gtk.Snapshot, content: ?*gsk.RenderNode, at: Place, offset: f64, left: f64, right: f64, comptime layer: std.meta.FieldEnum(Picture)) void {
         if (right <= left) return;
         const top = at.row(g.band.top);
         sn.pushClip(&.{ .f_origin = .{ .f_x = @floatCast(left), .f_y = @floatCast(top) }, .f_size = .{ .f_width = @floatCast(right - left), .f_height = @floatCast(at.row(g.band.bottom) - top) } });
         defer sn.pop();
-        g.drawMoving(sn, content, at, offset);
+        if (content) |node| g.drawMoving(sn, node, at, offset);
         for (g.strips.items) |strip| {
+            const node = @field(strip.picture, @tagName(layer)) orelse continue;
             const drawn_from = at.row(strip.row);
             const shown_from = at.px.edge(at.pad_y + @as(f64, @floatFromInt(strip.at)) * at.cell_h) + offset;
-            pieces(sn, strip.picture, at, drawn_from, at.row(strip.row + 1), shown_from - drawn_from, strip.gaps[0..strip.gap_count]);
+            pieces(sn, node, at, drawn_from, at.row(strip.row + 1), shown_from - drawn_from, strip.gaps[0..strip.gap_count]);
         }
     }
 
@@ -768,6 +941,18 @@ test "a redraw that moved nothing is not a shift" {
     try std.testing.expectEqual(@as(?Shift, null), find(&before, &before, 18, 6, .either, &.{}));
 }
 
+test "exact rows disambiguate a screen of nearly identical numbered lines" {
+    const lines = screen(&.{
+        "line number 01 ", "line number 02 ", "line number 03 ", "line number 04 ",
+        "line number 05 ", "line number 06 ", "line number 07 ", "line number 08 ",
+        "line number 09 ", "line number 10 ", "line number 11 ", "line number 12 ",
+    });
+    const before = lines[0 .. 9 * 15];
+    const after = lines[3 * 15 ..];
+    try std.testing.expectEqual(@as(isize, 3), find(before, after, 15, 9, .up, &.{}).?.rows);
+    try std.testing.expectEqual(@as(isize, -3), find(after, before, 15, 9, .down, &.{}).?.rows);
+}
+
 test "lines that repeat leave the distance unknown, so nothing is taken" {
     const before = screen(&.{
         "the same line of text",
@@ -849,6 +1034,40 @@ test "a label that stays put over a moving row keeps the row in the band, and on
     try std.testing.expectEqual(@as(usize, 3), g.still.items[0].row);
 }
 
+test "only an image that moved with the text follows the glide" {
+    var g: Glide = .{};
+    defer g.forget();
+    var images = [_]term_mod.Image{ .{ .id = 1, .row = 5 }, .{ .id = 2, .row = 7 } };
+    g.trackImages(&images, null);
+    images[1].row -= 3;
+    g.offset = 60;
+    g.trackImages(&images, .{ .rows = 3, .band = .{ .top = 0, .bottom = 10 } });
+    g.trackImages(&images, null);
+    try std.testing.expect(!g.images.items[0].rides);
+    try std.testing.expect(g.images.items[1].rides);
+    images[1].id = 3;
+    g.trackImages(&images, null);
+    try std.testing.expect(!g.images.items[1].rides);
+}
+
+test "a sparse file tree stays together while all digits of line numbers scroll" {
+    const before = screen(&.{
+        "src/    |100 abc", " a.zig  |101 def", " b.zig  |102 ghi", " test   |103 jkl",
+        "        |104 mno", "        |105 pqr", "        |106 stu", "        |107 vwx",
+    });
+    const after = screen(&.{
+        "src/    |101 def", " a.zig  |102 ghi", " b.zig  |103 jkl", " test   |104 mno",
+        "        |105 pqr", "        |106 stu", "        |107 vwx", "        |108 yzz",
+    });
+    var g: Glide = .{ .cols = 16, .rows = 8, .offset = 20 };
+    defer g.forget();
+    try g.cells.appendSlice(gpa, &before);
+    const shift = find(&before, &after, 16, 8, .up, &.{}).?;
+    g.findStill(shift, &after);
+    try std.testing.expectEqualSlices(Columns, &.{.{ .from = 0, .to = 9 }}, g.columns.items);
+    try std.testing.expectEqual(0, g.still.items.len);
+}
+
 test "a column that keeps its place, like a scrollbar, is told apart from the text that moved" {
     const before = screen(&.{
         "first line of text |",
@@ -873,7 +1092,7 @@ test "a column that keeps its place, like a scrollbar, is told apart from the te
     var g: Glide = .{ .cols = 20, .rows = 8, .offset = 20 };
     defer g.forget();
     try g.cells.appendSlice(gpa, &before);
-    g.findColumns(.{ .top = 0, .bottom = 8 }, &after);
+    g.findColumns(.{ .band = .{ .top = 0, .bottom = 8 }, .rows = 1 }, &after);
     try std.testing.expectEqual(@as(usize, 1), g.columns.items.len);
     try std.testing.expectEqual(Columns{ .from = 19, .to = 20 }, g.columns.items[0]);
 }

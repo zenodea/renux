@@ -8,7 +8,8 @@ const gdk = @import("gdk");
 const gobject = @import("gobject");
 const graphene = @import("graphene");
 const shader = @import("../terminal/shader.zig");
-const TermView = @import("../terminal/termview.zig").TermView;
+const termview = @import("../terminal/termview.zig");
+const TermView = termview.TermView;
 
 /// The pane whose cursor is the window's: the one with the keyboard, or null when no pane is
 /// showing, as while the board is open.
@@ -17,6 +18,13 @@ pub var current: ?*const fn () ?*TermView = null;
 /// What the cursor shader was last told, and the tick that redraws it while it moves.
 var state: shader.Pane = .{};
 var tick: c_uint = 0;
+
+// Markdown draws above the terminal, so it can move without a terminal snapshot.
+pub fn documentChanged(root: *gtk.Widget) void {
+    const tv = (current orelse return)() orelse return;
+    const doc = tv.document orelse return;
+    if (doc.clamp.getChild() == root) if (termview.on_drawn) |drawn| drawn(tv);
+}
 
 pub const CursorLayer = extern struct {
     parent_instance: Parent,
@@ -42,14 +50,34 @@ pub const CursorLayer = extern struct {
     fn snapshot(self: *Self, sn: *gtk.Snapshot) callconv(.c) void {
         if (!shader.cursor.active()) return;
         const tv = (current orelse return)() orelse return;
+        const w = self.as(gtk.Widget);
+        var look = tv.shader_look;
+        var canvas = tv.widget();
+        const doc = if (tv.document) |d| (if (d.root.getMapped() != 0) d else null) else null;
+        const editor = if (tv.editor) |e| (if (e.visible()) e else null) else null;
+        const hidden = if (editor) |e| blk: {
+            canvas = e.root;
+            look = e.paint.look;
+            break :blk !look.cursor_visible;
+        } else if (doc) |d| blk: {
+            const content = d.clamp.getChild() orelse break :blk true;
+            canvas = @import("../blocks/markdown/caret.zig").shaderCursor(content, &look) orelse break :blk true;
+            break :blk false;
+        } else false;
+        // The prompt grace period is driven by terminal snapshots; a native
+        // document can cover that canvas before it ever paints a prompt.
+        if (tv.cursor_suspended or (doc == null and editor == null and tv.cursor_starting) or hidden) {
+            // This empty snapshot clears any trail. Don't connect the next pane to it.
+            state.forgetCursor();
+            if (tick != 0) self.as(gtk.Widget).removeTickCallback(tick);
+            tick = 0;
+            return;
+        }
         // Under a pane's shader the pane draws the cursor's effect itself, so the shader
         // bends it with the text.
-        if (shader.cursorInPanes() and tv.shader_drawn) return;
-        const canvas = tv.widget();
-        const w = self.as(gtk.Widget);
+        if (doc == null and editor == null and shader.cursorInPanes() and tv.shader_drawn) return;
         if (canvas.getMapped() == 0) return;
         // The pane's cursor box, moved into this layer's points.
-        var look = tv.shader_look;
         var at: graphene.Point = undefined;
         if (canvas.computePoint(w, &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) return;
         look.cursor[0] = at.f_x;

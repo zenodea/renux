@@ -21,9 +21,6 @@ var latest: [3]?[]u8 = @splat(null);
 var asked_at: [3]i64 = @splat(0);
 var asking: [3]bool = @splat(false);
 
-/// Called when a channel's newest release becomes known.
-pub var changed: ?*const fn () void = null;
-
 /// Current snapshots name their channel; older ones used `0.0.<timestamp>-g<commit>`.
 pub fn channelOf(version: []const u8) Channel {
     if (std.mem.indexOf(u8, version, "preview") != null) return .preview;
@@ -102,7 +99,6 @@ fn answered(ctx: ?*anyopaque, output: ?[]const u8) void {
         gpa.free(old);
     }
     latest[k] = gpa.dupe(u8, version) catch null;
-    if (changed) |f| f();
 }
 
 /// The `version` of a release document, the caller's to free. Anything that could not be a

@@ -21,6 +21,7 @@ const Server = @import("../rex/server.zig").Server;
 const TermView = @import("../terminal/termview.zig").TermView;
 const icons = @import("../icons/icons.zig");
 const blockicon = @import("../icons/blockicon.zig");
+const block_picker = @import("block_picker.zig");
 const draw = @import("../util/draw.zig");
 const programs = @import("../icons/programs.zig");
 const settings = @import("../settings/settings.zig");
@@ -210,6 +211,14 @@ pub const Workspace = struct {
     line_at: ?usize = null,
     restored: std.ArrayList(Restored) = .empty,
     keyboard_idle: c_uint = 0,
+    picker: ?struct {
+        widget: *gtk.Widget,
+        anchor: []const u8, // borrowed from the pane until it leaves
+        clip: ?[4]f64 = null,
+        pending: ?usize = null,
+        horizontal: bool,
+        before: bool,
+    } = null,
     swap_arrows: *gtk.Widget,
     target_cur: [4]f64 = .{ 0, 0, 0, 0 },
     target_vel: [4]f64 = .{ 0, 0, 0, 0 },
@@ -355,6 +364,7 @@ pub const Workspace = struct {
 
     /// Shows a window, or nothing when `window` is null.
     pub fn show(ws: *Workspace, session_id: []const u8, window: ?*const view.Window) void {
+        const requested_split = if (ws.picker) |pick| pick.pending != null else false;
         const same_session = if (ws.session_id) |s| std.mem.eql(u8, s, session_id) else false;
         if (!same_session) {
             ws.clear();
@@ -369,6 +379,14 @@ pub const Workspace = struct {
             if (!std.mem.eql(u8, old, w.id)) ws.snap = true;
         } else ws.snap = true;
         replace(&ws.window_id, w.id);
+        if (ws.picker) |pick| {
+            if (ws.snap or !std.mem.eql(u8, pick.anchor, w.focused_block_id orelse "")) {
+                // The picker already occupies the new block's slot. Commit the layout in
+                // one frame, without growing the new card or expanding the anchor first.
+                if (pick.pending != null and w.focused_block_id != null and ws.paneOf(w.focused_block_id.?) == null) ws.snap = true;
+                ws.dropPicker();
+            }
+        }
         if (w.focused_block_id) |f| replace(&ws.focused, f);
 
         for (ws.panes.items) |*p| p.seen = false;
@@ -390,6 +408,7 @@ pub const Workspace = struct {
         while (i < ws.panes.items.len) {
             if (!ws.panes.items[i].seen) {
                 const p = ws.panes.orderedRemove(i);
+                if (ws.picker) |pick| if (pick.anchor.ptr == p.block_id.ptr) ws.dropPicker();
                 if (ws.snap) ws.drop(p) else ws.leave(p);
             } else i += 1;
         }
@@ -416,6 +435,11 @@ pub const Workspace = struct {
         ws.restack(w);
         if (ws.resizing != null) ws.followDivider();
         ws.joinLayers();
+        if (requested_split and ws.picker == null) {
+            if (ws.paneOf(ws.focused orelse "")) |p| {
+                if (p.fresh) p.term.cursor_starting = true;
+            }
+        }
         ws.markFocus();
         ws.syncKeyboard();
         // A minimize that never happened gives the card its outline back.
@@ -459,6 +483,7 @@ pub const Workspace = struct {
             if (!layer.floating or layer.minimized) continue;
             for (ws.panes.items) |p| if (p.floating and std.mem.eql(u8, p.layer_id, layer.id)) want.append(gpa, p.frame) catch {};
         };
+        if (ws.picker) |pick| want.append(gpa, pick.widget) catch {};
         want.appendSlice(gpa, &.{ ws.line, ws.target, ws.ghost }) catch {};
         // A chip being carried is over the other chips.
         const carried: ?*gtk.Widget = if (ws.chip_drag) |d| (if (d.carried) d.button else null) else null;
@@ -509,6 +534,7 @@ pub const Workspace = struct {
     }
 
     pub fn clear(ws: *Workspace) void {
+        ws.dropPicker();
         // Drag state points at panes by index, so it goes with them.
         ws.resetDrag();
         for (ws.panes.items) |p| ws.drop(p);
@@ -1005,6 +1031,8 @@ pub const Workspace = struct {
 
     /// Lets a card fade out where it was before it goes.
     fn leave(ws: *Workspace, p: Pane) void {
+        if (p.term.editor) |e| e.retire();
+        if (p.term.document) |doc| doc.retire();
         p.frame.setCanTarget(0);
         defer gpa.free(p.layer_id);
         // The terminal stays until the card has faded, so it fades with its text.
@@ -1057,6 +1085,8 @@ pub const Workspace = struct {
     }
 
     fn drop(ws: *Workspace, p: Pane) void {
+        if (p.term.editor) |e| e.retire();
+        if (p.term.document) |doc| doc.retire();
         p.frame.unparent();
         if (!ws.stillShown(p.block_id)) ws.server.parkTerminal(p.block_id);
         gpa.free(p.block_id);
@@ -1174,9 +1204,12 @@ pub const Workspace = struct {
         card.setOverflow(.hidden);
         row.as(gtk.Widget).setParent(card);
         // The pane's own find bar floats over its terminal's top right corner.
-        const find = @import("findbar.zig").FindBar.create(tv);
         const body = gtk.Overlay.new();
         body.setChild(tv.widget());
+        if (ws.preview_of == null) @import("../blocks/blocks.zig").attach(body, tv);
+        // A terminal search would target the hidden screen, and even the
+        // closed revealer would intercept clicks on the document's path.
+        const find = if (tv.document == null) @import("findbar.zig").FindBar.create(tv) else null;
         if (find) |f| body.addOverlay(f.widget());
         body.as(gtk.Widget).setVexpand(1);
         body.as(gtk.Widget).setParent(card);
@@ -1297,6 +1330,7 @@ pub const Workspace = struct {
 
     fn clicked(ctx: *anyopaque, block_id: []const u8) void {
         const ws: *Workspace = @ptrCast(@alignCast(ctx));
+        ws.dropPicker();
         ws.server.clearAttention(block_id);
         replace(&ws.focused, block_id);
         ws.markFocus();
@@ -1308,10 +1342,12 @@ pub const Workspace = struct {
 
     fn markFocus(ws: *Workspace) void {
         for (ws.panes.items) |p| {
-            const on = if (ws.focused) |f| std.mem.eql(u8, f, p.block_id) else false;
+            const on = ws.picker == null and std.mem.eql(u8, ws.focused orelse "", p.block_id);
             if (on) p.frame.addCssClass("focused") else p.frame.removeCssClass("focused");
             if (p.term.active_pane != on) {
                 p.term.active_pane = on;
+                if (p.term.document) |doc| doc.syncCaret();
+                if (p.term.editor) |e| e.focusChanged(on);
                 p.term.widget().queueDraw();
             }
         }
@@ -1330,6 +1366,7 @@ pub const Workspace = struct {
     fn keyboardLater(data: ?*anyopaque) callconv(.c) c_int {
         const ws: *Workspace = @ptrCast(@alignCast(data.?));
         ws.keyboard_idle = 0;
+        if (ws.picker != null) return 0;
         const target = (ws.focusedView() orelse return 0).widget();
         if (target.getMapped() == 0) return 0;
         const root = ws.root.getRoot() orelse return 0;
@@ -1429,9 +1466,67 @@ pub const Workspace = struct {
         clicked(ws, block_id);
     }
 
+    /// Reserve space locally. Rex gets one creation request only after a choice.
+    pub fn pickSplit(ws: *Workspace, horizontal: bool, before: bool) void {
+        const p = ws.paneOf(ws.focused orelse return) orelse return;
+        ws.dropPicker();
+        const widget = block_picker.create(ws, chosen);
+        ws.picker = .{ .widget = widget, .anchor = p.block_id, .horizontal = horizontal, .before = before };
+        widget.setParent(ws.root);
+        ws.markFocus();
+        ws.root.queueAllocate();
+        ws.grabFocus();
+    }
+
+    pub fn inPicker(ws: *Workspace, focus_widget: *gtk.Widget) bool {
+        const pick = ws.picker orelse return false;
+        return pick.widget == focus_widget or focus_widget.isAncestor(pick.widget) != 0;
+    }
+
+    fn dropPicker(ws: *Workspace) void {
+        const pick = ws.picker orelse return;
+        ws.picker = null;
+        pick.widget.unparent();
+        ws.root.queueAllocate();
+    }
+
+    pub fn cancelPicker(ws: *Workspace) bool {
+        if (ws.picker == null) return false;
+        ws.dropPicker();
+        ws.markFocus();
+        ws.grabFocus();
+        return true;
+    }
+
+    var next_request: usize = 0;
+
+    fn chosen(ctx: *anyopaque, index: ?usize) void {
+        const ws: *Workspace = @ptrCast(@alignCast(ctx));
+        if (index == null) {
+            _ = ws.cancelPicker();
+            return;
+        }
+        const pick = if (ws.picker) |*p| p else return;
+        if (pick.pending != null) return;
+        const sid = ws.session_id orelse return;
+        const choices = [_]Server.SplitBlock{ .terminal, .yazi, .nvim, .lazygit, .browser, .viewer, .markdown, .system };
+        next_request +%= 1;
+        pick.pending = next_request;
+        ws.server.newBlockSplit(sid, pick.anchor, pick.horizontal, pick.before, choices[index.?], .{ .id = next_request, .failed = splitFailed });
+    }
+
+    // The workspace may have closed or started another split before Rex replies.
+    fn splitFailed(id: usize) void {
+        for (every.items) |ws| if (ws.picker) |*pick| {
+            if (pick.pending == id) pick.pending = null;
+        };
+    }
+
     /// Gives the keyboard to the focused pane.
     pub fn grabFocus(ws: *Workspace) void {
-        if (ws.focusedView()) |tv| _ = tv.widget().grabFocus();
+        if (ws.picker) |pick| {
+            block_picker.focus(pick.widget);
+        } else if (ws.focusedView()) |tv| _ = tv.widget().grabFocus();
     }
 
     fn restoredFrom(ws: *Workspace, layer_id: []const u8) ?[4]f64 {
@@ -1489,12 +1584,15 @@ pub const Workspace = struct {
             const radius: f64 = if (p.joined) 0 else if (!tight) 11 else if (p.floating) 8 else 0;
             out.append(gpa, .{ .x = at.f_origin.f_x + dx, .y = at.f_origin.f_y + dy, .w = at.f_size.f_width, .h = at.f_size.f_height, .radius = radius }) catch return;
         }
-        for (ws.backdrops.items) |bd| {
-            if (bd.widget.getMapped() == 0) continue;
-            var at: graphene.Rect = undefined;
-            if (bd.widget.computeBounds(target, &at) == 0) continue;
-            out.append(gpa, .{ .x = at.f_origin.f_x + dx, .y = at.f_origin.f_y + dy, .w = at.f_size.f_width, .h = at.f_size.f_height, .radius = window_bg.floating_radius }) catch return;
-        }
+        if (ws.picker) |pick| frostCard(pick.widget, target, dx, dy, if (tight) 0 else 11, out);
+        for (ws.backdrops.items) |bd| frostCard(bd.widget, target, dx, dy, window_bg.floating_radius, out);
+    }
+
+    fn frostCard(widget: *gtk.Widget, target: *gtk.Widget, dx: f64, dy: f64, radius: f64, out: *std.ArrayList(wayland.Part)) void {
+        if (widget.getMapped() == 0) return;
+        var at: graphene.Rect = undefined;
+        if (widget.computeBounds(target, &at) == 0) return;
+        out.append(gpa, .{ .x = at.f_origin.f_x + dx, .y = at.f_origin.f_y + dy, .w = at.f_size.f_width, .h = at.f_size.f_height, .radius = radius }) catch return;
     }
 
     fn isTiledCard(ws: *Workspace, w: *gtk.Widget) bool {
@@ -1579,7 +1677,11 @@ pub const Workspace = struct {
 
     /// Where a pane's card goes: joined panes keep one line between them.
     fn paneRect(ws: *Workspace, p: *const Pane) [4]f64 {
-        return ws.pixelsGap(p.rect, if (p.joined) 1 else gap);
+        var rect = p.rect;
+        if (ws.picker) |pick| if (pick.anchor.ptr == p.block_id.ptr) {
+            rect = splitHalf(rect, pick.horizontal, pick.before);
+        };
+        return ws.pixelsGap(rect, if (p.joined) 1 else gap);
     }
 
     /// Marks the panes of each floating layer of several as joined, with rounded corners only
@@ -1857,6 +1959,7 @@ pub const Workspace = struct {
     /// The background a card should take from its program, or none.
     fn wantedBg(p: *const Pane) ?u32 {
         if (!settings.current.match_program_bg or p.program_bg == 0) return null;
+        if (p.term.editor) |e| if (e.visible()) return null;
         return p.program_bg & 0xffffff;
     }
 
@@ -2121,7 +2224,9 @@ pub const Workspace = struct {
         var busy = false;
         for (ws.panes.items, 0..) |*p, i| {
             // A card under the pointer is placed directly, but still fades in if it is new.
-            const still = ws.pinned(i) or springStep(&p.cur, &p.vel, ws.paneRect(p), dt, decay);
+            const opening = if (ws.picker) |pick| pick.anchor.ptr == p.block_id.ptr else false;
+            const step = if (opening) dt * 2.5 else dt;
+            const still = ws.pinned(i) or springStep(&p.cur, &p.vel, ws.paneRect(p), step, if (opening) @exp(-spring * step) else decay);
             p.alpha += (1 - p.alpha) * (1 - @exp(-14 * dt));
             if (p.alpha > 0.995) p.alpha = 1;
             if (!still or p.alpha < 1) busy = true;
@@ -2266,6 +2371,40 @@ fn measure(_: *gtk.Widget, _: gtk.Orientation, _: c_int, minimum: *c_int, natura
     nat_baseline.* = -1;
 }
 
+fn splitHalf(rect: view.Rect, horizontal: bool, second: bool) view.Rect {
+    var r = rect;
+    if (horizontal) {
+        r.w /= 2;
+        if (second) r.x += r.w;
+    } else {
+        r.h /= 2;
+        if (second) r.y += r.h;
+    }
+    return r;
+}
+
+// Reveal the picker from the outside edge without reflowing its buttons on every frame.
+fn pickerClip(slot: [4]f64, cur: [4]f64, target: [4]f64, horizontal: bool, before: bool) [4]f64 {
+    const axis: usize = if (horizontal) 0 else 1;
+    var clip = [4]f64{ slot[0], slot[1], slot[0] + slot[2], slot[1] + slot[3] };
+    if (before) {
+        clip[axis + 2] += @min(0, cur[axis] - target[axis]);
+    } else {
+        clip[axis] += @max(0, cur[axis] + cur[axis + 2] - target[axis] - target[axis + 2]);
+    }
+    return clip;
+}
+
+test "picker reveal tracks the moving divider in all four directions" {
+    const first = [4]f64{ 0, 0, 100, 100 };
+    const right = [4]f64{ 108, 0, 100, 100 };
+    const down = [4]f64{ 0, 108, 100, 100 };
+    try std.testing.expectEqual([4]f64{ 158, 0, 208, 100 }, pickerClip(right, .{ 0, 0, 150, 100 }, first, true, false));
+    try std.testing.expectEqual([4]f64{ 0, 0, 50, 100 }, pickerClip(first, .{ 58, 0, 150, 100 }, right, true, true));
+    try std.testing.expectEqual([4]f64{ 0, 158, 100, 208 }, pickerClip(down, .{ 0, 0, 100, 150 }, first, false, false));
+    try std.testing.expectEqual([4]f64{ 0, 0, 100, 50 }, pickerClip(first, .{ 0, 58, 100, 150 }, down, false, true));
+}
+
 fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv(.c) void {
     const ws = Workspace.fromWidget(widget) orelse return;
     // When the window itself changes size, cards keep up with it instead of easing behind.
@@ -2278,13 +2417,9 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
     if (widget.getRoot()) |root| _ = widget.translateCoordinates(root.as(gtk.Widget), 0, 0, &origin[0], &origin[1]);
     for (ws.panes.items, 0..) |*p, i| {
         const target = ws.paneRect(p);
-        if (p.fresh) {
+        const fresh = p.fresh;
+        if (fresh) {
             p.fresh = false;
-            // The terminal's room in the settled card: the card less its border and title row.
-            var title_min: c_int = 0;
-            var title_h: c_int = 0;
-            if (p.title_row.getVisible() != 0) p.title_row.measure(.vertical, -1, &title_min, &title_h, null, null);
-            p.term.presize(target[2] - 2, target[3] - 2 - @as(f64, @floatFromInt(title_h)));
             if (ws.snap or resized) {
                 p.cur = target;
                 p.alpha = 1;
@@ -2309,9 +2444,10 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
             p.vel = .{ 0, 0, 0, 0 };
             if (ws.snap) p.alpha = 1;
         }
-        for (0..4) |k| if (p.cur[k] != target[k]) {
-            moving = true;
-        };
+        const settled = std.meta.eql(p.cur, target);
+        if (!settled) moving = true;
+        // On Escape the anchor slides back. Don't turn that motion into cursor travel.
+        p.term.suspendCursor(ws.picker != null or ((p.term.cursor_suspended or p.term.document != null) and !settled));
         if (p.alpha < 1) moving = true;
         p.frame.setOpacity(p.alpha);
         if (p.face) |face| {
@@ -2325,7 +2461,22 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
             }
         }
         Workspace.cornerRoom(p, origin, p.cur);
+        // Fit the program to the destination; only the card follows the spring.
+        const changing_size = p.cur[2] != target[2] or p.cur[3] != target[3];
+        if (fresh or changing_size) {
+            var title_h: c_int = 0;
+            if (p.title_row.getVisible() != 0) p.title_row.measure(.vertical, -1, null, &title_h, null, null);
+            p.term.presize(@round(target[2]) - 2, @round(target[3]) - 2 - @as(f64, @floatFromInt(title_h)));
+            if (!changing_size) p.term.presized = false;
+        }
         allocateAt(p.frame, p.cur);
+        p.term.presized = false;
+        if (p.term.document) |doc| if (doc.clamp.getChild()) |content| @import("cursor_layer.zig").documentChanged(content);
+        if (ws.picker) |*pick| if (pick.anchor.ptr == p.block_id.ptr) {
+            const slot = ws.pixels(splitHalf(p.rect, pick.horizontal, !pick.before));
+            pick.clip = if (settled) null else pickerClip(slot, p.cur, target, pick.horizontal, pick.before);
+            allocateAt(pick.widget, slot);
+        };
     }
     for (ws.leaving.items) |l| {
         l.frame.setOpacity(@max(0, l.alpha));
@@ -2416,7 +2567,7 @@ const PaneArea = extern struct {
         const n = if (!cut_floating) 0 else if (ws) |x| x.floatingHoles(w, &cut) else 0;
         if (n == 0) {
             var c = w.getFirstChild();
-            while (c) |child| : (c = child.getNextSibling()) w.snapshotChild(child, sn);
+            while (c) |child| : (c = child.getNextSibling()) drawChild(w, ws, child, sn);
             return;
         }
         // The tiled cards first, cut, then everything else in its own order above them.
@@ -2428,7 +2579,19 @@ const PaneArea = extern struct {
             sn.pop();
         }
         var c = w.getFirstChild();
-        while (c) |child| : (c = child.getNextSibling()) if (!ws.?.isTiledCard(child)) w.snapshotChild(child, sn);
+        while (c) |child| : (c = child.getNextSibling()) if (!ws.?.isTiledCard(child)) drawChild(w, ws, child, sn);
+    }
+
+    fn drawChild(w: *gtk.Widget, ws: ?*Workspace, child: *gtk.Widget, sn: *gtk.Snapshot) void {
+        if (ws) |x| if (x.picker) |pick| if (child == pick.widget) {
+            if (pick.clip) |clip| {
+                if (clip[2] <= clip[0] or clip[3] <= clip[1]) return;
+                sn.pushClip(&rectOf(clip));
+                defer sn.pop();
+                return w.snapshotChild(child, sn);
+            }
+        };
+        w.snapshotChild(child, sn);
     }
 
     fn tiled(w: *gtk.Widget, ws: *Workspace, sn: *gtk.Snapshot) void {

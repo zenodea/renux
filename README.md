@@ -16,7 +16,13 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
 - **Your Rex sessions, as they are.** Sessions, tabs, panes and key bindings come from the Rex
   server, so they match the Rex app and your phone.
 - **Fast terminals.** Drawn with libghostty-vt, with selection, find, links, and your own font
-  and theme.
+  and theme. Enable **Pinch to zoom** in Settings → Developer → Experiments to magnify the
+  area under the pointer without changing line breaks. Pan with two fingers and pinch back
+  or press `Ctrl+0` to reset.
+- **Copy from remote terminals.** Copy a selection in Renux or use a remote program that
+  sends copies through the terminal (OSC 52), then paste into any local app. Renux enables
+  this automatically for Pi and rip in new remote shells it creates. Reconnecting to an
+  existing shell doesn't change its settings. Renux doesn't sync the remote desktop's clipboard.
 - **Keyboard copying.** [Copy mode](docs/copy-mode.md) holds the scrollback still while you
   search and select with Vim keys.
 - **Every tab at once.** The overview zooms out to a live grid of all your tabs, with a dot for
@@ -75,9 +81,9 @@ Rebuild your system as usual. The package installs the `renux` command and a des
 
    | Distribution | Command |
    |---|---|
-   | Fedora | `sudo dnf install gtk4-devel libadwaita-devel librsvg2-devel poppler-glib-devel` |
-   | Debian, Ubuntu | `sudo apt install libgtk-4-dev libadwaita-1-dev librsvg2-dev libpoppler-glib-dev` |
-   | Arch Linux | `sudo pacman -S gtk4 libadwaita librsvg poppler-glib` |
+   | Fedora | `sudo dnf install gtk4-devel libadwaita-devel librsvg2-devel poppler-glib-devel md4c-devel tree-sitter-devel` |
+   | Debian, Ubuntu | `sudo apt install libgtk-4-dev libadwaita-1-dev librsvg2-dev libpoppler-glib-dev libmd4c-dev libtree-sitter-dev` |
+   | Arch Linux | `sudo pacman -S gtk4 libadwaita librsvg poppler-glib md4c tree-sitter` |
 
 2. Build and install into `~/.local`, which puts the program, its desktop entry and its icon
    where your desktop looks for them:
@@ -145,6 +151,44 @@ of its own to bind there:
 ```lua
 rex.bind("ctrl+a>shift+o", "client.overview.toggle") -- every tab at once
 ```
+
+In **Settings → Blocks**, choose whether to pick a block for new splits, the first pane
+of a new window, or both. Use your usual split or new-window binding, then click a block
+or move with `h` `j` `k` `l` or the arrow keys. `Enter` opens the selection and `Esc`
+cancels without creating anything.
+
+The visibility switches only change the picker. Agents, Rex commands and explicit
+launches can still open hidden blocks. Hide everything to skip the picker and open a
+terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
+File Browser and Viewer use Rex's own blocks.
+
+**Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
+when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's
+Neovim and configuration. `Ctrl++`, `Ctrl+-` and `Ctrl+0` change only the editor zoom.
+In the command palette, **Toggle Nvim graphical view** switches the whole block to the
+terminal and back without restarting Neovim. **Preview current Markdown buffer** opens
+a split that follows unsaved edits to a named Markdown file.
+
+**System** runs Overtop, btop or top, in that order, on the host. **Markdown** opens the
+project README in a native GTK reading view. Press `o` to enter another project Markdown
+path. The reader supports local images, highlighted code, footnotes, callouts, collapsible
+sections and [optional Mermaid and math rendering](docs/blocks/markdown.md#rendering).
+Other Rex clients get a scrollable terminal view of the same document.
+
+Move the reading cursor with `h` / `j` / `k` / `l`. To jump within the visible text,
+press `f`, type a character, then type the label shown at your destination. This also
+works while selecting text. Drag across paragraphs or press
+`v` to select by character, `V` by line. Try `ve` to select through the end of a word.
+Press `c` to comment on the selection or current sentence.
+`Enter` saves a draft; `Shift+Enter` starts a new line. Click its number to edit in
+place. Use **Notes** or `Ctrl+Shift+Y` to copy feedback for chat, or `Ctrl+Shift+S`
+to share it on the block. Sharing never types into a pane or edits the source. Use `/` to search, `Ctrl++` / `Ctrl+-`
+to resize text and `Ctrl+0` to reset it. See [reading shortcuts](docs/blocks/markdown.md#reviewing-a-document).
+
+The [Rex block plugin](docs/blocks/README.md#native-blocks) is required for Markdown
+and for `rex block call` methods such as reading a live Neovim selection, following edits
+in a preview, or querying system metrics. Without the plugin, Nvim, Yazi, Lazygit and
+System launch as ordinary terminal programs.
 
 The overview and the agent board are off until you switch them on in Settings, under
 Developer. The overview is in the command palette too, and has a button at the foot of the
@@ -262,7 +306,9 @@ See [port forwarding](docs/port-forwarding.md) for requirements and limitations.
 
 ## Building
 
-You need Zig 0.17, GTK 4, libadwaita, librsvg and poppler-glib, with their development files.
+You need Zig 0.17, GTK 4, libadwaita, librsvg 2.59+, md4c, Tree-sitter and poppler-glib,
+with their development files. The Markdown highlighter uses locally installed grammars;
+missing languages fall back to plain code.
 On x86-64 or ARM64 Linux with Nix flakes enabled, run `nix develop` in the checkout to get these dependencies.
 
 ```sh
