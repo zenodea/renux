@@ -2,7 +2,7 @@
 
 ## Implemented on `feat/files`
 
-- Ctrl+click a Markdown file path or `file://` link to open it in a [Markdown block](rex-block-plugins.md#markdown) beside the terminal. A source location such as `README.md:42` opens the reader at the text from that source line, regardless of how it wraps. For blank lines the reader looks for the next rendered text. Right-click → **Preview File** to peek without splitting. If the host lacks the Markdown plugin, Ctrl+click falls back to the peek.
+- Ctrl+click a Markdown file path or `file://` link to open it in a [Markdown block](blocks/markdown.md) beside the terminal. A source location such as `README.md:42` opens the reader at the text from that source line, regardless of how it wraps. For blank lines the reader looks for the next rendered text. Right-click → **Preview File** to peek without splitting. If the host lacks the Markdown plugin, Ctrl+click falls back to the peek.
 - Ctrl+hover underlines detected paths; for other files Ctrl+click shows a peek by the path: the file's name
   with its language's icon, its size, and thirteen lines with the named one in the middle, or a
   picture or a page of a PDF as tall as those lines. Web URLs still open the browser. OSC 8 `file://` links peek at files on the
@@ -12,7 +12,7 @@
   app for it, and a file with no peek to its list of apps. A file on this computer is
   opened where it is; one on another host as a private copy under its own name.
   With the default **Editor command** (`nvim +{line} {path}`), Renux opens the file and line
-  in a new [Nvim block](rex-block-plugins.md#graphical-neovim) on the pane's host. If that
+  in a new [Nvim block](blocks/nvim.md) on the pane's host. If that
   host lacks the block plugin, the file is too large to preview, or you set a custom command,
   Renux runs the command in a new shell there instead. Rex reports the whole path as the
   download begins; a key pressed before that waits for it.

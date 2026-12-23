@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""uv run --no-project --with msgpack --with python-xlib python scripts/test-nvim-gui.py zig-out/bin/renux"""
+"""uv run --no-project --with msgpack --with python-xlib python tests/blocks/nvim/gui.py zig-out/bin/renux"""
 import json
 import os
 from pathlib import Path
@@ -47,7 +47,7 @@ if sys.argv[1:2] != ['--xvfb']:
     raise SystemExit(sp.call(['xvfb-run', '-a', sys.executable, __file__, '--xvfb', *sys.argv[1:]]))
 
 renux = str(Path(sys.argv[2]).absolute())
-plugin = Path(__file__).resolve().parent / 'rex_blocks/plugin.py'
+plugin = Path(__file__).resolve().parents[3] / 'scripts/rex_blocks/plugin.py'
 x = display.Display()
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)

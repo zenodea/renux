@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'rex_blocks'))
-import threads
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
+from markdown import threads
 
 
 class CommentTests(unittest.TestCase):

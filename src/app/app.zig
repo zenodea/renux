@@ -1861,7 +1861,7 @@ pub const App = struct {
             if (a.theme_for) |old| if (std.meta.eql(old, colors.?)) return;
         }
         a.theme_for = colors;
-        @import("../ui/document.zig").theme_generation +%= 1;
+        @import("../blocks/markdown/block.zig").theme_generation +%= 1;
         // A forced scheme that the theme doesn't match uses a plain palette of that brightness.
         var source = colors orelse @import("../rex/stream.zig").Colors{};
         const theme_dark = theme.Palette.from(source).dark;

@@ -1206,8 +1206,8 @@ pub const Workspace = struct {
         const body = gtk.Overlay.new();
         body.setChild(tv.widget());
         if (ws.preview_of == null) {
-            @import("document.zig").attach(body, tv);
-            @import("nvim.zig").attach(body, tv);
+            @import("../blocks/markdown/block.zig").attach(body, tv);
+            @import("../blocks/nvim/block.zig").attach(body, tv);
         }
         // A terminal search would target the hidden screen, and even the
         // closed revealer would intercept clicks on the document's path.

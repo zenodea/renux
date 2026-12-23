@@ -5,7 +5,7 @@ const std = @import("std");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
 const gobject = @import("gobject");
-const keys = @import("../terminal/keys.zig");
+const keys = @import("../../terminal/keys.zig");
 
 const levels = blk: {
     const percentages = [_][]const u8{ "80", "90", "100", "110", "120", "130", "140", "150", "160", "170", "180", "190", "200" };

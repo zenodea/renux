@@ -4,15 +4,15 @@ const gtk = @import("gtk");
 const gdk = @import("gdk");
 const glib = @import("glib");
 const gobject = @import("gobject");
-const Document = @import("document.zig").Document;
-const passages = @import("md_passages.zig");
-const control = @import("../rex/control.zig");
-const json = @import("../util/json.zig");
-const keys = @import("../terminal/keys.zig");
+const Document = @import("block.zig").Document;
+const passages = @import("passages.zig");
+const control = @import("../../rex/control.zig");
+const json = @import("../../util/json.zig");
+const keys = @import("../../terminal/keys.zig");
 const gpa = std.heap.c_allocator;
 const eql = std.mem.eql;
 
-const private = @import("../rex/md_drafts.zig");
+const private = @import("drafts.zig");
 const Draft = private.Draft;
 const Drafts = std.ArrayList(Draft);
 const Thread = struct {
@@ -533,7 +533,7 @@ pub const Review = struct {
         r.copy(selection.quote);
         if (passages.isVisual(r.root())) {
             passages.finishYank(r.root());
-            if (@import("md_caret.zig").current(r.root())) |box| r.doc.revealLine(box);
+            if (@import("caret.zig").current(r.root())) |box| r.doc.revealLine(box);
         }
         r.tools.setVisible(0);
     }
@@ -693,7 +693,7 @@ pub const Review = struct {
             '[', ']', '{', '}' => {
                 const backwards = k == '[' or k == '{';
                 if (passages.motion(r.root(), backwards, k == '{' or k == '}', @max(1, prefix))) |target| {
-                    if (@import("md_caret.zig").current(r.root())) |box| {
+                    if (@import("caret.zig").current(r.root())) |box| {
                         r.doc.revealLine(box);
                     } else r.doc.scrollTo(target);
                     selectionChanged(r);

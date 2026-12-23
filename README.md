@@ -158,7 +158,7 @@ when splitting a pane**. Use your usual split binding, then click a block or mov
 `Esc` cancels without creating a block. Yazi, Nvim and Lazygit run on the Rex host and
 must be installed there. File Browser and Viewer use Rex's own blocks.
 
-**Nvim** opens a [native graphical editor](docs/rex-block-plugins.md#graphical-neovim)
+**Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's
 Neovim and configuration. `Ctrl++`, `Ctrl+-` and `Ctrl+0` change only the editor zoom.
 In the command palette, **Toggle Nvim graphical view** switches the whole block to the
@@ -168,7 +168,7 @@ a split that follows unsaved edits to a named Markdown file.
 **System** runs Overtop, btop or top, in that order, on the host. **Markdown** opens the
 project README in a native GTK reading view. Press `o` to enter another project Markdown
 path. The reader supports local images, highlighted code, footnotes, callouts, collapsible
-sections and [optional Mermaid and math rendering](docs/rex-block-plugins.md#rendering).
+sections and [optional Mermaid and math rendering](docs/blocks/markdown.md#rendering).
 Other Rex clients get a scrollable terminal view of the same document.
 
 Move the reading cursor with `h` / `j` / `k` / `l`. To jump within the visible text,
@@ -179,9 +179,9 @@ Press `c` to comment on the selection or current sentence.
 `Enter` saves a draft; `Shift+Enter` starts a new line. Click its number to edit in
 place. Use **Notes** or `Ctrl+Shift+Y` to copy feedback for chat, or `Ctrl+Shift+S`
 to share it on the block. Sharing never types into a pane or edits the source. Use `/` to search, `Ctrl++` / `Ctrl+-`
-to resize text and `Ctrl+0` to reset it. See [reading shortcuts](docs/rex-block-plugins.md#reviewing-a-document).
+to resize text and `Ctrl+0` to reset it. See [reading shortcuts](docs/blocks/markdown.md#reviewing-a-document).
 
-The [Rex block plugin](docs/rex-block-plugins.md#native-blocks) is required for Markdown
+The [Rex block plugin](docs/blocks/README.md#native-blocks) is required for Markdown
 and for `rex block call` methods such as reading a live Neovim selection, following edits
 in a preview, or querying system metrics. Without the plugin, Nvim, Yazi, Lazygit and
 System launch as ordinary terminal programs.

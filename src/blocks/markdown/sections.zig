@@ -5,8 +5,8 @@ const gtk = @import("gtk");
 const glib = @import("glib");
 const gobject = @import("gobject");
 const md = @import("md4c");
-const Hooks = @import("md_hooks.zig").Hooks;
-const markdown = @import("markdown.zig");
+const Hooks = @import("hooks.zig").Hooks;
+const markdown = @import("renderer.zig");
 const Allocator = std.mem.Allocator;
 const max_bytes = 128 * 1024;
 const max_depth = 12;
@@ -520,7 +520,7 @@ test "Markdown source links map through markup, repeated lines, sections and cod
         .{ .line = 9, .prefix = "", .at = "Several servers." },
         .{ .line = 13, .prefix = "first\n", .at = "second" },
     }) |case| {
-        var jump: @import("md_hooks.zig").SourceJump = .{ .line = case.line };
+        var jump: @import("hooks.zig").SourceJump = .{ .line = case.line };
         window.setChild(render(text, .{ .jump = &jump }, null));
         const value = std.mem.span((jump.label orelse return error.NoLabel).getText());
         try std.testing.expectEqualStrings(case.prefix, value[0..jump.byte]);

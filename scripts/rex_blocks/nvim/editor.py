@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 
-import nvim_ui
+from . import ui
 
 
 def _method(description, required=(), **properties):
@@ -30,9 +30,9 @@ METHODS = {
                          ("line",), line=_LINE, count=_COUNT),
 }
 
-if nvim_ui.msgpack is not None:
+if ui.msgpack is not None:
     METHODS['gui'] = _method('Renux graphical UI: poll redraws, send mouse, tab or popup events, or detach.',
-                             ('client', 'seq', 'cols', 'rows', 'events'), **nvim_ui.PROPERTIES)
+                             ('client', 'seq', 'cols', 'rows', 'events'), **ui.PROPERTIES)
 
 # luaeval receives JSON as its separate _A argument. Never interpret a path as an Ex command.
 _LUA = r'''(function()
@@ -137,7 +137,7 @@ class Integration:
 
     async def call(self, method, args):
         if method == 'gui' and method in METHODS:
-            return await nvim_ui.poll(self, args)
+            return await ui.poll(self, args)
         return await call(self.socket, method, args)
 
     async def preview(self, cwd):

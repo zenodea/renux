@@ -214,7 +214,7 @@ pub const Palette = struct {
         };
     }
 
-    fn editor(p: *Palette) ?*@import("nvim.zig").Editor {
+    fn editor(p: *Palette) ?*@import("../blocks/nvim/block.zig").Editor {
         const tv = (@import("cursor_layer.zig").current orelse return null)() orelse return null;
         if (tv.server != p.server or !std.mem.eql(u8, p.session_id, tv.session_id) or !std.mem.eql(u8, p.block_id orelse return null, tv.block_id)) return null;
         return tv.editor;

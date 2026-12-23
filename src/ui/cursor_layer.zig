@@ -61,7 +61,7 @@ pub const CursorLayer = extern struct {
             break :blk !look.cursor_visible;
         } else if (doc) |d| blk: {
             const content = d.clamp.getChild() orelse break :blk true;
-            canvas = @import("md_caret.zig").shaderCursor(content, &look) orelse break :blk true;
+            canvas = @import("../blocks/markdown/caret.zig").shaderCursor(content, &look) orelse break :blk true;
             break :blk false;
         } else false;
         // The prompt grace period is driven by terminal snapshots; a native

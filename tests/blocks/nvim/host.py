@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run with uv run --no-project --with msgpack python -B scripts/test-rex-nvim-ui.py."""
+"""Run with uv run --no-project --with msgpack python -B tests/blocks/nvim/host.py."""
 import asyncio
 import json
 import os
@@ -9,12 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'rex_blocks'))
-import nvim_ui
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
 import plugin
+from nvim import ui
 
 
-@unittest.skipUnless(nvim_ui.msgpack, 'Install msgpack for graphical Nvim tests')
+@unittest.skipUnless(ui.msgpack, 'Install msgpack for graphical Nvim tests')
 class GuiTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -169,7 +169,7 @@ vim.keymap.set('i', '<Tab>', '<C-y>')
         self.assertEqual(reset['seq'], 1)
         self.assertIn('grid_resize', [e[0] for e in reset['redraw']])
         self.assertTrue(initial.writer.is_closing())
-        with patch.object(nvim_ui, '_IDLE', .02):
+        with patch.object(ui, '_IDLE', .02):
             await self.poll()
             await asyncio.sleep(.06)
         self.assertEqual(list(self.block.app.views), ['two'])
@@ -247,12 +247,12 @@ vim.keymap.set('i', '<Tab>', '<C-y>')
 
     async def test_redraw_limits(self):
         await self.call('state')
-        with patch.object(nvim_ui, '_REPLY_LIMIT', 8192):
+        with patch.object(ui, '_REPLY_LIMIT', 8192):
             first = await self.poll()
             self.assertTrue(first['redraw'])
             self.assertNotIn('flush', [e[0] for e in first['redraw']])
             await self.wait_event('flush')
-        with patch.object(nvim_ui, '_BACKLOG_LIMIT', 100), self.assertRaises(RuntimeError):
+        with patch.object(ui, '_BACKLOG_LIMIT', 100), self.assertRaises(RuntimeError):
             await self.poll(seq=0)
         self.assertFalse(self.block.app.views)
         self.assertEqual((await self.call('state'))['mode'], 'n')

@@ -6,7 +6,7 @@ const gdk = @import("gdk");
 const glib = @import("glib");
 const pango = @import("pango");
 const ts = @import("tree_sitter");
-const Rgb = @import("../theme/theme.zig").Rgb;
+const Rgb = @import("../../theme/theme.zig").Rgb;
 
 pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8) void {
     if (source.len == 0 or source.len > 16 * 1024) return;

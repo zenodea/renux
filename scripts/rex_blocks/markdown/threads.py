@@ -10,7 +10,7 @@ import secrets
 import stat
 import time
 
-import markdown
+from . import document
 
 
 _NOTE = {
@@ -21,14 +21,14 @@ _NOTE = {
 _ID = {'type': 'string', 'minLength': 32, 'maxLength': 32}
 _BOOL = {'type': 'boolean'}
 METHODS = {
-    'comments': markdown._method('List shared comments. Matching version omits unchanged comments.',
+    'comments': document._method('List shared comments. Matching version omits unchanged comments.',
                                  version={'type': 'string', 'maxLength': 128}),
-    'comment': markdown._method('Share a note on a rendered quote. Use context for its nearest heading.',
+    'comment': document._method('Share a note on a rendered quote. Use context for its nearest heading.',
                                 ('quote', 'text'), **_NOTE),
-    'reply': markdown._method('Reply to a shared comment.', ('id', 'text'), id=_ID, text=_NOTE['text']),
-    'resolve': markdown._method('Resolve a shared comment, or reopen with resolved=false.',
+    'reply': document._method('Reply to a shared comment.', ('id', 'text'), id=_ID, text=_NOTE['text']),
+    'resolve': document._method('Resolve a shared comment, or reopen with resolved=false.',
                                 ('id',), id=_ID, resolved=_BOOL),
-    'publish': markdown._method('Share a batch of notes together. Exact duplicates are ignored.', ('notes',),
+    'publish': document._method('Share a batch of notes together. Exact duplicates are ignored.', ('notes',),
                                 notes={'type': 'array', 'minItems': 1, 'maxItems': 64,
                                        'items': {'type': 'object', 'properties': _NOTE,
                                                  'required': ['quote', 'text'], 'additionalProperties': False}}),
@@ -72,7 +72,7 @@ def _inline(style, part):
 
 
 def _visible(text):
-    for _, level, line in markdown._lines(text):
+    for _, level, line in document._lines(text):
         if level is not None:
             if not level:
                 line = re.sub(r'^ *(?:> *)*(?:(?:[-+*]|\d{1,9}[.)]) +(?:\[[ xX]\] +)?)?', '', line)
@@ -82,7 +82,7 @@ def _visible(text):
                     line = re.sub(r'\*\*([^*]*)\*([^*]+)\*([^*]*)\*\*', r'**\1\2\3**', line)
                 if '__' in line:
                     line = re.sub(r'\b__([^_]*)_([^_]+)_([^_]*)__\b', r'__\1\2\3__', line)
-            line = ''.join(_inline(style, part) for style, part in markdown._spans(line))
+            line = ''.join(_inline(style, part) for style, part in document._spans(line))
         yield level, line
 
 
@@ -97,7 +97,7 @@ def _footnotes(source):
         return source
     lines = source.splitlines()
     notes, numbers, prose = {}, {}, []
-    for n, level, _ in markdown._lines(source):
+    for n, level, _ in document._lines(source):
         if level is None:
             continue
         match = _DEFINITION.match(lines[n - 1])

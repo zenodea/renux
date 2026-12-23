@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
     mod.addImport("vtc", vt_header.createModule());
 
     const md_header = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/md4c.h"),
+        .root_source_file = b.path("src/blocks/markdown/md4c.h"),
         .target = target,
         .optimize = optimize,
     });
@@ -63,7 +63,7 @@ pub fn build(b: *std.Build) void {
     mod.linkSystemLibrary("md4c", .{});
 
     const syntax_header = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/md_syntax.h"),
+        .root_source_file = b.path("src/blocks/markdown/syntax.h"),
         .target = target,
         .optimize = optimize,
     });

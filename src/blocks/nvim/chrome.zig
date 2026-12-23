@@ -3,7 +3,7 @@
 //! or completion lists may cover any of the editor itself.
 const std = @import("std");
 const glib = @import("glib");
-const grid = @import("nvim_grid.zig");
+const grid = @import("grid.zig");
 const array = grid.array;
 const number = grid.number;
 const string = grid.string;

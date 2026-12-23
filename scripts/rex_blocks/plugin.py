@@ -13,26 +13,24 @@ import sys
 import tempfile
 import termios
 
-import editor
 import lazygit
-import markdown
 import system
 import yazi
-import assets
-import threads
+from markdown import assets, document, threads
+from nvim import editor
 
 APPS = {
     'dev.renux.nvim': (editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',)),
     'dev.renux.yazi': (yazi, 'browser', 'Yazi', 'Browse and select files in Yazi.', ('yazi', 'ya')),
     'dev.renux.lazygit': (lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
-    'dev.renux.markdown': (markdown, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
+    'dev.renux.markdown': (document, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
     'dev.renux.system': (system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.', ()),
 }
 
 
 def properties(module):
     props = {'cwd': {'type': 'string', 'description': 'Absolute project directory.'}}
-    if module is markdown:
+    if module is document:
         props['path'] = {'type': 'string', 'description': 'Markdown file under cwd, default README.md.'}
         props['markdown'] = {'type': 'string', 'description': 'Inline Markdown instead of a file.'}
     return props
@@ -43,13 +41,13 @@ def creators():
         if not all(shutil.which(program) for program in programs) or (module is system and not system.available()):
             continue
         methods = module.METHODS
-        if module is markdown:
-            methods = dict(methods, **threads.METHODS, asset=markdown._method(
+        if module is document:
+            methods = dict(methods, **threads.METHODS, asset=document._method(
                 'Render math, Mermaid, or a project image; read in bounded base64 chunks.',
                 ('kind', 'source'), kind={'type': 'string', 'enum': ['image', 'math', 'mermaid']},
                 source={'type': 'string', 'maxLength': 16384}, dark={'type': 'boolean'},
                 offset={'type': 'integer', 'minimum': 0}, revision={'type': 'string', 'maxLength': 128},
-                generation={'type': 'string', 'maxLength': 64}), follow=markdown._method(
+                generation={'type': 'string', 'maxLength': 64}), follow=document._method(
                 'Preview the active Markdown buffer of a same-session Nvim block, including unsaved changes. Open/render stops following.',
                 ('block_id',), block_id={'type': 'string', 'minLength': 1}))
         yield {
@@ -119,7 +117,7 @@ class Block:
         self.tmp = tempfile.TemporaryDirectory(prefix='rex-block-', dir='/tmp')
         try:
             self.app = module.Integration(self.tmp.name, self.cwd)
-            if module is markdown:
+            if module is document:
                 self.app.configure(options)
                 self.threads = threads.Threads(self.tmp.name, self.app.cwd)
             self.following = None
@@ -179,7 +177,7 @@ class Block:
             if self.proc.poll() is not None:
                 raise RuntimeError('Application exited')
             method, args = msg['method'], msg.get('args') or {}
-            if not isinstance(self.app, markdown.Integration):
+            if not isinstance(self.app, document.Integration):
                 return await self.app.call(method, args)
             if method == 'asset' or method in threads.METHODS:
                 self.app._refresh()
@@ -268,7 +266,7 @@ class Block:
 
     async def close(self):
         self.detach()
-        if isinstance(self.app, (markdown.Integration, editor.Integration)):
+        if isinstance(self.app, (document.Integration, editor.Integration)):
             await self.stop_following()
             await self.app.close()
         if self.proc is not None:

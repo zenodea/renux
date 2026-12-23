@@ -1,0 +1,35 @@
+# Graphical Neovim
+
+[Host plugin setup](README.md#native-blocks)
+
+Run the plugin on the **Rex host** using a Python interpreter with `msgpack`. For example, from the checkout:
+
+```sh
+uv venv "$HOME/.local/share/renux/nvim-env"
+uv pip install --python "$HOME/.local/share/renux/nvim-env/bin/python" msgpack
+```
+
+Use the absolute path to that environment's `bin/python` in place of `/usr/bin/python3` in the plugin declaration above. Save your edits and close affected blocks before replacing an already running plugin. Open a new **Nvim** split in Renux. No Neovide executable, forwarded editor socket or extra configuration in `init.lua` is needed. A shell running `nvim` is still a terminal, as is an Nvim block without `msgpack`.
+
+Renux attaches a second UI to the running editor. Neovim supplies window grids, highlights, cursor modes, floats, command prompts, messages, tabs and completions. GTK draws them with the Renux font and respects the system animation preference. Click a tab or completion to select it. Use Ctrl with the wheel, `+`, `-` or `0` for pane-local zoom. The existing terminal path handles keyboard shortcuts, input methods and paste. `Ctrl+Shift+C` copies a Visual selection using `selection` (up to 200 lines and 32 KiB).
+
+**Images:** Renux draws Kitty graphics from the same block's terminal stream. For `snacks.nvim` the host requests direct transfers (`SNACKS_GHOSTTY=1`, `SNACKS_SSH=1` unless already configured), so the client never needs to open the host's image paths. Image conversion and when to show a hover or inline preview remain the plugin's responsibility. On the first Unicode image placeholder, Renux switches the block to a single Neovim-composed grid so the terminal receives the image positions as well as the pixels.
+
+**Input and display:** Trackpad scrolling uses Renux's scroll speed and Neovim's `mousescroll`; a flick coasts unless animations are disabled. Neovim receives pointer moves when `mousemoveevent` and mouse reporting are enabled. Drop up to 16 local files under the editor's working directory to open them (8 MiB each); dropping local files into a remote editor does not upload them. The block uses the terminal's font by default, supports `guifont` family lists with `:h` point sizes, and honors `linespace`. Independently positioned floating windows animate only in multigrid mode.
+
+When Neovim's `ui2` is enabled or completion uses a custom `pumheight`, `pumborder` or `completeitemalign`, Renux lets Neovim lay out the whole screen. This preserves the editor's menu order, borders, match highlights and plugin prompts. GTK still renders the cells, scrolls and draws the Renux cursor. Other configurations use separate window grids and Renux menus. Reopen the block after changing these startup options.
+
+With the editor focused, open the command palette:
+
+- **Toggle Nvim graphical view** switches the entire block between graphical and terminal modes without closing the buffer. Neovim negotiates capabilities across attached clients, so a terminal-only client can lack prompts, messages and completion menus while a GUI is attached. Switch to terminal mode before using that client. Other Renux views follow the switch automatically. A lost GUI connection expires on the host after ten seconds.
+- **Preview current Markdown buffer** opens a Markdown split and calls `follow`. This explicitly shares unsaved Markdown with readers of that block. See the restrictions below.
+
+The `gui` block method carries sequenced redraw batches and bounded mouse, completion and tab events over the existing Rex control connection. It is for the renderer, not for reading files or running commands. The host permits four views per editor, with a 192 KiB reply budget and a 2 MiB backlog per view. A sequence mismatch starts a fresh attachment and drops stale input. Transport or rendering failures fall back to the terminal. Network latency affects redraw speed.
+
+To exercise the host and GTK against disposable sessions (requires Nvim, Rex, Xvfb and D-Bus):
+
+```sh
+zig build
+uv run --no-project --with msgpack python -B tests/blocks/nvim/host.py
+uv run --no-project --with msgpack --with python-xlib python tests/blocks/nvim/gui.py zig-out/bin/renux
+```

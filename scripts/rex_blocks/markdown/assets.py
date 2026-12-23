@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
@@ -78,7 +79,7 @@ def _stamp(file):
 
 
 def _image(cwd, path, source, offset):
-    from markdown import open_regular  # Also used by the document watcher; rejects symlinks at every level.
+    from .document import open_regular  # Also used by the document watcher; rejects symlinks at every level.
 
     try:
         source = unquote(source, errors='strict')
@@ -130,7 +131,8 @@ async def _render(kind, source, dark):
         try:
             proc = await asyncio.create_subprocess_exec(
                 'node', '--permission', '--allow-fs-read=.', '--disallow-code-generation-from-strings',
-                '--max-old-space-size=128', 'render.mjs', cwd=os.path.dirname(os.path.realpath(__file__)),
+                '--max-old-space-size=128', 'markdown/render.mjs',
+                cwd=Path(__file__).resolve().parents[1],
                 env={'PATH': os.environ.get('PATH', os.defpath)}, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         except OSError:

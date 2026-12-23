@@ -9,9 +9,9 @@ const gobject = @import("gobject");
 const pango = @import("pango");
 const cairo = @import("cairo");
 const pangocairo = @import("pangocairo");
-const draw = @import("../util/draw.zig");
-const keys = @import("../terminal/keys.zig");
-const passages = @import("md_passages.zig");
+const draw = @import("../../util/draw.zig");
+const keys = @import("../../terminal/keys.zig");
+const passages = @import("passages.zig");
 const gpa = std.heap.c_allocator;
 const letters = "asdfghjklqwertyuiopzxcvbnm";
 const prompt = "Type a character  ·  Esc to cancel";
@@ -209,7 +209,7 @@ fn paint(area: *gtk.DrawingArea, cr: *cairo.Context, width: c_int, _: c_int, dat
     if (ctx.lookupColor("view_bg_color", &bg) == 0) return;
     // Some palettes choose a dark accent for filled controls. Inline letters
     // need to stand out against the page itself, even at body-text size.
-    const Rgb = @import("../theme/theme.zig").Rgb;
+    const Rgb = @import("../../theme/theme.zig").Rgb;
     const color = Rgb.fromRgba(&accent);
     if (@abs(color.luma() - Rgb.fromRgba(&bg).luma()) < 0.4)
         accent = color.mix(Rgb.fromRgba(&ink), 0.5).rgba();

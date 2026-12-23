@@ -18,7 +18,7 @@ def wait(check):
         time.sleep(.04)
 
 
-plugin = Path(__file__).resolve().parent / 'rex_blocks/plugin.py'
+plugin = Path(__file__).resolve().parents[2] / 'scripts/rex_blocks/plugin.py'
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(PATH=os.environ['PATH'], HOME=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp)

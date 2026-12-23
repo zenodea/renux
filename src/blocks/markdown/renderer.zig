@@ -8,7 +8,7 @@ const glib = @import("glib");
 const gobject = @import("gobject");
 const pango = @import("pango");
 const md = @import("md4c");
-const Hooks = @import("md_hooks.zig").Hooks;
+const Hooks = @import("hooks.zig").Hooks;
 
 pub fn render(text: []const u8) *gtk.Widget {
     return renderWith(text, .{});
@@ -356,7 +356,7 @@ const Renderer = struct {
         if (source.len == 0 or source.len > 16384 or !take(&r.media_left, r.hooks.media_left)) return false;
         const widget = show(r.hooks.ctx, kind, source, alt);
         if (r.paragraph) |alignment| widget.setHalign(alignment);
-        if (width) |px| @import("md_media.zig").limitWidth(widget, px);
+        if (width) |px| @import("media.zig").limitWidth(widget, px);
         r.current.box.append(widget);
         r.trim_leading = true;
         return true;
@@ -762,7 +762,7 @@ fn codePanel(r: *Renderer, text: [*:0]const u8, lang: []const u8) *gtk.Widget {
         while (next) |child| : (next = child.getNextSibling()) {
             if (!take(&r.syntax_left, r.hooks.syntax_left)) break;
             const l = gobject.ext.cast(gtk.Label, child).?;
-            @import("md_syntax.zig").highlight(l, std.mem.span(l.getText()), lang);
+            @import("syntax.zig").highlight(l, std.mem.span(l.getText()), lang);
         }
     }
     code.addCssClass("md-source");

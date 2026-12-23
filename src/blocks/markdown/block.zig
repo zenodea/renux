@@ -5,18 +5,18 @@ const gtk = @import("gtk");
 const gdk = @import("gdk");
 const glib = @import("glib");
 const adw = @import("adw");
-const control = @import("../rex/control.zig");
-const json = @import("../util/json.zig");
-const Server = @import("../rex/server.zig").Server;
-const TermView = @import("../terminal/termview.zig").TermView;
-const keys = @import("../terminal/keys.zig");
-const markdown = @import("md_sections.zig");
-const Review = @import("md_review.zig").Review;
-const Search = @import("md_search.zig").Search;
-const passages = @import("md_passages.zig");
-const scrolling = @import("md_scroll.zig");
-const caret = @import("md_caret.zig");
-const flash = @import("md_flash.zig");
+const control = @import("../../rex/control.zig");
+const json = @import("../../util/json.zig");
+const Server = @import("../../rex/server.zig").Server;
+const TermView = @import("../../terminal/termview.zig").TermView;
+const keys = @import("../../terminal/keys.zig");
+const markdown = @import("sections.zig");
+const Review = @import("review.zig").Review;
+const Search = @import("search.zig").Search;
+const passages = @import("passages.zig");
+const scrolling = @import("scroll.zig");
+const caret = @import("caret.zig");
+const flash = @import("flash.zig");
 pub var theme_generation: usize = 0;
 const gpa = std.heap.c_allocator;
 
@@ -123,7 +123,7 @@ pub const Document = struct {
         d.syncCaret();
     }
     fn scrolled(adj: *gtk.Adjustment, _: ?*anyopaque) callconv(.c) void {
-        const layer = @import("cursor_layer.zig");
+        const layer = @import("../../ui/cursor_layer.zig");
         const tv = (layer.current orelse return)() orelse return;
         const d = tv.document orelse return;
         if (d.scroll.getVadjustment() != adj) return;
@@ -185,7 +185,7 @@ pub const Document = struct {
 
     fn media(ctx: ?*anyopaque, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
         const d: *Document = @ptrCast(@alignCast(ctx.?));
-        return @import("md_media.zig").widget(d.term, kind, source, alt);
+        return @import("media.zig").widget(d.term, kind, source, alt);
     }
 
     fn link(ctx: ?*anyopaque, href: []const u8) void {
@@ -272,7 +272,7 @@ pub const Document = struct {
         d.dark = adw.StyleManager.getDefault().getDark() != 0;
         var images: usize = 32;
         var highlights: usize = 32;
-        var source: @import("md_hooks.zig").SourceJump = .{ .line = 0 };
+        var source: @import("hooks.zig").SourceJump = .{ .line = 0 };
         if (d.term.server.blockInfo(d.term.block_id)) |info| {
             source.line = info.markdown_line orelse 0;
             info.markdown_line = null;
@@ -409,7 +409,7 @@ pub const Document = struct {
 
     pub fn key(d: *Document, k: c_uint, mods: u4) bool {
         if (flash.active(&d.jump_labels) and mods & ~@as(u4, keys.shift) != 0) flash.cancel(&d.jump_labels);
-        if (@import("md_zoom.zig").key(d.root, k, mods)) return true;
+        if (@import("zoom.zig").key(d.root, k, mods)) return true;
         if (d.len == 0) return false;
         const adj = d.scroll.getVadjustment();
         const content = d.clamp.getChild() orelse return false;

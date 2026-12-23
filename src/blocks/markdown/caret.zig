@@ -10,10 +10,10 @@ const gobject = @import("gobject");
 const pango = @import("pango");
 const cairo = @import("cairo");
 const pangocairo = @import("pangocairo");
-const passages = @import("md_passages.zig");
-const settings = @import("../settings/settings.zig");
-const termview = @import("../terminal/termview.zig");
-const draw = @import("../util/draw.zig");
+const passages = @import("passages.zig");
+const settings = @import("../../settings/settings.zig");
+const termview = @import("../../terminal/termview.zig");
+const draw = @import("../../util/draw.zig");
 const gpa = std.heap.c_allocator;
 const name = "md-reading-caret";
 
@@ -451,7 +451,7 @@ fn invalidate(root: *gtk.Widget) void {
     const cursor = layer(gutter) orelse return;
     cursor.queueDraw();
     gutter.queueAllocate();
-    @import("cursor_layer.zig").documentChanged(root);
+    @import("../../ui/cursor_layer.zig").documentChanged(root);
 }
 
 fn content(overlay: *gtk.Overlay) ?*gtk.Widget {
@@ -474,7 +474,7 @@ fn position(overlay: *gtk.Overlay, child: *gtk.Widget, rect: *gdk.Rectangle, _: 
 }
 
 /// Give the window shader the actual GTK caret allocation, not the hidden PTY cursor.
-pub fn shaderCursor(root: *gtk.Widget, look: *@import("../terminal/shader.zig").Look) ?*gtk.Widget {
+pub fn shaderCursor(root: *gtk.Widget, look: *@import("../../terminal/shader.zig").Look) ?*gtk.Widget {
     const s = State.get(root) orelse return null;
     if (!s.enabled) return null;
     const gutter = root.getAncestor(gtk.Overlay.getGObjectType()) orelse return null;

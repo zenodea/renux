@@ -1061,8 +1061,8 @@ pub const TermView = struct {
     own_font: ?Font = null,
     im: *gtk.IMMulticontext = undefined,
     title_label: ?*gtk.Label = null,
-    document: ?*@import("../ui/document.zig").Document = null,
-    editor: ?*@import("../ui/nvim.zig").Editor = null,
+    document: ?*@import("../blocks/markdown/block.zig").Document = null,
+    editor: ?*@import("../blocks/nvim/block.zig").Editor = null,
     title_buf: [256]u8 = undefined,
     title_len: usize = 0,
     /// Where a selection drag started, in cells, and whether it has moved enough to select.
@@ -2071,7 +2071,7 @@ pub const TermView = struct {
         var server: Server = .{ .url = &url, .client_label = &.{} };
         defer server.message.deinit(gpa);
         var v: TermView = .{ .canvas = undefined, .server = &server, .session_id = "", .block_id = "" };
-        var editor: @import("../ui/nvim.zig").Editor = .{ .term = &v, .root = undefined };
+        var editor: @import("../blocks/nvim/block.zig").Editor = .{ .term = &v, .root = undefined };
         v.editor = &editor;
         const file = gio.File.newForPath("/tmp/local-file");
         defer file.unref();

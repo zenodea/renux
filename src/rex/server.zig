@@ -82,7 +82,7 @@ pub const BlockInfo = struct {
     /// Whether the details were read from the server; events keep them current after that.
     details: enum { unread, reading, read } = .unread,
 
-    drafts: ?*@import("md_drafts.zig").Store = null,
+    drafts: ?*@import("../blocks/markdown/drafts.zig").Store = null,
     markdown_line: ?u32 = null,
 
     fn deinit(b: *BlockInfo) void {
@@ -613,10 +613,10 @@ pub const Server = struct {
         return s.blocks.getPtr(block_id);
     }
 
-    pub fn markdownDrafts(s: *Server, block_id: []const u8) *@import("md_drafts.zig").Store {
+    pub fn markdownDrafts(s: *Server, block_id: []const u8) *@import("../blocks/markdown/drafts.zig").Store {
         const b = s.infoFor(block_id) orelse @panic("out of memory");
         if (b.drafts == null) {
-            b.drafts = gpa.create(@import("md_drafts.zig").Store) catch @panic("out of memory");
+            b.drafts = gpa.create(@import("../blocks/markdown/drafts.zig").Store) catch @panic("out of memory");
             b.drafts.?.* = .{};
         }
         b.drafts.?.refs += 1;

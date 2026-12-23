@@ -10,10 +10,10 @@ const gio = @import("gio");
 const gobject = @import("gobject");
 const rsvg = @import("rsvg");
 const cairo = @import("cairo");
-const control = @import("../rex/control.zig");
-const json = @import("../util/json.zig");
-const TermView = @import("../terminal/termview.zig").TermView;
-const preview = @import("preview.zig");
+const control = @import("../../rex/control.zig");
+const json = @import("../../util/json.zig");
+const TermView = @import("../../terminal/termview.zig").TermView;
+const preview = @import("../../ui/preview.zig");
 const gpa = std.heap.c_allocator;
 
 const Kind = enum { image, math, mermaid };
@@ -459,7 +459,7 @@ test "Markdown GTK integration: README icon uses bounded width without wrapper l
             return box.as(gtk.Widget);
         }
     };
-    const page = @import("markdown.zig").renderWith(
+    const page = @import("renderer.zig").renderWith(
         \\<p align="center"><img src="data/icons/dev.renux.png" width="128" alt="Renux icon"></p>
         \\
         \\# Renux

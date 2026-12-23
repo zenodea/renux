@@ -10,8 +10,8 @@ import tempfile
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'rex_blocks'))
-import assets
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
+from markdown import assets
 
 
 async def test(root):

@@ -7,7 +7,7 @@ const gdk = @import("gdk");
 const glib = @import("glib");
 const gobject = @import("gobject");
 const pango = @import("pango");
-const caret = @import("md_caret.zig");
+const caret = @import("caret.zig");
 const gpa = std.heap.c_allocator;
 
 pub const Mark = struct {

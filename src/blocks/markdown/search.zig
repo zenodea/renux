@@ -4,9 +4,9 @@ const gtk = @import("gtk");
 const gdk = @import("gdk");
 const glib = @import("glib");
 const gobject = @import("gobject");
-const icons = @import("../icons/icons.zig");
-const TermView = @import("../terminal/termview.zig").TermView;
-const passages = @import("md_passages.zig");
+const icons = @import("../../icons/icons.zig");
+const TermView = @import("../../terminal/termview.zig").TermView;
+const passages = @import("passages.zig");
 const gpa = std.heap.c_allocator;
 
 pub const Search = struct {
@@ -130,7 +130,7 @@ pub const Search = struct {
         const doc = s.tv.document orelse return;
         doc.syncCaret();
         if (scroll) {
-            if (@import("md_caret.zig").point(root, hit.label, hit.start)) |box| {
+            if (@import("caret.zig").point(root, hit.label, hit.start)) |box| {
                 doc.revealLine(box);
             } else doc.scrollTo(hit.label.as(gtk.Widget));
         }
