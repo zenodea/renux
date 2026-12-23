@@ -2,6 +2,8 @@
 
 [Host plugin setup](README.md#native-blocks)
 
+The [native block](../../src/blocks/nvim/block.zig) manages the connection. `grid.zig` and `chrome.zig` interpret redraw events, `renderer.zig` paints the cells, and `images.zig` composites graphics from the terminal stream. `input.zig` handles pointer events and file drops; `scroll.zig` handles trackpad and wheel gestures. The [host adapter](../../scripts/rex_blocks/nvim/ui.py) attaches to Neovim's private socket.
+
 Run the plugin on the **Rex host** using a Python interpreter with `msgpack`. For example, from the checkout:
 
 ```sh

@@ -3,27 +3,20 @@
 const std = @import("std");
 const gtk = @import("gtk");
 const glib = @import("glib");
-const gio = @import("gio");
 const gobject = @import("gobject");
 const control = @import("../../rex/control.zig");
 const Server = @import("../../rex/server.zig").Server;
 const json = @import("../../util/json.zig");
-const termview = @import("../../terminal/termview.zig");
-const TermView = termview.TermView;
-const settings = @import("../../settings/settings.zig");
-const gdk = @import("gdk");
-const adw = @import("adw");
-const keys = @import("../../terminal/keys.zig");
+const TermView = @import("../../terminal/termview.zig").TermView;
+const input = @import("input.zig");
+const scrolling = @import("scroll.zig");
+const Event = input.Event;
 const Model = @import("grid.zig").Model;
 const Paint = @import("renderer.zig").Paint;
 const Chrome = @import("chrome.zig").Chrome;
 const gpa = std.heap.c_allocator;
 
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
-    const view = tv.server.sessionView(tv.session_id) orelse return;
-    const win = view.windowOf(tv.block_id) orelse return;
-    const block = win.findBlock(tv.block_id) orelse return;
-    if (!std.mem.eql(u8, block.flavor, Server.nvim_flavor)) return;
     const e = gpa.create(Editor) catch return;
     const area = gtk.DrawingArea.new();
     const root = area.as(gtk.Widget);
@@ -37,44 +30,14 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     // The terminal and overlay are siblings, released in unspecified order.
     _ = root.as(gobject.Object).ref();
     e.paint.init(area, &e.model, tv);
-    tv.acceptDrops(root);
-    const click = gtk.GestureClick.new();
-    click.as(gtk.GestureSingle).setButton(0);
-    _ = gtk.GestureClick.signals.pressed.connect(click, *Editor, &Editor.press, e, .{});
-    _ = gtk.GestureClick.signals.released.connect(click, *Editor, &Editor.release, e, .{});
-    root.addController(click.as(gtk.EventController));
-    const motion = gtk.EventControllerMotion.new();
-    _ = gtk.EventControllerMotion.signals.motion.connect(motion, *Editor, &Editor.motion, e, .{});
-    root.addController(motion.as(gtk.EventController));
-    const wheel = gtk.EventControllerScroll.new(.{ .vertical = true, .horizontal = true, .kinetic = true });
-    _ = gtk.EventControllerScroll.signals.scroll_begin.connect(wheel, *Editor, &Editor.beginScroll, e, .{});
-    _ = gtk.EventControllerScroll.signals.decelerate.connect(wheel, *Editor, &Editor.decelerate, e, .{});
-    _ = gtk.EventControllerScroll.signals.scroll.connect(wheel, *Editor, &Editor.scroll, e, .{});
-    root.addController(wheel.as(gtk.EventController));
+    input.attach(e);
+    scrolling.attach(e);
     _ = gtk.Widget.signals.map.connect(tv.widget(), *Editor, &Editor.mapped, e, .{});
     _ = gtk.Widget.signals.unmap.connect(tv.widget(), *Editor, &Editor.unmapped, e, .{});
     if (tv.widget().getMapped() != 0) e.schedule(1);
 }
 
 const Size = struct { cols: usize, rows: usize };
-const Event = struct {
-    button: []const u8 = "",
-    action: []const u8 = "",
-    mods: u4 = 0,
-    grid: usize = 0,
-    row: usize = 0,
-    col: usize = 0,
-    popup: ?usize = null,
-    tab: ?u32 = null,
-
-    pub fn jsonStringify(ev: Event, jw: anytype) !void {
-        if (ev.tab) |id| return jw.write(.{ "tab", id });
-        if (ev.popup) |i| return jw.write(.{ "popup", i });
-        const names = [_][]const u8{ "", "S", "C", "SC", "A", "SA", "CA", "SCA" };
-        return jw.write(.{ "mouse", ev.button, ev.action, names[ev.mods & 7], ev.grid, ev.row, ev.col });
-    }
-};
-
 pub const Editor = struct {
     term: *TermView,
     root: *gtk.Widget,
@@ -136,7 +99,7 @@ pub const Editor = struct {
 
     pub fn focusChanged(e: *Editor, active: bool) void {
         e.root.queueDraw();
-        if (active) e.wake() else e.stopCoast();
+        if (active) e.wake() else scrolling.stopCoast(e);
     }
 
     fn mapped(_: *gtk.Widget, e: *Editor) callconv(.c) void {
@@ -163,7 +126,7 @@ pub const Editor = struct {
     }
 
     fn stop(e: *Editor, switch_block: bool) void {
-        e.stopCoast();
+        scrolling.stopCoast(e);
         e.wheel = .{ 0, 0 };
         if (e.timer != 0) _ = glib.Source.remove(e.timer);
         e.timer = 0;
@@ -384,172 +347,5 @@ pub const Editor = struct {
         e.term.widget().getClipboard().setText(@ptrCast(text.items.ptr));
     }
 
-    // Use the host's cwd-confined open method. A filename is never editor input.
-    pub fn openDropped(e: *Editor, files: []const *gio.File) bool {
-        const tv = e.term;
-        const c = tv.server.control orelse return false;
-        var paths: [16][*:0]u8 = undefined;
-        if (files.len > paths.len) {
-            tv.server.notifyMessage("Drop up to 16 files at a time");
-            return false;
-        }
-        var count: usize = 0;
-        defer for (paths[0..count]) |path| glib.free(path);
-        for (files) |file| {
-            if (file.isNative() == 0) return false;
-            const path = file.getPath() orelse return false;
-            paths[count] = path;
-            count += 1;
-            if (!std.unicode.utf8ValidateSlice(std.mem.span(path))) return false;
-        }
-        for (paths[0..count]) |path| {
-            c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = "open", .args = .{ .path = std.mem.span(path) } }, control.Callback.of(Server, tv.server, opened));
-        }
-        e.wake();
-        return true;
-    }
-
-    fn opened(server: *Server, result: control.Result) void {
-        if (result == .err) server.notifyMessage(result.err.message);
-    }
-
-    fn enqueue(e: *Editor, ev: Event) void {
-        if (e.retired or !e.visible()) return;
-        // Coalesce rapid pointer samples; leave room for the matching release.
-        if (e.count != 0) {
-            const last = e.events[e.count - 1];
-            if ((std.mem.eql(u8, ev.action, "drag") and std.mem.eql(u8, last.action, "drag")) or
-                (std.mem.eql(u8, ev.button, "move") and std.mem.eql(u8, last.button, "move"))) e.count -= 1;
-        }
-        if (e.count >= e.events.len - @as(usize, @intFromBool(!std.mem.eql(u8, ev.action, "release")))) return;
-        e.events[e.count] = ev;
-        e.count += 1;
-        e.wake();
-    }
-
-    fn mouse(e: *Editor, ctl: *gtk.EventController, button: []const u8, action: []const u8) void {
-        const hit = e.paint.hit(e.x, e.y);
-        if (std.mem.eql(u8, button, "move")) {
-            if (hit.popup != null or (e.chrome.top_rows != 0 and e.y - e.paint.pad_y < e.paint.cell_h)) {
-                e.hover = null;
-                return;
-            }
-            if (e.hover) |previous| if (std.meta.eql(previous, hit)) return;
-            e.hover = hit;
-        } else e.hover = null;
-        e.enqueue(.{ .button = button, .action = action, .mods = keys.modsFromGdk(@bitCast(ctl.getCurrentEventState())), .grid = hit.grid, .row = hit.row, .col = hit.col });
-    }
-
-    fn press(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callconv(.c) void {
-        if (e.retired) return;
-        e.stopCoast();
-        _ = e.term.widget().grabFocus();
-        if (!e.term.active_pane) if (e.term.on_focus) |f| f.f(f.ctx, e.term.block_id);
-        e.x = x;
-        e.y = y;
-        if (e.chrome.top_rows != 0 and y - e.paint.pad_y < e.paint.cell_h) {
-            if (e.chrome.tabAt(@intFromFloat(@max(0, x - e.paint.pad_x) / e.paint.cell_w))) |id| e.enqueue(.{ .tab = id });
-            return;
-        }
-        if (e.paint.hit(x, y).popup) |index| return e.enqueue(.{ .popup = index });
-        e.button = switch (click.as(gtk.GestureSingle).getCurrentButton()) {
-            1 => "left",
-            2 => "middle",
-            3 => "right",
-            8 => "x1",
-            9 => "x2",
-            else => return,
-        };
-        e.mouse(click.as(gtk.EventController), e.button.?, "press");
-    }
-
-    fn release(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callconv(.c) void {
-        e.x = x;
-        e.y = y;
-        e.mouse(click.as(gtk.EventController), e.button orelse return, "release");
-        e.button = null;
-    }
-
-    fn motion(ctl: *gtk.EventControllerMotion, x: f64, y: f64, e: *Editor) callconv(.c) void {
-        e.x = x;
-        e.y = y;
-        if (e.button) |button| {
-            e.mouse(ctl.as(gtk.EventController), button, "drag");
-        } else if (e.model.mouse_on and e.model.mousemoveevent) {
-            e.mouse(ctl.as(gtk.EventController), "move", "");
-        } else e.hover = null;
-    }
-
-    fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callconv(.c) c_int {
-        e.stopCoast();
-        const base = ctl.as(gtk.EventController);
-        const mods = keys.modsFromGdk(@bitCast(base.getCurrentEventState()));
-        if (mods & keys.ctrl != 0) {
-            if (dy != 0) e.zoom(-dy);
-            return 1;
-        }
-        const hit = e.paint.hit(e.x, e.y);
-        e.coast_hit = .{ .button = "wheel", .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col };
-        e.trackpad = ctl.getUnit() == .surface;
-        for ([_]f64{ dx, dy }, 0..) |delta, axis| {
-            const cell = if (axis == 0) e.paint.cell_w else e.paint.cell_h;
-            e.sendWheel(axis, if (e.trackpad) trackpadSteps(delta, cell, settings.current.scroll_speed) else delta);
-        }
-        return 1;
-    }
-
-    fn trackpadSteps(pixels: f64, cell: f64, speed: f64) f64 {
-        return pixels * speed / @max(1, cell);
-    }
-
-    fn steps(rest: *f64, delta: f64) i32 {
-        const amount = std.math.clamp(rest.* + delta, -48, 48);
-        rest.* = amount - @trunc(amount);
-        return @intFromFloat(amount);
-    }
-
-    test "trackpad speed retains subcell motion and fast flicks" {
-        var rest: f64 = 0;
-        try std.testing.expectEqual(0, steps(&rest, trackpadSteps(4, 20, 2)));
-        try std.testing.expectEqual(1, steps(&rest, trackpadSteps(6, 20, 2)));
-        try std.testing.expectEqual(-20, steps(&rest, trackpadSteps(-200, 20, 2)));
-        try std.testing.expectEqual(48, steps(&rest, trackpadSteps(9000, 20, 5)));
-    }
-
-    fn sendWheel(e: *Editor, axis: usize, delta: f64) void {
-        const amount = steps(&e.wheel[axis], delta);
-        var event = e.coast_hit;
-        event.action = if (axis == 0) (if (amount < 0) "left" else "right") else (if (amount < 0) "up" else "down");
-        // Leave space for clicks and releases even if a remote host falls behind.
-        for (0..@min(e.events.len -| (e.count + 8), @abs(amount))) |_| e.enqueue(event);
-    }
-
-    fn stopCoast(e: *Editor) void {
-        if (e.coast_tick != 0) e.root.removeTickCallback(e.coast_tick);
-        e.coast_tick = 0;
-        e.trackpad = false;
-    }
-
-    fn beginScroll(_: *gtk.EventControllerScroll, e: *Editor) callconv(.c) void {
-        e.stopCoast();
-    }
-
-    fn decelerate(_: *gtk.EventControllerScroll, _: f64, vy: f64, e: *Editor) callconv(.c) void {
-        if (!e.trackpad or e.retired or !e.visible() or e.coast_hit.mods != 0 or adw.getEnableAnimations(e.root) == 0) return;
-        e.coast_speed = vy * settings.current.scroll_speed;
-        e.coast_us = glib.getMonotonicTime();
-        if (e.coast_tick == 0) e.coast_tick = e.root.addTickCallback(&coast, e, null);
-    }
-
-    fn coast(_: *gtk.Widget, clock: *gdk.FrameClock, data: ?*anyopaque) callconv(.c) c_int {
-        const e: *Editor = @ptrCast(@alignCast(data.?));
-        const now = clock.getFrameTime();
-        const seconds = std.math.clamp(@as(f64, @floatFromInt(now - e.coast_us)) / 1e6, 0, 0.05);
-        e.coast_us = now;
-        e.sendWheel(1, e.coast_speed * seconds / e.paint.cell_h);
-        e.coast_speed *= std.math.pow(f64, termview.coast_fade_per_second, seconds);
-        if (@abs(e.coast_speed) >= termview.coast_slowest_px_per_second) return 1;
-        e.coast_tick = 0;
-        return 0;
-    }
+    pub const openDropped = input.openDropped;
 };

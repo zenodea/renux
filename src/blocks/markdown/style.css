@@ -1,0 +1,23 @@
+.renux-document .md-review { padding: 8px 12px; color: @view_fg_color; background: transparent; border-left: 3px solid @accent_color; }
+.renux-document .md-review.editing { border: none; padding: 0; }
+.md-editor { padding-left: 10px; border-left: 3px solid @accent_color; }
+.md-review.n1, .md-review.n1 .md-editor { border-color: mix(@yellow_4,@view_fg_color,0.34); }
+.md-review.n2, .md-review.n2 .md-editor { border-color: mix(@blue_3,@view_fg_color,0.34); }
+.md-review.n3, .md-review.n3 .md-editor { border-color: mix(@pink_3,@view_fg_color,0.34); }
+.md-review.n4, .md-review.n4 .md-editor { border-color: mix(@teal_3,@view_fg_color,0.34); }
+.md-review.n5, .md-review.n5 .md-editor { border-color: mix(@purple_2,@view_fg_color,0.34); }
+.md-review.n6, .md-review.n6 .md-editor { border-color: mix(@orange_3,@view_fg_color,0.34); }
+.md-review .md-note { padding: 4px; }
+.md-review .md-reply { padding: 3px 0 3px 9px; border-left: 2px solid alpha(@accent_color, 0.6); }
+.md-editor textview, .md-editor textview text, .md-editor scrolledwindow { background: transparent; border: none; box-shadow: none; outline: none; }
+.md-editor textview { padding: 6px 0; }
+.md-review button { min-width: 0; min-height: 26px; padding: 2px 9px; }
+.md-review .md-note button { font-size: 0.91em; }
+button.md-pin { min-width: 0; min-height: 0; padding: 0; margin: 0; border: none; border-radius: 100%; font-size: 0.75em; font-weight: 700; }
+.md-review button.n1, button.md-pin.n1 { color: mix(@yellow_4,@view_fg_color,0.34); background: alpha(@yellow_4,0.12); }
+.md-review button.n2, button.md-pin.n2 { color: mix(@blue_3,@view_fg_color,0.34); background: alpha(@blue_3,0.12); }
+.md-review button.n3, button.md-pin.n3 { color: mix(@pink_3,@view_fg_color,0.34); background: alpha(@pink_3,0.12); }
+.md-review button.n4, button.md-pin.n4 { color: mix(@teal_3,@view_fg_color,0.34); background: alpha(@teal_3,0.12); }
+.md-review button.n5, button.md-pin.n5 { color: mix(@purple_2,@view_fg_color,0.34); background: alpha(@purple_2,0.12); }
+.md-review button.n6, button.md-pin.n6 { color: mix(@orange_3,@view_fg_color,0.34); background: alpha(@orange_3,0.12); }
+.renux-document .md-selection { padding: 4px; border-radius: 12px; box-shadow: 0 3px 12px alpha(black,0.21); }

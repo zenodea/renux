@@ -1853,58 +1853,7 @@ pub const TermView = struct {
         if (keyval == 0xff1b) setKeyMode("");
     }
 
-    // Only the TUI receives Kitty transfers. Composite its image layer, never its text.
-    pub fn editorImages(v: *TermView, cr: *cairo.Context, above: bool) void {
-        const t = v.term() orelse return;
-        if (!above) {
-            t.refreshImages();
-            const revision = if (t.images.items.len == 0) 0 else t.image_revision;
-            if (v.editor.?.paint.placements != revision) {
-                v.editor.?.paint.placements = revision;
-                v.editor.?.paint.dirty = true;
-                v.pruneTextures(t);
-            }
-        }
-        if (t.images.items.len == 0) return;
-        const p = &v.editor.?.paint;
-        const sn = gtk.Snapshot.new();
-        drawImages(v, sn, t, above, 0);
-        const node = sn.freeToNode() orelse return;
-        defer node.unref();
-        cr.save();
-        defer cr.restore();
-        cr.translate(0, @as(f64, @floatFromInt(p.top_rows)) * p.cell_h);
-        cr.scale(p.cell_w / t.image_cell[0], p.cell_h / t.image_cell[1]);
-        node.draw(cr);
-    }
-
-    // Virtual placements are one strip per row. Record them on the owning grid
-    // after its background so they move and clip with text, including in floats.
-    pub fn editorStrip(v: *TermView, cr: *cairo.Context, row: i32, col: i32, end: i32, origin: i32) void {
-        const t = v.term() orelse return;
-        const p = &v.editor.?.paint;
-        for (t.images.items) |im| {
-            if (!im.virtual or im.row != row or im.col < col or im.col >= end or im.sw == 0 or im.sh == 0 or im.width == 0 or im.height == 0) continue;
-            const entry = v.textureFor(t, im) orelse continue;
-            const surface = entry.surface() orelse continue;
-            const x = @as(f64, @floatFromInt(im.col - origin)) * p.cell_w + @as(f64, @floatFromInt(im.off_x)) * p.cell_w / t.image_cell[0];
-            const y = @round(@as(f64, @floatFromInt(im.off_y)) * p.cell_h / t.image_cell[1]);
-            const w = @as(f64, @floatFromInt(im.width)) * p.cell_w / t.image_cell[0];
-            const h = @round(@as(f64, @floatFromInt(im.height)) * p.cell_h / t.image_cell[1]);
-            if (h < 1) continue;
-            cr.save();
-            defer cr.restore();
-            cr.rectangle(x, y, @min(w, @as(f64, @floatFromInt(end - origin)) * p.cell_w - x), h);
-            cr.clip();
-            cr.translate(x, y);
-            cr.scale(w / @as(f64, @floatFromInt(im.sw)), h / @as(f64, @floatFromInt(im.sh)));
-            cr.setSourceSurface(surface, -@as(f64, @floatFromInt(im.sx)), -@as(f64, @floatFromInt(im.sy)));
-            cr.getSource().setExtend(.pad);
-            cr.paint();
-        }
-    }
-
-    fn textureFor(v: *TermView, t: *term_mod.Term, im: term_mod.Image) ?*TextureEntry {
+    pub fn textureFor(v: *TermView, t: *term_mod.Term, im: term_mod.Image) ?*TextureEntry {
         const key = imageKey(im);
         for (v.textures.items) |*e| if (e.key == key) return e;
         const px = t.imagePixels(im.id) orelse return null;
@@ -1917,7 +1866,7 @@ pub const TermView = struct {
         return &v.textures.items[v.textures.items.len - 1];
     }
 
-    fn pruneTextures(v: *TermView, t: *term_mod.Term) void {
+    pub fn pruneTextures(v: *TermView, t: *term_mod.Term) void {
         var i: usize = 0;
         while (i < v.textures.items.len) {
             const e = v.textures.items[i];
@@ -3383,13 +3332,12 @@ fn rgba(color: u32, alpha: f64) gdk.RGBA {
 
 /// Draws the images on one side of the text: under it, or over it. Each image's texture is
 /// made once per image and generation, which changes when a program sends new pixels.
-fn drawImages(v: *TermView, sn: *gtk.Snapshot, t: *term_mod.Term, above: bool, frac: f64) void {
+pub fn drawImages(v: *TermView, sn: *gtk.Snapshot, t: *term_mod.Term, above: bool, frac: f64, raw: bool) void {
     for (t.images.items, 0..) |im, i| {
         if (im.above_text != above or im.sw == 0 or im.sh == 0 or im.width == 0 or im.height == 0) continue;
-        const editor = if (v.editor) |e| e.visible() else false;
-        if (editor and im.virtual) continue;
+        if (raw and im.virtual) continue;
         const tex = (v.textureFor(t, im) orelse continue).texture;
-        const rides = !editor and i < v.glide.images.items.len and v.glide.images.items[i].rides;
+        const rides = !raw and i < v.glide.images.items.len and v.glide.images.items[i].rides;
         if (rides) {
             const band = v.glide.band;
             const top = pixelY(v, pad_y + @as(f64, @floatFromInt(band.top)) * v.cell_h);
@@ -3405,8 +3353,8 @@ fn drawImages(v: *TermView, sn: *gtk.Snapshot, t: *term_mod.Term, above: bool, f
         // An image placed with placeholder characters comes as one strip per row of text. Each
         // strip's edges are moved onto the screen's pixels, so two strips share an edge exactly
         // and nothing shows through between them.
-        const left = (if (editor) 0 else pad_x) + @as(f64, @floatFromInt(im.col)) * (if (editor) t.image_cell[0] else v.cell_w) + @as(f64, @floatFromInt(im.off_x));
-        const top = (if (editor) 0 else pad_y) + frac + @as(f64, @floatFromInt(im.row)) * (if (editor) t.image_cell[1] else v.cell_h) + @as(f64, @floatFromInt(im.off_y));
+        const left = (if (raw) 0 else pad_x) + @as(f64, @floatFromInt(im.col)) * (if (raw) t.image_cell[0] else v.cell_w) + @as(f64, @floatFromInt(im.off_x));
+        const top = (if (raw) 0 else pad_y) + frac + @as(f64, @floatFromInt(im.row)) * (if (raw) t.image_cell[1] else v.cell_h) + @as(f64, @floatFromInt(im.off_y));
         const x = pixelX(v, left);
         const y = pixelY(v, top);
         const dw = pixelX(v, left + @as(f64, @floatFromInt(im.width))) - x;
@@ -3431,7 +3379,7 @@ const TextureEntry = struct {
     texture: *gdk.Texture,
     cached: ?*cairo.Surface = null,
 
-    fn surface(e: *TextureEntry) ?*cairo.Surface {
+    pub fn surface(e: *TextureEntry) ?*cairo.Surface {
         if (e.cached) |s| return s;
         const s = cairo.Surface.imageCreate(.argb32, e.texture.getWidth(), e.texture.getHeight());
         const bytes = s.imageGetData() orelse {
@@ -4511,7 +4459,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
             grid.background = own.freeToNode();
             v.glide.draw(sn, grid, at, .background);
             own = gtk.Snapshot.new();
-            drawImages(v, sn, t, false, frac);
+            drawImages(v, sn, t, false, frac, false);
             break;
         };
         drawGridText(v, own, f, f_font, frac, h);
@@ -4522,10 +4470,10 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
     } else {
         v.stopGlide();
         drawBackgrounds(v, sn, f, pad_y + frac, 0, f.rows, h, cache);
-        drawImages(v, sn, t, false, frac);
+        drawImages(v, sn, t, false, frac, false);
         drawGridText(v, sn, f, f_font, frac, h);
     }
-    drawImages(v, sn, t, true, frac);
+    drawImages(v, sn, t, true, frac, false);
     if (v.link_armed) v.drawArmedLink(sn, t, frac);
     if (v.copy_mode) |s| {
         const p = s.mode.cursor;

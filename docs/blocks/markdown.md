@@ -18,7 +18,7 @@ The plugin advertises a standard terminal UI: use `j`/`k`, arrows, Space/`b`, `g
 
 ## How the reader fits into Rex
 
-`src/ui/workspace.zig` builds a terminal pane as usual. `src/blocks/markdown/block.zig` checks the block's flavor, `dev.renux.markdown.document`, and requests the Markdown source via `block.method`. The terminal stays available until the first valid document arrives. The reader checks the revision every 500 ms rather than parsing terminal output. `sections.zig` and `renderer.zig` turn the source into GTK widgets. Cursor movement, selection and jump labels use the displayed text and line layout on the client; none of those keystrokes require a round trip to the host.
+`src/ui/workspace.zig` builds a terminal pane as usual. `src/blocks/blocks.zig` selects the renderer for `dev.renux.markdown.document`. `src/blocks/markdown/block.zig` requests the Markdown source via `block.method`. The terminal stays available until the first valid document arrives. The reader checks the revision every 500 ms rather than parsing terminal output. `sections.zig` and `renderer.zig` turn the source into GTK widgets. Cursor movement, selection and jump labels use the displayed text and line layout on the client; none of those keystrokes require a round trip to the host.
 
 The Renux-specific API is the replaceable part: document and navigation requests in `block.zig`, asset requests in `media.zig`, and shared threads in `review.zig`. If a different Rex document API becomes available, compare its file, revision and thread semantics before changing these calls. Keep private drafts local and preserve the terminal fallback for other clients.
 

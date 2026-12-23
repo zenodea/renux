@@ -7,7 +7,6 @@ const glib = @import("glib");
 const adw = @import("adw");
 const control = @import("../../rex/control.zig");
 const json = @import("../../util/json.zig");
-const Server = @import("../../rex/server.zig").Server;
 const TermView = @import("../../terminal/termview.zig").TermView;
 const keys = @import("../../terminal/keys.zig");
 const markdown = @import("sections.zig");
@@ -21,10 +20,6 @@ pub var theme_generation: usize = 0;
 const gpa = std.heap.c_allocator;
 
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
-    const view = tv.server.sessionView(tv.session_id) orelse return;
-    const window = view.windowOf(tv.block_id) orelse return;
-    const block = window.findBlock(tv.block_id) orelse return;
-    if (!std.mem.eql(u8, block.flavor, Server.markdown_flavor)) return;
     const d = gpa.create(Document) catch return;
     const box = gtk.Box.new(.vertical, 0);
     const path = gtk.Entry.new();

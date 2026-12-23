@@ -1205,10 +1205,7 @@ pub const Workspace = struct {
         // The pane's own find bar floats over its terminal's top right corner.
         const body = gtk.Overlay.new();
         body.setChild(tv.widget());
-        if (ws.preview_of == null) {
-            @import("../blocks/markdown/block.zig").attach(body, tv);
-            @import("../blocks/nvim/block.zig").attach(body, tv);
-        }
+        if (ws.preview_of == null) @import("../blocks/blocks.zig").attach(body, tv);
         // A terminal search would target the hidden screen, and even the
         // closed revealer would intercept clicks on the document's path.
         const find = if (tv.document == null) @import("findbar.zig").FindBar.create(tv) else null;

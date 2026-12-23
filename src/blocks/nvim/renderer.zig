@@ -11,6 +11,7 @@ const cairo = @import("cairo");
 const pango = @import("pango");
 const pangocairo = @import("pangocairo");
 const grid = @import("grid.zig");
+const images = @import("images.zig");
 const termview = @import("../../terminal/termview.zig");
 const boxdraw = @import("../../terminal/boxdraw.zig");
 const settings = @import("../../settings/settings.zig");
@@ -530,9 +531,9 @@ pub const Paint = struct {
         cr.translate(p.pad_x, p.pad_y);
         cr.rectangle(0, 0, width, height);
         cr.clip();
-        p.term.editorImages(cr, false);
+        images.draw(p, cr, false);
         p.drawGrids(cr, width, height);
-        p.term.editorImages(cr, true);
+        images.draw(p, cr, true);
         if (p.menu(width, height)) |m| p.drawMenu(cr, m);
     }
 
@@ -655,7 +656,7 @@ pub const Paint = struct {
             if (has_image and std.mem.startsWith(u8, text, "\u{10eeee}")) {
                 const first = a;
                 while (a < cells.len and std.mem.startsWith(u8, cells[a].text(), "\u{10eeee}")) a += 1;
-                p.term.editorStrip(cr, g.row + @as(i32, @intCast(row)), g.col + @as(i32, @intCast(first)), g.col + @as(i32, @intCast(a)), g.col);
+                images.strip(p, cr, g.row + @as(i32, @intCast(row)), g.col + @as(i32, @intCast(first)), g.col + @as(i32, @intCast(a)), g.col);
                 continue;
             }
             if (text.len == 0 or std.mem.eql(u8, text, " ")) {
