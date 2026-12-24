@@ -5,6 +5,7 @@ Choose **Browser** in a local Renux window or split. Renux provides the address 
 | Action | Shortcut |
 | --- | --- |
 | Focus the address bar | Ctrl+L, Ctrl+K or Alt+D |
+| Move between the page, address or find field, downloads and Agent | F6 or Shift+F6 |
 | Open a tab | Ctrl+T |
 | Next or previous tab | Ctrl+Tab or Ctrl+Shift+Tab, Ctrl+Page Down or Ctrl+Page Up |
 | Select a tab | Ctrl+1 through Ctrl+8, Ctrl+9 for the last one |
@@ -20,9 +21,13 @@ Choose **Browser** in a local Renux window or split. Renux provides the address 
 | Toggle docked Chromium Developer Tools | F12, Ctrl+Shift+I or Ctrl+Shift+J |
 | Switch between the native view and Kitty graphics | Ctrl+Shift+U |
 
-Rex key bindings still take priority. Full screen (F11), new windows (Ctrl+N and Ctrl+Shift+N), the element picker (Ctrl+Shift+C) and reopening a closed tab (Ctrl+Shift+T) are blocked. Use tabs rather than separate popup windows. If you close the last tab, click the reload button or press `Ctrl+R` to start a new session in the same pane.
+Rex key bindings still take priority. Full screen (F11), new windows (Ctrl+N and Ctrl+Shift+N), the element picker (Ctrl+Shift+C) and reopening a closed tab (Ctrl+Shift+T) are blocked. If you close the last tab, click the reload button or press `Ctrl+R` to start a new session in the same pane.
 
-Use `Ctrl+C` and `Ctrl+V` for plain text up to 1 MiB. Only these shortcuts connect to the desktop clipboard. **Avoid Cut in Chromium's menus**: it can delete text without copying it to the desktop. Menu Copy does not update the desktop clipboard either. Renux blocks the Cut shortcuts. Copy and verify the paste before deleting the original.
+Use `Ctrl+C` and `Ctrl+V` for plain text up to 1 MiB. Only the clipboard shortcuts above connect to the desktop. Renux blocks Cut shortcuts in the page and cancels Chromium's menu Cut on web pages where the extension can run. This does not cover Chromium's own UI, restricted pages or custom site commands. Copy and verify the paste before deleting the original.
+
+`Tab` stays inside the website. Use `F6` to reach Renux controls and `Escape` to dismiss the Agent panel. The panel follows the system's reduced-motion setting. GTK exposes these controls and page loading status to accessibility tools, not the website's own accessibility tree. For full screen-reader access to the website, open it in a desktop browser.
+
+A popup Chromium allows can open as a tab in the pane. Sign-in pages can communicate with the opening tab and close themselves, but not every provider supports embedded windows. For unsupported flows, start the sign-in in a desktop browser.
 
 Desktop handoff opens the complete HTTP(S) address, including its query and fragment, **not** the page's cookies, fields or history. `Ctrl+Shift+Enter` also accepts a newly typed address or `?` search. Neither shortcut changes your desktop defaults. The embedded browser does not use remote debugging.
 
@@ -30,7 +35,13 @@ Desktop handoff opens the complete HTTP(S) address, including its query and frag
 
 Tabs in a pane share one temporary Chromium profile. Changing the layout or switching Rex windows keeps the session alive. A separate pane or local client starts a different session. Renux doesn't open, copy or modify your desktop Chromium profile. It starts Chromium with its normal sandbox and without remote debugging.
 
-**Closing the block or quitting Renux ends the browser session.** Save work before closing: removing a pane can bypass a site's unsaved-changes prompt. Files left in the temporary home disappear with it. If that cleanup is cut short, the next browser pane you open removes what was left behind. This is not private browsing or protection from other programs running as your user.
+**Closing the block or quitting Renux ends the browser session.** Renux asks before closing an edited browser tab. Local pane, workspace tab and window closes also check background tabs and pending downloads. The extension reports that input happened, never the field values. It cannot tell if a site already saved your changes. Direct Rex closes, crashes, navigation and pages that block the extension can bypass this warning. Save work before leaving.
+
+After a crash, `Ctrl+R` starts a fresh session. When available, the last web address is selected for you. Press Enter to visit it again. Renux doesn't replay requests, recover form contents or restore sign-ins. Files left in the temporary home disappear with it. If cleanup is cut short, the next browser pane removes what was left behind. This is not private browsing or protection from other programs running as your user.
+
+## Uploads
+
+Use the native view with Agent set to **Private**. Activate the website's file button locally. The chooser starts in the temporary home. Type `/` to enter an absolute path, or press Escape to cancel. Enlarge the pane if the page area is smaller than 400 × 300. The chooser does not stream to Kitty or accept remote file selections. Once you return to the page, the site can display the filename or the file itself to attached clients.
 
 ## Downloads
 
@@ -46,7 +57,7 @@ A bar above the page shows the download and how much has arrived. When it is com
 
 The active tab streams automatically to the Rex block, even while Renux shows the native view. **Attached clients with Kitty graphics can see the page, and clients with terminal input can control it.** This includes remote clients connected to the same Rex server. Network connectivity alone does not grant Rex access. The Chromium owner must stay running on the Rex host with a local Unix-socket connection.
 
-`Ctrl+Shift+U` switches only your local display. It does not interrupt other clients, restart Chromium or change the Agent mode. The stream follows tab switches and pauses while DevTools is open. `Ctrl+Q` also returns from the local Kitty view. Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`.
+`Ctrl+Shift+U` switches only your local display. It does not interrupt other clients, restart Chromium or change the Agent mode. The stream follows tab switches and pauses while DevTools or the file chooser is open. `Ctrl+Q` also returns from the local Kitty view. Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`.
 
 ## Agent access
 
@@ -64,7 +75,7 @@ The bundled extension and local native messaging host manage tab and document ac
 
 ## Build and check
 
-Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Keep `bin/renux` and `lib/renux/browser-v6/` in the same prefix.
+Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Install `gtk4-x11`, `xkbcommon-x11` and `x11-xcb` development files before building for live X11 keyboard layouts. See the [Nix and Arch instructions](../../README.md#optional-browser-pane-linux). Keep `bin/renux` and `lib/renux/browser-v7/` in the same prefix.
 
 ```sh
 pkg-config --modversion wlroots-0.20
@@ -73,4 +84,11 @@ python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
 
-The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It tests tabs, clipboard, layout changes, Agent permissions and visual actions, diagnostics, DevTools, Kitty, restart and profile cleanup. Both desktop launches go to test handlers. Set `RENUX_TEST_TERMINAL_CLIENT` to the absolute path of a Renux build without Chromium to also check that a second client joining later sees the live page without a local view switch. This does not verify physical Wayland setups, upload dialogs, downloads, complex popup workflows or recovery of unsaved state after a crash.
+The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, local file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, close warnings, crash restart and profile cleanup. Both desktop launches go to test handlers.
+
+- Set `RENUX_TEST_X11_KEYMAP=1` with `setxkbmap` installed to switch layouts during the test. This is not an IME test.
+- Set `RENUX_TEST_TERMINAL_CLIENT` to the absolute path of a build without Chromium to test a second client joining mid-session.
+- Append `--scale` to the GUI command for a separate test on two nested Sway outputs. It checks the toolbar at 100%, 125%, 150%, 167% and 200%. Install `sway` and `swaymsg` first.
+- Append `--soak 7200` instead for at least two hours with two panes and two HTTP clients. It measures idle CPU, resident memory and time from a scroll to changed pixels, then checks reconnects and cleanup. Memory totals include shared pages more than once.
+
+These are isolated software-rendering tests, not physical monitor, real sign-in or tailnet verification.
