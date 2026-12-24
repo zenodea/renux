@@ -17,8 +17,12 @@
         in if found == null then throw "flake.nix can't find .version in build.zig.zon" else builtins.head found;
     in {
       packages = forLinux (system:
-        let pkgs = nixpkgs.legacyPackages.${system}; in rec {
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          python = pkgs.python3.withPackages (p: [ p.msgpack ]);
+        in rec {
           default = renux;
+          renux-browser = renux; # Compatibility with the old opt-in package name.
           renux = pkgs.stdenv.mkDerivation {
             pname = "renux";
             inherit version;
@@ -29,9 +33,22 @@
               ln -s ${ghostty} third_party/ghostty
             '';
             nativeBuildInputs = with pkgs; [ zig_0_17 pkg-config wrapGAppsHook4 ];
-            buildInputs = with pkgs; [ gtk4 libadwaita librsvg poppler md4c tree-sitter libepoxy fontconfig glib-networking ];
+            buildInputs = with pkgs; [
+              gtk4 libadwaita librsvg poppler md4c tree-sitter libepoxy fontconfig glib-networking
+              wlroots_0_20 wayland wayland-protocols libxkbcommon libx11 glib libdrm pixman libjpeg libpng python
+            ];
+            preFixup = ''
+              # Rex can reuse the same interpreter through the system or profile symlink after upgrades.
+              ln -s ${python}/bin/python3 "$out/share/renux/rex_blocks/python3"
+              gappsWrapperArgs+=(--prefix PATH : "${python}/bin" --suffix PATH : "${pkgs.chromium}/bin")
+            '';
             # Ghostty's package set also provides gobject; build.zig.zon must keep Ghostty's URL and hash.
-            zigBuildFlags = [ "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}" "-Doptimize=ReleaseFast" ];
+            zigBuildFlags = [
+              "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}"
+              # wlroots includes protocol headers, but wayland-protocols.pc has no Cflags.
+              "--search-prefix" "${pkgs.wayland-protocols}"
+              "-Doptimize=ReleaseFast"
+            ];
             meta = {
               description = "Native Linux client for Rex";
               homepage = "https://github.com/zenodea/renux";
@@ -40,17 +57,6 @@
               mainProgram = "renux";
             };
           };
-          renux-browser = renux.overrideAttrs (old: {
-            pname = "renux-browser";
-            zigBuildFlags = old.zigBuildFlags ++ [ "-Dchromium=true" ];
-            buildInputs = old.buildInputs ++ (with pkgs; [
-              wlroots_0_20 wayland libxkbcommon libx11 glib libdrm pixman libjpeg libpng python3
-            ]);
-            # Chromium starts native.py directly. Nix patches its shebang using python3 above.
-            preFixup = ''
-              gappsWrapperArgs+=(--suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.chromium pkgs.python3 ]}")
-            '';
-          });
         });
       # The unit tests, apart from the package so that installing Renux never waits for them.
       checks = forLinux (system:

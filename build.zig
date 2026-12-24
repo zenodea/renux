@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     // The version, from build.zig.zon, and whether the development hooks are built in:
     // `-Ddev` adds the test script, screenshots and the frame log, which releases leave out.
     const dev = b.option(bool, "dev", "Build in the development hooks (RENUX_SCRIPT, RENUX_SHOT, RENUX_PERF)") orelse false;
-    const chromium = b.option(bool, "chromium", "Build the local Chromium pane (Linux only, requires wlroots 0.20)") orelse false;
+    const chromium = b.option(bool, "chromium", "Build the local Browser pane (default on Linux, requires wlroots 0.20)") orelse (target.result.os.tag == .linux);
     if (chromium and target.result.os.tag != .linux) std.process.fatal("-Dchromium=true only works on Linux; leave it out to build for {t}", .{target.result.os.tag});
     const options = b.addOptions();
     options.addOption(bool, "chromium", chromium);
@@ -94,15 +94,18 @@ pub fn build(b: *std.Build) void {
                 .files = &.{ "pane.c", "input.c", "clipboard.c", "surface.c" },
                 .flags = &.{ "-std=gnu17", "-DWLR_USE_UNSTABLE" },
             });
-            pane.linkSystemLibrary("wlroots-0.20", .{ .use_pkg_config = .force });
-            for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" }) |lib|
-                pane.linkSystemLibrary(lib, .{});
+            const libs = [_][]const u8{ "wlroots-0.20", "gtk4", "gio-unix-2.0", "wayland-server", "wayland-protocols", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" };
+            const check = b.addSystemCommand(&.{ "pkg-config", "--print-errors", "--exists" });
+            check.setName("check Browser dependencies (use -Dchromium=false to build without Browser)");
+            check.addArgs(&libs);
+            for (libs) |lib| pane.linkSystemLibrary(lib, .{});
             if (b.runFallible(&.{ "pkg-config", "--exists", "gtk4-x11", "xkbcommon-x11", "x11-xcb" }, .{}) == .success) {
                 pane.addCMacro("RENUX_X11_KEYMAP", "1");
                 pane.linkSystemLibrary("xkbcommon-x11", .{ .use_pkg_config = .force });
                 pane.linkSystemLibrary("x11-xcb", .{ .use_pkg_config = .force });
             }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
+            so.step.dependOn(&check.step);
             const dir = "lib/renux/browser-v7/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
