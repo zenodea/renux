@@ -71,7 +71,7 @@ fn sendWheel(e: *Editor, axis: usize, delta: f64) void {
     var event = e.coast_hit;
     event.action = if (axis == 0) (if (amount < 0) "left" else "right") else (if (amount < 0) "up" else "down");
     // Leave space for clicks and releases even if a remote host falls behind.
-    for (0..@min(e.events.len -| (e.count + 8), @abs(amount))) |_| input.enqueue(e, event);
+    for (0..@min(e.queue.events.len -| (e.queue.count + 8), @abs(amount))) |_| input.enqueue(e, event);
 }
 
 pub fn stopCoast(e: *Editor) void {

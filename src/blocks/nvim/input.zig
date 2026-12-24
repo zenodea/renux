@@ -89,6 +89,8 @@ pub const Event = struct {
     col: usize = 0,
     popup: ?usize = null,
     tab: ?u32 = null,
+    // Local only: PTY keys to send once the host accepts this event.
+    keys_after: usize = 0,
 
     pub fn jsonStringify(ev: Event, jw: anytype) !void {
         if (ev.tab) |id| return jw.write(.{ "tab", id });
@@ -98,14 +100,93 @@ pub const Event = struct {
     }
 };
 
-// nvim_input_mouse shares one position across pending events. Let Neovim
-// process a press before a fast drag overwrites its anchor.
-pub fn batch(events: []const Event) []const Event {
-    for (events, 0..) |ev, i| {
-        const first = events[0];
-        if (ev.grid != first.grid or ev.row != first.row or ev.col != first.col) return events[0..i];
+// Keep the submitted prefix until its reply. A key can arrive both while a
+// click waits for the next poll and while that poll is on its way to Rex.
+pub const Queue = struct {
+    events: [64]Event = undefined,
+    count: usize = 0,
+    sent: usize = 0,
+    held: std.ArrayList(keys.Key) = .empty,
+
+    pub fn reset(q: *Queue) void {
+        q.held.clearAndFree(gpa);
+        q.count = 0;
+        q.sent = 0;
     }
-    return events;
+
+    fn push(q: *Queue, ev: Event) void {
+        // Coalesce only unsent samples with no intervening key. Reserve a release.
+        if (q.count > q.sent) {
+            const last = q.events[q.count - 1];
+            const drag = std.mem.eql(u8, ev.action, "drag") and std.mem.eql(u8, last.action, "drag");
+            const move = std.mem.eql(u8, ev.button, "move") and std.mem.eql(u8, last.button, "move");
+            if (last.keys_after == 0 and (drag or move)) q.count -= 1;
+        }
+        if (q.count >= q.events.len - @as(usize, @intFromBool(!std.mem.eql(u8, ev.action, "release")))) return;
+        q.events[q.count] = ev;
+        q.count += 1;
+    }
+
+    pub fn hold(q: *Queue, key: keys.Key) !bool {
+        if (q.count == 0) return false;
+        try q.held.append(gpa, key);
+        q.events[q.count - 1].keys_after += 1;
+        return true;
+    }
+
+    pub fn batch(q: *Queue) []const Event {
+        // nvim_input_mouse shares one position across pending events. Let Neovim
+        // process a press before a fast drag overwrites its anchor.
+        for (q.events[0..q.count]) |ev| {
+            const first = q.events[0];
+            if (ev.grid != first.grid or ev.row != first.row or ev.col != first.col) break;
+            q.sent += 1;
+            if (ev.keys_after != 0) break;
+        }
+        return q.events[0..q.sent];
+    }
+
+    pub fn ready(q: *Queue) []const keys.Key {
+        if (q.sent == 0) return &.{};
+        return q.held.items[0..q.events[q.sent - 1].keys_after];
+    }
+
+    pub fn finish(q: *Queue) void {
+        if (q.sent == 0) return;
+        const n = q.ready().len;
+        if (n != 0) q.held.replaceRangeAssumeCapacity(0, n, &.{});
+        std.mem.copyForwards(Event, &q.events, q.events[q.sent..q.count]);
+        q.count -= q.sent;
+        q.sent = 0;
+    }
+};
+
+test "only keys following a confirmed pointer batch reach the PTY" {
+    var q: Queue = .{};
+    defer q.reset();
+    const x = keys.forChar('x', 0);
+    var up = x;
+    up.action = .release;
+    try std.testing.expect(q.batch().len == 0);
+    try std.testing.expect(!try q.hold(x)); // An ordinary redraw doesn't block typing.
+    q.push(.{ .action = "press" });
+    q.push(.{ .action = "drag", .row = 1 });
+    try std.testing.expect(try q.hold(x));
+    try std.testing.expect(q.ready().len == 0);
+    q.finish();
+    try std.testing.expect(q.batch().len == 1);
+    try std.testing.expect(q.ready().len == 0); // Only the press was sent.
+    q.finish();
+    q.push(.{ .action = "drag", .row = 1 });
+    try std.testing.expect(q.batch().len == 1); // Don't merge across the key.
+    try std.testing.expect(try q.hold(up));
+    try std.testing.expect(q.ready().len == 1 and q.ready()[0].action == .press);
+    q.finish();
+    try std.testing.expect(q.batch().len == 1);
+    try std.testing.expect(try q.hold(x)); // The last drag is already in flight.
+    try std.testing.expect(q.ready().len == 2 and q.ready()[0].action == .release and q.ready()[1].action == .press);
+    q.reset(); // A failed poll must not replay keys after reconnect.
+    try std.testing.expect(q.ready().len == 0 and !try q.hold(x));
 }
 
 pub fn typing(e: *Editor) void {
@@ -159,15 +240,7 @@ fn opened(server: *Server, result: control.Result) void {
 
 pub fn enqueue(e: *Editor, ev: Event) void {
     if (e.retired or !e.visible() or e.seq == 0 or e.replacement != null) return;
-    // Coalesce rapid pointer samples; leave room for the matching release.
-    if (e.count != 0) {
-        const last = e.events[e.count - 1];
-        if ((std.mem.eql(u8, ev.action, "drag") and std.mem.eql(u8, last.action, "drag")) or
-            (std.mem.eql(u8, ev.button, "move") and std.mem.eql(u8, last.button, "move"))) e.count -= 1;
-    }
-    if (e.count >= e.events.len - @as(usize, @intFromBool(!std.mem.eql(u8, ev.action, "release")))) return;
-    e.events[e.count] = ev;
-    e.count += 1;
+    e.queue.push(ev);
     e.wake();
 }
 

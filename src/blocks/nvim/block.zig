@@ -70,8 +70,7 @@ pub const Editor = struct {
     urgent: bool = false,
     failures: u8 = 0,
     timeouts: u8 = 0,
-    events: [64]Event = undefined,
-    count: usize = 0,
+    queue: input.Queue = .{},
     button: ?[]const u8 = null,
     hover: ?@import("renderer.zig").Hit = null,
     x: f64 = 0,
@@ -149,11 +148,17 @@ pub const Editor = struct {
         }
     }
 
+    fn cancelQueued(e: *Editor) void {
+        const skipped = e.queue.held.items.len != 0;
+        e.queue.reset();
+        if (skipped and !e.retired) e.term.server.notifyMessage("Nvim didn't confirm the pointer input. Skipped the following keys to avoid editing the wrong text.");
+    }
+
     fn resetInput(e: *Editor) void {
         scrolling.stopCoast(e);
         e.root.setCursor(null);
         e.wheel = .{ 0, 0 };
-        e.count = 0;
+        e.cancelQueued();
         e.button = null;
         e.hover = null;
         e.paint.selection = null;
@@ -233,17 +238,20 @@ pub const Editor = struct {
     fn fetch(e: *Editor) void {
         e.urgent = false;
         const c = e.term.server.control orelse {
+            e.cancelQueued();
             if (e.seq == 0 and e.visible()) e.stop(false);
             e.failures = 0;
             return e.schedule(500);
         };
         const w = e.term.widget();
-        if (w.getWidth() <= 0 or w.getHeight() <= 0) return e.schedule(100);
+        if (w.getWidth() <= 0 or w.getHeight() <= 0 or e.term.copy_mode != null) {
+            e.cancelQueued();
+            return e.schedule(if (e.term.copy_mode != null) 200 else 100);
+        }
         // An oversized guifont or scale can temporarily fit no cells. Keep
         // polling so the command that resets it can reach the renderer.
         const fit = e.size(w.getWidth(), w.getHeight());
-        if (e.term.copy_mode != null) return e.schedule(200);
-        const events = input.batch(e.events[0..e.count]);
+        const events = e.queue.batch();
         e.pending = true;
         e.requested = true;
         const mode: []const u8 = if (e.enable) "graphical" else "auto";
@@ -257,8 +265,6 @@ pub const Editor = struct {
         } else {
             e.sendPoll(c, .{ .client = &e.client, .seq = e.seq, .cols = cols, .rows = rows, .composed_rows = fit.composed_rows, .events = events, .mode = mode });
         }
-        if (e.count > events.len) std.mem.copyForwards(Event, &e.events, e.events[events.len..e.count]);
-        e.count -|= events.len;
     }
 
     fn sendPoll(e: *Editor, c: *control.Control, args: anytype) void {
@@ -348,6 +354,7 @@ pub const Editor = struct {
             // start: the late reply is lost, and it may have held part of a redraw.
             if (e.visible() and e.timeouts < max_timeouts and std.mem.eql(u8, result.err.code, "timeout")) {
                 e.timeouts += 1;
+                e.cancelQueued();
                 e.seq = 0;
                 return e.schedule(500);
             }
@@ -428,8 +435,12 @@ pub const Editor = struct {
                 } else |_| {}
             }
         }
+        // The host accepted this batch against the same attachment. Send the
+        // already translated keys to this pane, not through current bindings.
+        for (e.queue.ready()) |key| e.term.server.sendKey(e.term.session_id, e.term.block_id, key);
+        e.queue.finish();
         // Drain a frame split across replies without waiting a full frame between chunks.
-        e.poll_ms = nextPoll(e.poll_ms, e.term.active_pane, changed, partial or e.urgent or e.count != 0);
+        e.poll_ms = nextPoll(e.poll_ms, e.term.active_pane, changed, partial or e.urgent or e.queue.count != 0);
         e.schedule(e.poll_ms);
     }
 

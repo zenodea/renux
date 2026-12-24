@@ -159,6 +159,19 @@ end})
             x.sync()
             wait('resize', lambda: gui()['width'] != ui['width'])
 
+            # Send the click and Normal-mode deletion in one XTest burst. Keys
+            # travel over the PTY; the click waits for the next graphical poll.
+            fake_input(x, X.MotionNotify, x=540, y=178)
+            fake_input(x, X.ButtonPress, 1)
+            fake_input(x, X.ButtonRelease, 1)
+            key('x')
+            wait('click and deletion', lambda: query('line(".") == 7 && (getline(1) != "hifirst" || getline(7) != "click here")'))
+            lines = query('[getline(1), getline(7)]')
+            assert lines == ['hifirst', 'lick here'], lines
+            for ch in ('u', 'g', 'g', '0'):
+                key(ch)
+            wait('undo clicked deletion', lambda: query('[line("."), col("."), getline(7)]') == [1, 1, 'click here'])
+
             # Observe the actual pointer, not the editor's text caret.
             x.xfixes_query_version()
             def pointer_visible():

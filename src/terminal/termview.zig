@@ -1634,7 +1634,14 @@ pub const TermView = struct {
             }
         }
         if (prefix.len > 0) return v.server.sendSequenceKey(v.session_id, v.block_id, out, prefix);
-        v.server.sendKey(v.session_id, v.block_id, out);
+        v.sendProgramKey(out);
+    }
+
+    fn sendProgramKey(v: *TermView, key: keys.Key) void {
+        if (v.editor) |e| {
+            if (e.queue.hold(key) catch return v.server.notifyMessage("Not enough memory to queue Nvim input")) return;
+        }
+        v.server.sendKey(v.session_id, v.block_id, key);
     }
 
     /// A key came up: if its press went to the program, so does its release.
@@ -1646,7 +1653,7 @@ pub const TermView = struct {
         // A release types nothing.
         key.action = .release;
         key.text_len = 0;
-        v.server.sendKey(v.session_id, v.block_id, key);
+        v.sendProgramKey(key);
     }
 
     fn heldIndex(v: *const TermView, keycode: c_uint) ?usize {
