@@ -5086,12 +5086,12 @@ pub const App = struct {
     }
 
     fn requestClose(a: *App, s: *Server, sid: []const u8, w: *const view.Window, bid: []const u8) void {
-        // Local views can't rule out hidden edits in Neovim or work in another browser client.
+        // A Browser pane closes directly. Keep the warning for a whole workspace tab.
         var browser = false;
         var nvim = false;
         for (w.layers) |layer| for (layer.blocks) |block| {
             if (bid.len != 0 and !std.mem.eql(u8, block.id, bid)) continue;
-            browser = browser or std.mem.eql(u8, block.flavor, Server.web_flavor);
+            if (bid.len == 0 and std.mem.eql(u8, block.flavor, Server.web_flavor)) browser = true;
             nvim = nvim or std.mem.eql(u8, block.flavor, Server.nvim_flavor);
         };
         if (!browser and !nvim) {
@@ -5101,7 +5101,8 @@ pub const App = struct {
         const ctx = a.renameCtxOn(a.hostOf(s) orelse return, sid, w.id, bid) orelse return;
         const dialog = discardDialog(if (bid.len == 0)
             "Close this workspace tab and all its panes?"
-        else if (nvim) "Close this Neovim pane?" else "Close this browser pane?");
+        else
+            "Close this Neovim pane?");
         dialog.setBody(if (browser and nvim)
             "This closes the tab for all clients. Unsaved Neovim changes, browser edits and downloads may be lost."
         else if (nvim)

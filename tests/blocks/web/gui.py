@@ -435,17 +435,12 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Control_L', 'a')
         key('Control_L', 'v')
         wait('plain-text desktop clipboard', lambda: color('8045bc'))
-        # A local close must not silently discard the edited document.
+        # Closing an edited Chromium tab still asks, unlike closing its Rex pane.
         for shortcut in ('w', 'F4'):
             key('Control_L', shortcut)
             wait(f'Ctrl+{shortcut} close warning', lambda: not color('8045bc'))
             key('Escape')
             wait('cancel tab close', lambda: color('8045bc'))
-        key('Control_L', 'b')
-        key('p')
-        wait('pane close warning', lambda: not color('8045bc'))
-        key('Escape')
-        wait('cancel pane close', lambda: color('8045bc'))
         # Return from the page to Agent without sending a Tab to the document.
         key('Shift_L', 'F6')
         key('space')
@@ -513,14 +508,12 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
                 wait('live second client repaint', lambda: color('275bab'))
                 rex('block', 'send', '-b', block, 'g')
                 wait('second client restore', lambda: color('178167'))
-                # This client has no native Browser page to inspect. Closing
-                # either Rex target would also destroy the owner's session.
-                for shortcut in ('p', 'w'):
-                    key('Control_L', 'b')
-                    key(shortcut)
-                    wait('shared close warning', lambda: not color('178167'))
-                    key('Escape')
-                    wait('shared close cancelled', lambda: color('178167'))
+                # Closing the entire workspace tab still asks on a Kitty client.
+                key('Control_L', 'b')
+                key('w')
+                wait('workspace tab close warning', lambda: not color('178167'))
+                key('Escape')
+                wait('workspace tab close cancelled', lambda: color('178167'))
                 assert helper() == pid and requests.count('/visual') == 1
             finally:
                 viewer.terminate()
@@ -679,8 +672,12 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         assert requests.count('/recover') == 1
         key('Return')
         wait('open previous address on request', lambda: requests.count('/recover') == 2 and color('275bab'))
-        rex('block', 'close', block)
-        wait('block close and profile cleanup', lambda: not helper() and not fourth.exists())
+        click(px=380, py=117)  # The recovered page is in the zoomed pane.
+        key('x')
+        wait('edit before pane close', lambda: color('278b31'))
+        key('Control_L', 'b')
+        key('p')
+        wait('pane closes without a prompt and removes its profile', lambda: not helper() and not fourth.exists())
         assert app.poll() is None
         print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout and cleanup passed')
     finally:
