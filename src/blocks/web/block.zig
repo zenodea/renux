@@ -645,9 +645,12 @@ pub const Browser = struct {
             } else if (region.grabFocus() != 0) return;
         }
     }
-    pub fn key(b: *Browser, keyval: c_uint, mods: u4) bool {
+    pub fn key(b: *Browser, keyval: c_uint, keycode: c_uint, mods: u4) bool {
         if (b.retired or b.term.copy_mode != null) return false;
-        const k = gdk.keyvalToLower(keyval);
+        // Chromium also closes on the physical W key in non-Latin layouts.
+        // Match its Linux fallback (evdev KEY_W + the XKB offset) before forwarding.
+        const physical_w = keycode == 17 + 8 and gdk.keyvalToUnicode(keyval) > 0x7f;
+        const k = if (physical_w) 'w' else gdk.keyvalToLower(keyval);
         const ctrl_shift = keys.ctrl | keys.shift;
         const cut = (mods == keys.ctrl and k == 'x') or (mods == keys.shift and (k == gdk.KEY_Delete or k == gdk.KEY_KP_Delete));
         // Let the local file chooser handle its own navigation and Escape.
@@ -702,7 +705,7 @@ pub const Browser = struct {
             else => return false,
         } else if (mods == keys.ctrl) switch (k) {
             't' => newTab(b),
-            'w' => closeTab(b),
+            'w', gdk.KEY_F4 => closeTab(b),
             gdk.KEY_Page_Up, gdk.KEY_Page_Down => b.cycle(k == gdk.KEY_Page_Up),
             '1'...'9' => {
                 const tabs = b.page.tabs.items;

@@ -1433,22 +1433,22 @@ pub const App = struct {
 
     // A newly restored browser can still have focus in the sidebar. Apply the
     // same shortcut rules there as when the page already owns keyboard focus.
-    fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, mods: u4) bool {
+    fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, keycode: c_uint, mods: u4) bool {
         const b = tv.browser orelse return false;
         const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();
-        if (!reserved and b.key(keyval, mods)) return true;
+        if (!reserved and b.key(keyval, keycode, mods)) return true;
         if (!b.visible() or (!reserved and !a.beginsBinding(keyval, mods))) return false;
         return tv.handleKey(keyval, mods) != 0;
     }
 
-    fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, _: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {
+    fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, keycode: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {
         const mods = keys.modsFromGdk(@bitCast(state));
-        switch (a.routeKey(keyval, mods)) {
+        switch (a.routeKey(keyval, keycode, mods)) {
             .taken => return 1,
             .left => return 0,
             .to_pane => {
                 const tv = (a.workspace orelse return 0).focusedView() orelse return 0;
-                if (a.browserKey(tv, keyval, mods)) return 1;
+                if (a.browserKey(tv, keyval, keycode, mods)) return 1;
                 const pane = tv.focusTarget();
                 _ = pane.grabFocus();
                 return ctl.forward(pane);
@@ -1460,7 +1460,7 @@ pub const App = struct {
     /// keyboard, or sent to the highlighted pane.
     const KeyRoute = enum { taken, left, to_pane };
 
-    fn routeKey(a: *App, keyval: c_uint, mods: u4) KeyRoute {
+    fn routeKey(a: *App, keyval: c_uint, keycode: c_uint, mods: u4) KeyRoute {
         // The overview is over the panes: arrows move between its tabs, Enter goes to one and
         // Escape goes back. Nothing else is typed into a pane that can't be seen, except Rex's
         // own keys (one that starts a binding, and what follows a prefix), so the key that
@@ -1486,7 +1486,7 @@ pub const App = struct {
         }
         if (tv.browser) |b| if (!a.board.shown() and !a.overview.shown()) {
             if (a.window.as(gtk.Root).getFocus()) |f| if (f == pane or f.isAncestor(b.root) != 0) {
-                if (a.browserKey(tv, keyval, mods)) return .taken;
+                if (a.browserKey(tv, keyval, keycode, mods)) return .taken;
                 if (b.visible()) {
                     if (f == pane) _ = b.focusTarget().grabFocus();
                     return .left;
@@ -6825,7 +6825,7 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
                 if (keyval == 0) continue;
                 const target = (a.workspace orelse ws).focusedView() orelse tv;
                 // As a real key goes: the window hears it first, and may keep it.
-                switch (a.routeKey(keyval, mods)) {
+                switch (a.routeKey(keyval, 0, mods)) {
                     .taken => {},
                     .left => if ((a.workspace orelse ws).picker) |pick| {
                         if (mods == 0) _ = @import("../ui/block_picker.zig").key(pick.widget, keyval);

@@ -9,7 +9,7 @@ Choose **Browser** in a local Renux window or split. Renux provides the address 
 | Open a tab | Ctrl+T |
 | Next or previous tab | Ctrl+Tab or Ctrl+Shift+Tab, Ctrl+Page Down or Ctrl+Page Up |
 | Select a tab | Ctrl+1 through Ctrl+8, Ctrl+9 for the last one |
-| Close the current tab | Ctrl+W or Ctrl+Shift+W |
+| Close the current tab | Ctrl+W, Ctrl+Shift+W or Ctrl+F4 |
 | Back or forward | Alt+Left or Alt+Right |
 | Reload | Ctrl+R or F5 |
 | Stop loading | Escape |

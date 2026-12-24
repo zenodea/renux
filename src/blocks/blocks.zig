@@ -86,7 +86,7 @@ pub const View = union(enum) {
                 e.term.server.notifyMessage("Use / to search in Nvim, or switch to the terminal view");
             },
             .markdown => |d| d.search.open(false),
-            .web => |b| _ = b.key('f', @import("../terminal/keys.zig").ctrl),
+            .web => |b| _ = b.key('f', 0, @import("../terminal/keys.zig").ctrl),
         }
         return true;
     }
