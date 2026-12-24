@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the installed Chromium pane in a private X server and loopback-only network."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import json
 import os
+import shlex
+import shutil
 from pathlib import Path
 import socket
 import subprocess as sp
@@ -39,6 +42,19 @@ class Site(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.end_headers()
+        if self.path == '/visual':
+            self.wfile.write(b'''<!doctype html><title>Canvas</title>
+                <style>body{background:#178167;height:300vh} canvas{position:fixed;inset:0;width:100%;height:100vh}</style>
+                <canvas></canvas><script>
+                onclick = () => { console.warn('never-export-message'); fetch('/hit?never-export-url') };
+                onkeydown = e => {
+                    if (e.key === 'k') fetch('/typed');
+                    if (e.key === 'g') document.body.style.background = '#178167';
+                    if (e.key === 'b') document.body.style.background = '#275bab';
+                };
+                onscroll = () => fetch('/moved');
+                </script>''')
+            return
         self.wfile.write(b'''<!doctype html><title>Browser fixture</title>
             <style>body {background:#275bab; color:white; height:250vh; font:18px sans-serif}</style>
             <input autofocus aria-label="Message"><button onclick="fetch('/pressed')">Send test</button>
@@ -111,7 +127,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-ui/tabs.py') for arg in args):
+            if any(arg.endswith(b'/browser-v4/tabs.py') for arg in args):
                 return pid
         except FileNotFoundError:
             continue
@@ -122,13 +138,13 @@ def profile():
     chrome = wait('Chromium process', lambda: next(children(pid), None))
     proc = Path('/proc', chrome)
     home = proc.joinpath('cwd').resolve()
-    assert home.parent == Path('/tmp') and home.name.startswith('renux-tabs-')
+    assert home.parent == root and home.name.startswith('renux-tabs-')
     wait('temporary default profile', lambda: (home / '.config/chromium').is_dir())
     args = (proc / 'cmdline').read_bytes().split(b'\0')
     assert b'--ozone-platform=wayland' in args
     assert not any(arg.startswith((b'--user-data-dir', b'--remote-debugging', b'--no-sandbox',
                                    b'--app=', b'--headless')) for arg in args)
-    assert b'--kiosk' in args and any(arg.startswith(b'--load-extension=') for arg in args)
+    assert b'--start-fullscreen' in args and any(arg.startswith(b'--load-extension=') for arg in args)
     wait('local permission gate', lambda: (root / 'renux-browser' / (block + '.actions.sock')).is_socket())
     return pid, home
 
@@ -139,11 +155,11 @@ def window():
             return w
 
 
-def color(rgb, at=920):
-    return bytes.fromhex(rgb)[::-1] + b'\xff' in win.get_image(at, 325, 60, 40, X.ZPixmap, 0xffffffff).data
+def color(rgb, at=920, y=325):
+    return bytes.fromhex(rgb)[::-1] + b'\xff' in win.get_image(at, y, 60, 40, X.ZPixmap, 0xffffffff).data
 
 
-with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Site) as httpd:
+with tempfile.TemporaryDirectory(prefix='rx') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Site) as httpd:
     root = Path(tmp)
     os.chdir(root)
     env = {k: os.environ[k] for k in ('PATH', 'DISPLAY', 'XAUTHORITY')}
@@ -151,12 +167,33 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
     env.update(HOME=tmp, TMPDIR=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp,
                GDK_BACKEND='x11', GSK_RENDERER='cairo', GTK_A11Y='none', GSETTINGS_BACKEND='memory',
                DBUS_SESSION_BUS_ADDRESS=bus, DBUS_SYSTEM_BUS_ADDRESS='unix:path=' + tmp + '/unused')
+    # Never ask the user's actual desktop browser to open the fixture.
+    chrome = shutil.which('chromium') or shutil.which('chromium-browser')
+    assert chrome
+    shim = root / 'chromium'
+    shim.write_text(f'''#!/bin/sh
+if [ "$1" = --ozone-platform=wayland ]; then exec {shlex.quote(chrome)} "$@"; fi
+printf '%s\\n' "$@" >> {shlex.quote(str(root / 'desktop-urls'))}
+''')
+    shim.chmod(0o700)
+    env['PATH'] = tmp + os.pathsep + env['PATH']
+    default = root / 'open-default'
+    default.write_text(f'''#!/bin/sh
+printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
+''')
+    default.chmod(0o700)
+    apps = root / '.local/share/applications'
+    apps.mkdir(parents=True)
+    (apps / 'fixture.desktop').write_text(
+        '[Desktop Entry]\nName=Fixture\nType=Application\nMimeType=x-scheme-handler/http;\n'
+        f'Exec="{default}" %u\n')
     url = 'unix://' + tmp + '/server.sock'
     Path('init.lua').write_text('rex.plugin{ name="renux", command={' + ','.join(
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
         'rex.bind("ctrl+b>z", "pane.zoom")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text('[renux]\nwelcomed=true\n')
+    Path('.config/mimeapps.list').write_text('[Default Applications]\nx-scheme-handler/http=fixture.desktop;\n')
     Path('bus.conf').write_text('''<busconfig><type>session</type><listen>unix:tmpdir=.</listen>
         <policy context="default"><allow own="*"/><allow send_destination="*"/>
         <allow receive_sender="*"/></policy></busconfig>''')
@@ -164,6 +201,23 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
     def rex(*args):
         return sp.check_output(['rex', '--autostart=false', '-S', url, *args], env=env,
                                text=True, timeout=6).strip()
+
+    def action(method, denied=False, **args):
+        proc = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', block, method,
+                       json.dumps(args)], env=env, capture_output=True, text=True, timeout=7)
+        if denied:
+            assert proc.returncode, method
+            return
+        assert proc.returncode == 0, (method, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def access(mode):
+        click(px=838, py=644)
+        time.sleep(.3)
+        for _ in range(('private', 'observe', 'control').index(mode)):
+            key('Down')
+        key('Return')
+        time.sleep(.4)
 
     server = app = None
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -190,6 +244,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
             sp.run(['import', '-window', str(win.id), path + '-new.png'], timeout=4, check=True)
         navigate('one')
         wait('first tab', lambda: color('275bab'))
+        click(px=765, py=117)
         key('x')
         wait('input', lambda: color('278b31'))
         key('Control_L', 'a')
@@ -205,10 +260,14 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
         key('Right')
         key('Control_L', 'v')
         wait('plain-text clipboard', lambda: '/pasted' in requests)
+        access('control')
+        assert action('page')['mode'] == 'control'
+        action('visual', denied=True)  # The page contains a password field.
         key('Control_L', 't')
         wait('new tab', lambda: not color('8045bc'))
         navigate('two')
         wait('second tab', lambda: color('e93d17'))
+        action('page', denied=True)
         if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
             sp.run(['import', '-window', str(win.id), path + '-tabs.png'], timeout=4, check=True)
         key('Control_L', '1')
@@ -226,10 +285,78 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
         rex('block', 'focus', block)
         wait('restored browser', lambda: color('8045bc'))
         assert helper() == pid and requests.count('/one') == 1
+        before = requests.count('/clicked')
         click()
-        wait('mouse input', lambda: '/clicked' in requests)
+        wait('mouse input', lambda: requests.count('/clicked') > before)
         click(5)
         wait('scroll', lambda: '/scrolled' in requests)
+        navigate('visual')
+        wait('visual fixture', lambda: color('178167'))
+        key('Control_L', 'Shift_L', 'Return')
+        wait('desktop Chromium handoff', Path('desktop-urls').exists)
+        expected = f'http://127.0.0.1:{httpd.server_port}/visual'
+        assert Path('desktop-urls').read_text().strip() == expected
+        click(px=1063, py=75)
+        wait('default browser handoff', Path('default-urls').exists)
+        assert Path('default-urls').read_text().strip() == expected
+        action('page', denied=True)
+        access('observe')
+        assert action('page')['mode'] == 'observe'
+        action('screenshot', denied=True)
+        action('visual', denied=True)
+        click()
+        wait('fixture request', lambda: '/hit?never-export-url' in requests)
+        wait('console counts', lambda: action('console')['entries'])
+        wait('request metadata', lambda: action('network')['entries'])
+        assert 'never-export' not in str([action('console'), action('network')])
+        assert action('performance')['metrics']
+        access('control')
+        assert action('page')['mode'] == 'control'
+        key('Control_L', 'l')
+        key('Escape')  # Move focus from the Agent panel to the page.
+        assert base64.b64decode(action('screenshot')['data']).startswith(b'\xff\xd8')
+        image = action('visual')
+        point = dict(revision=image['revision'], x=image['width'] // 2, y=image['height'] // 2)
+        # A change of compositor pixels alone invalidates a point, even on the same document.
+        key('b')
+        wait('changed pixels', lambda: color('275bab'))
+        action('click_at', denied=True, **point)
+        key('g')
+        wait('restored pixels', lambda: color('178167'))
+        point['revision'] = action('visual')['revision']
+        assert action('click_at', **point)['ok']
+        wait('canvas click', lambda: requests.count('/hit?never-export-url') == 2)
+        action('click_at', denied=True, **point)
+        point['revision'] = action('visual')['revision']
+        assert action('scroll_at', **point, dy=250)['ok']
+        wait('visual wheel', lambda: '/moved' in requests)
+        key('F12')
+        wait('docked DevTools', lambda: not color('178167', y=535))
+        time.sleep(1)
+        action('page', denied=True)
+        key('F12')
+        wait('return from DevTools', lambda: color('178167', y=535))
+        time.sleep(.5)
+        access('control')
+        assert action('page')['mode'] == 'control'
+        key('Control_L', 'Shift_L', 'u')
+        time.sleep(.5)
+        key('Up')  # Explicitly choose Show in Kitty, never the default Cancel.
+        key('Return')
+        wait('Kitty protocol status', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+        wait('Kitty pixels', lambda: color('178167', y=55))
+        action('page', denied=True)
+        action('screenshot', denied=True)
+        key('k')
+        wait('Kitty input', lambda: '/typed' in requests)
+        click()
+        wait('Kitty click', lambda: requests.count('/hit?never-export-url') == 3)
+        key('b')
+        wait('live Kitty repaint', lambda: color('275bab', y=55))
+        key('Control_L', 'Shift_L', 'u')
+        wait('back to GTK', lambda: not color('275bab', y=55) and color('275bab'))
+        assert helper() == pid and requests.count('/visual') == 1
+        action('page', denied=True)
         key('Control_L', 'Shift_L', 'w')
         wait('normal close and profile cleanup', lambda: not helper() and not home.exists())
         time.sleep(.3)
@@ -244,7 +371,7 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp, ThreadingHTTPServer(('127.0
         rex('block', 'close', block)
         wait('block close and profile cleanup', lambda: not helper() and not third.exists())
         assert app.poll() is None
-        print('Browser: direct launch, native tabs, input, Rex layout, restart and cleanup passed')
+        print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout and cleanup passed')
     finally:
         httpd.shutdown()
         for proc in (app, server, daemon):

@@ -165,9 +165,11 @@ File Browser and Viewer use Rex's own blocks.
 **Browser** uses [Chromium](docs/blocks/browser.md) inside a local pane with
 Renux’s navigation controls, address bar and Agent panel.
 Use `Ctrl+L` for the address bar, `Ctrl+T` for a new tab and `Ctrl+W` to close a tab.
-Switching workspaces keeps the window open. Each pane uses a temporary profile,
-not your desktop profile. Closing the pane discards the session and any files
-in its temporary home.
+`F12` opens Chromium DevTools. `Ctrl+Shift+U` shares the **same running page** as
+interactive Kitty graphics with everyone attached to the terminal. Agent access
+starts Private and resets on tab switches, DevTools or Kitty sharing.
+Switching workspaces keeps the page open. Each pane uses a temporary profile,
+not your desktop profile. Closing the pane discards that session.
 
 **Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's

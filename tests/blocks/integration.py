@@ -74,7 +74,7 @@ end})
             flavor = 'dev.renux.nvim.editor'
             wait(lambda: flavor in rex('block', 'types'))
             browser = rex('block', 'new', '-s', sid, 'dev.renux.web.browser')
-            status = 'This page runs in local Renux.\nIt cannot be shared through the terminal.'
+            status = 'This page runs in local Renux.\nUse Ctrl+Shift+U in Renux to share it here.'
             rex('send', '--submit', '-b', browser, 'https://example.invalid/private')
             wait(lambda: rex('capture', '-b', browser) == status)
             info = json.loads(rex('block', 'inspect', browser, '--json'))
@@ -83,7 +83,7 @@ end})
             # Rex always exposes its own terminal methods, including resize and write.
             methods = info['api']['methods'].keys()
             assert methods >= actions.METHODS.keys()
-            assert not methods & {'state', 'navigate', 'visual', 'access', 'evaluate'}
+            assert not methods & {'state', 'navigate', 'surface', 'access', 'evaluate'}
 
             def reject(method, **args):
                 bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', browser,
@@ -124,6 +124,8 @@ end})
                 await asyncio.to_thread(reject, 'access', mode='control')
                 pane.access('observe')
                 await asyncio.to_thread(reject, 'click', target='opaque')
+                await asyncio.to_thread(reject, 'visual')
+                await asyncio.to_thread(reject, 'screenshot')
                 assert not seen
                 assert await asyncio.to_thread(call, browser, 'page') == {'title': 'Local'}
                 await asyncio.to_thread(reject, 'links')
@@ -131,6 +133,8 @@ end})
                 pane.access('control')
                 for method, args in [('open', {'url': 'file:///tmp'}), ('open', {'url': 'https://a@b'}),
                                      ('scroll', {'dy': True}), ('fill', {'target': 'x', 'text': 'x' * 4097}),
+                                     ('click_at', {'revision': 'a' * 24, 'x': False, 'y': 1}),
+                                     ('scroll_at', {'revision': 'a' * 24, 'x': 1, 'y': 0, 'dy': 0}),
                                      ('click', {'target': ''}), ('page', {'extra': True})]:
                     await asyncio.to_thread(reject, method, **args)
                 assert len(seen) == 3

@@ -1,19 +1,49 @@
 // The extension runs only in this pane's temporary Chromium home. No page or
 // external extension can send commands to this worker.
-importScripts('document.js');
+importScripts('document.js', 'diagnostics.js');
 const port = chrome.runtime.connectNative('dev.renux.browser');
 const send = message => port.postMessage(message);
 const blank = 'about:blank';
 let windowId;
 let revision = 0;
 let grant = null;
-const observe = new Set(['page', 'read', 'snapshot', 'links', 'forms', 'selection', 'viewport']);
+const observe = new Set(['page', 'read', 'snapshot', 'links', 'forms', 'selection', 'viewport',
+                         'console', 'network', 'performance']);
 const history = new Map();
+const inspectors = new Set();
+let sharing = null;
+
+function stopSharing() {
+    if (sharing) send({event: 'stopSharing', stream: sharing.stream});
+    sharing = null;
+}
+
+function access(command) {
+    grant = !inspectors.size && ['observe', 'control'].includes(command?.mode) ? command : null;
+    resetDiagnostics().catch(() => {}); // Navigation can retire the target document.
+}
+
+chrome.runtime.onConnect.addListener(client => {
+    if (client.name !== 'inspector' || client.sender?.url !== chrome.runtime.getURL('devtools_page.html')) return;
+    inspectors.add(client);
+    if (inspectors.size === 1) {
+        stopSharing();
+        access(null);
+        send({event: 'inspector', active: true});
+    }
+    client.onDisconnect.addListener(() => {
+        inspectors.delete(client);
+        if (!inspectors.size) send({event: 'inspector', active: false});
+    });
+});
+port.onDisconnect.addListener(() => access(null));
 
 // Chromium exposes navigation, not the native buttons' sensitivity. Track
 // committed top-level visits as hints; Chromium itself always owns history.
 function committed(info) {
+    send({event: 'invalidate', tabId: info.tabId});
     if (info.frameId !== 0) return;
+    if (grant?.tabId === info.tabId) resetDiagnostics().catch(() => {});
     const trail = history.get(info.tabId) || {entries: [], at: -1};
     const entries = trail.entries;
     if (info.transitionQualifiers?.includes('forward_back')) {
@@ -56,9 +86,15 @@ async function publish() {
 chrome.webNavigation.onCommitted.addListener(committed);
 chrome.webNavigation.onHistoryStateUpdated.addListener(committed);
 chrome.webNavigation.onReferenceFragmentUpdated.addListener(committed);
-chrome.tabs.onRemoved.addListener(id => { history.delete(id); publish(); });
+chrome.tabs.onRemoved.addListener(id => {
+    if (sharing?.tabId === id) stopSharing();
+    if (grant?.tabId === id) access(null);
+    history.delete(id);
+    publish();
+});
 chrome.tabs.onActivated.addListener(({tabId}) => {
-    if (grant?.tabId !== tabId) grant = null;
+    if (sharing && sharing.tabId !== tabId) stopSharing();
+    if (grant && grant.tabId !== tabId) access(null);
 });
 for (const event of [chrome.tabs.onUpdated, chrome.tabs.onActivated, chrome.tabs.onAttached,
                      chrome.tabs.onCreated, chrome.tabs.onMoved, chrome.windows.onCreated]) {
@@ -77,6 +113,7 @@ chrome.downloads.onChanged.addListener(async delta => {
 
 async function perform(command, issued) {
     const [tab] = await chrome.tabs.query({windowId, active: true});
+    if (command.stream && (command.stream !== sharing?.stream || sharing.tabId !== tab?.id)) throw Error('Sharing stopped');
     if (command.request && (!issued || issued !== grant || issued.tabId !== tab?.id ||
         (issued.mode !== 'control' && !observe.has(command.op)))) throw Error('Access changed');
     if (!tab || (command.tabId !== undefined && command.tabId !== tab.id)) {
@@ -102,12 +139,15 @@ async function perform(command, issued) {
             const url = address(tab);
             return {url: url.split(/[?#]/)[0], blank: !url};
         }
+        case 'surface': return surface(tab, issued);
+        case 'console':
+        case 'network': return diagnosticEntries(tab, command.op);
         case 'find': {
-            const match = await documentAction(id, 'find', args);
+            const match = await documentAction(tab, 'find', args);
             send({event: 'find', text: args.text, matched: match.matched});
             break;
         }
-        default: return documentAction(id, command.op, args);
+        default: return documentAction(tab, command.op, args);
     }
     return {ok: true};
 }
@@ -117,14 +157,20 @@ async function perform(command, issued) {
 let queue = Promise.resolve();
 port.onMessage.addListener(command => {
     // Revoke queued operations immediately, not after awaiting a slow page.
+    if (command.op === 'sharing') {
+        sharing = command.stream ? command : null;
+        if (inspectors.size) stopSharing();
+        return;
+    }
     if (command.op === 'agentAccess') {
-        grant = ['observe', 'control'].includes(command.mode) ? command : null;
+        access(sharing ? null : command);
         return;
     }
     const issued = grant;
     queue = queue.then(async () => {
         try {
             const result = await perform(command, issued);
+            if (command.request && issued !== grant) throw Error('Access changed');
             if (command.request) send({request: command.request, result});
         } catch {
             if (command.request) send({request: command.request, error: true});

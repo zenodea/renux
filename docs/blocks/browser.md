@@ -12,33 +12,48 @@ Choose **Browser** in a local Renux window or split. Renux provides the address 
 | Back or forward | Alt+Left or Alt+Right |
 | Reload or find | Ctrl+R or Ctrl+F |
 | Copy or paste plain text | Ctrl+C or Ctrl+V |
+| Open the page in your default browser | External-link icon in the address bar |
+| Open in desktop Chromium | Ctrl+Shift+Enter |
+| Toggle docked Chromium Developer Tools | F12 |
+| Switch between the native view and Kitty graphics | Ctrl+Shift+U |
 
 Rex key bindings still take priority. Use tabs rather than separate popup windows. If you close the last tab, click the reload button or press `Ctrl+R` to start a new session in the same pane.
 
 Use `Ctrl+C` and `Ctrl+V` for plain text up to 1 MiB. Only these shortcuts connect to the desktop clipboard. **Avoid Cut in Chromium's menus**: it can delete text without copying it to the desktop. Menu Copy does not update the desktop clipboard either. Renux blocks the Cut shortcuts. Copy and verify the paste before deleting the original.
 
+Desktop handoff opens the complete HTTP(S) address, including its query and fragment, **not** the page's cookies, fields or history. `Ctrl+Shift+Enter` also accepts a newly typed address or `?` search. Neither shortcut changes your desktop defaults. The embedded browser does not use remote debugging.
+
 ## Session lifetime
 
 Tabs in a pane share one temporary Chromium profile. Changing the layout or switching Rex windows keeps the session alive. A separate pane or local client starts a different session. Renux doesn't open, copy or modify your desktop Chromium profile. It starts Chromium with its normal sandbox and without remote debugging.
 
-**Closing the block or quitting Renux ends the browser session.** Save work before closing: removing a pane can bypass a site's unsaved-changes prompt. Files saved inside the temporary home, including default downloads, disappear with it. This is not private browsing or protection from other programs running as your user.
+**Closing the block or quitting Renux ends the browser session.** Save work before closing: removing a pane can bypass a site's unsaved-changes prompt. Files left in the temporary home disappear with it. When Renux offers a completed download, choose **Save** to copy it to your Downloads folder or **Discard**. The limit is 64 MiB, one offer at a time. Save never overwrites an existing file. This is not private browsing or protection from other programs running as your user.
 
-The Rex block holds the pane's place in the workspace. Its terminal shows a notice, not browser pixels or keystrokes. A local Unix-socket Rex connection is required.
+## Kitty view
+
+By default the Rex terminal only shows a notice. Press `Ctrl+Shift+U` in Renux and choose **Show in Kitty** to send the live page to that block. **Everyone attached to the terminal can see and control the page**, including pages you navigate to while sharing. Do not share sensitive pages. This is separate from Agent access. You are asked on the first switch for a tab, with Cancel as the default.
+
+Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`. Press `Ctrl+Shift+U` in Renux or `Ctrl+Q` in the terminal to stop sharing. The same Chromium process and page stay open. Switching tabs stops sharing. Close DevTools before switching to Kitty. This is a lower-frame-rate view of a local browser, not a separate engine or a way to start a browser on a remote Rex host. A local Unix-socket Rex connection and a running Renux owner are still required.
 
 ## Agent access
 
-Open **Agent** at the bottom left. **Private** blocks page access. **Observe** lets Rex read page text, links, controls, selection and viewport data. **Control** also allows navigation, scrolling, clicks and filling supported fields without further prompts. Access follows navigation within the tab. Switching tabs resets access to Private. Avoid sharing sensitive pages.
+Only the **Agent** panel at the bottom left can grant access. It follows navigation in the current tab. Switching tabs, opening DevTools or entering Kitty resets access to **Private**. Leaving those views does not restore the previous grant.
 
-Renux uses a bundled Chromium extension and a local native messaging host in the temporary profile. There is no remote debugging connection or desktop browser integration.
+- **Private** (default) denies browser actions through Rex.
+- **Observe** allows reading page text, links, controls, selection and viewport data. It also allows page timing and recent diagnostics. Console data is best-effort level counts and source positions, not message text. Network data includes method, type, status and timing, not URLs, headers or bodies. Collection starts with the grant and resets on navigation or revocation.
+- **Control** adds navigation, scrolling, clicks, filling supported fields and images of the visible page. Visual input uses the pixel coordinates of a fresh capture. A point is valid once for up to 45 seconds and is rejected if the document or pixels changed. Capture is restricted to loaded web pages without forms, editable fields, unverified frames or popups. These checks cannot tell whether ordinary page text or images are sensitive. Grant Control only on pages you are comfortable sharing.
+
+The bundled extension and local native messaging host manage tab and document actions. Pixels and pointer events use the pane's private Wayland display, not desktop capture or desktop input. Use `F12` locally for full console messages and network inspection.
 
 ## Build and check
 
-Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm and Pixman. Keep `bin/renux` and `lib/renux/browser-ui/` in the same prefix.
+Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Keep `bin/renux` and `lib/renux/browser-v4/` in the same prefix.
 
 ```sh
 pkg-config --modversion wlroots-0.20
 zig build -Dchromium=true -Doptimize=ReleaseFast -p "$HOME/.local"
+python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
 
-The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It tests tab navigation, keyboard and pointer input, layout changes, restart, profile isolation and cleanup without accessing your desktop session.
+The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It tests tabs, clipboard, layout changes, Agent permissions and visual actions, diagnostics, DevTools, Kitty, restart and profile cleanup. Both desktop launches go to test handlers. This does not verify physical Wayland setups, upload dialogs, downloads, complex popup workflows or recovery of unsaved state after a crash.

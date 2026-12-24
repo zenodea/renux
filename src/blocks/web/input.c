@@ -187,6 +187,68 @@ static void axis(struct input *in, uint32_t time, enum wl_pointer_axis which, do
                                  WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
 }
 
+static bool kitty_key(uint32_t code) {
+    return (code >= KEY_ESC && code <= KEY_ENTER) || (code >= KEY_A && code <= KEY_GRAVE) ||
+           (code >= KEY_BACKSLASH && code <= KEY_SLASH) || code == KEY_SPACE ||
+           (code >= KEY_HOME && code <= KEY_DELETE);
+}
+
+// Only this pane's private seat receives these events, even when its GTK widget is hidden.
+bool surface_input(GtkWidget *picture, const struct surface_request *r) {
+    struct input *in = g_object_get_data(G_OBJECT(picture), "renux-input");
+    if (!in || !*in->target || !(*in->target)->mapped)
+        return false;
+    struct wlr_surface *target = *in->target;
+    struct wlr_xdg_surface *base = wlr_xdg_surface_try_from_wlr_surface(target);
+    struct wlr_seat *seat = in->seat;
+    struct wlr_surface *focus = seat->keyboard_state.focused_surface;
+    struct wlr_surface *pointer = seat->pointer_state.focused_surface;
+    if (!base || (focus && focus != target) || (pointer && wlr_surface_get_root_surface(pointer) != target) ||
+        seat->pointer_state.button_count ||
+        in->keyboard.num_keycodes || wlr_seat_pointer_has_grab(seat) ||
+        wlr_seat_keyboard_has_grab(seat) || !wl_list_empty(&base->popups))
+        return false;
+    uint32_t time = (uint32_t)(g_get_monotonic_time() / 1000);
+    if (r->op == KITTY_KEY || r->op == INSPECTOR) {
+        bool shift = r->op == KITTY_KEY && r->y;
+        uint32_t code = r->op == INSPECTOR ? KEY_F12 : r->x;
+        if (r->op == KITTY_KEY && (r->y > 1 || !kitty_key(code)))
+            return false;
+        clipboard_cancel(picture);
+        focus_in(in->focus, in);
+        if (shift) send_key(in, time, KEY_LEFTSHIFT, true);
+        send_key(in, time, code, true);
+        send_key(in, time, code, false);
+        if (shift) send_key(in, time, KEY_LEFTSHIFT, false);
+    } else {
+        bool wheel = r->op == POINT_WHEEL || r->op == KITTY_WHEEL;
+        if (r->x >= r->width || r->y >= r->height ||
+            (wheel && (!r->delta || r->delta < -2000 || r->delta > 2000)))
+            return false;
+        double x = (r->x + 0.5) * target->current.width / r->width;
+        double y = (r->y + 0.5) * target->current.height / r->height;
+        double sx, sy;
+        struct wlr_surface *hit = wlr_xdg_surface_surface_at(base, x, y, &sx, &sy);
+        if (!hit || wlr_surface_get_root_surface(hit) != target)
+            return false;
+        clipboard_cancel(picture);
+        focus_in(in->focus, in);
+        wlr_seat_pointer_notify_enter(seat, hit, sx, sy);
+        wlr_seat_pointer_notify_motion(seat, time, sx, sy);
+        wlr_seat_pointer_notify_frame(seat);
+        if (wheel) {
+            axis(in, time, WL_POINTER_AXIS_VERTICAL_SCROLL, r->delta / 100.0, true);
+        } else {
+            wlr_seat_pointer_notify_button(seat, time, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
+            wlr_seat_pointer_notify_frame(seat);
+            wlr_seat_pointer_notify_button(seat, time, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+        }
+        wlr_seat_pointer_notify_frame(seat);
+    }
+    wl_display_flush_clients(seat->display);
+    return true;
+}
+
 static gboolean scroll(GtkEventControllerScroll *ctl, double dx, double dy, struct input *in) {
     if (!*in->target)
         return FALSE;

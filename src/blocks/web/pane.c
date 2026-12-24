@@ -27,6 +27,7 @@ struct pane {
     unsigned layers;
     GtkWidget *pic;
     GSubprocess *child;
+    struct surface_bridge *bridge;
     char *dir;
     guint source, tick, hidden_tick;
     int width, height;
@@ -39,7 +40,14 @@ static void configure(struct pane *p) {
     GtkNative *native = gtk_widget_get_native(p->pic);
     GdkSurface *outer = native ? gtk_native_get_surface(native) : NULL;
     double s = outer ? gdk_surface_get_scale(outer) : 1;
-    if (w < 1 || h < 1 || (p->width == w && p->height == h && p->scale == s))
+    // A pane started in Kitty may not have had a GTK allocation yet.
+    if (w < 1 || h < 1) {
+        if (p->width)
+            return;
+        w = 1280;
+        h = 900;
+    }
+    if (p->width == w && p->height == h && p->scale == s)
         return;
     p->width = w;
     p->height = h;
@@ -66,15 +74,16 @@ static void on_commit(struct wl_listener *l, void *data) {
         p->target = surface;
         sync_input(p->pic);
     } else if (!surface->mapped && p->target) {
+        surface_reset(p->bridge);
         p->target = NULL;
         gtk_picture_set_paintable(GTK_PICTURE(p->pic), NULL);
     }
 }
 
 // Read the renderer's current pixels, not a wl_buffer the client may have released.
-static GdkTexture *copy_texture(struct wlr_surface *surface) {
+GBytes *read_texture(struct wlr_surface *surface, size_t limit, int *width, int *height) {
     struct wlr_texture *tex = wlr_surface_get_texture(surface);
-    if (!tex || !tex->height || !tex->width || tex->width > (64u << 20) / tex->height)
+    if (!tex || !tex->height || !tex->width || tex->width > limit / 4 / tex->height)
         return NULL;
     uint32_t stride = tex->width * 4;
     size_t size = (size_t)stride * tex->height;
@@ -86,9 +95,18 @@ static GdkTexture *copy_texture(struct wlr_surface *surface) {
         g_free(pixels);
         return NULL;
     }
-    GBytes *bytes = g_bytes_new_take(pixels, size);
-    GdkTexture *result = gdk_memory_texture_new(tex->width, tex->height,
-        GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, stride);
+    *width = tex->width;
+    *height = tex->height;
+    return g_bytes_new_take(pixels, size);
+}
+
+static GdkTexture *copy_texture(struct wlr_surface *surface) {
+    int width, height;
+    GBytes *bytes = read_texture(surface, 256u << 20, &width, &height);
+    if (!bytes)
+        return NULL;
+    GdkTexture *result = gdk_memory_texture_new(width, height,
+        GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, width * 4);
     g_bytes_unref(bytes);
     return result;
 }
@@ -192,6 +210,7 @@ static void detach_top(struct pane *p) {
     wl_list_remove(&p->destroy.link);
     wl_list_remove(&p->maximize.link);
     wl_list_remove(&p->fullscreen.link);
+    surface_reset(p->bridge);
     p->top = NULL;
     p->target = NULL;
     p->layers = 0;
@@ -268,6 +287,7 @@ static void close_pane(gpointer data) {
         g_source_remove(p->hidden_tick);
     if (p->tick)
         gtk_widget_remove_tick_callback(p->pic, p->tick);
+    g_clear_pointer(&p->bridge, surface_close);
     if (p->child) {
         g_output_stream_close(g_subprocess_get_stdin_pipe(p->child), NULL, NULL);
         g_object_unref(p->child);
@@ -288,7 +308,7 @@ static void close_pane(gpointer data) {
     g_free(p);
 }
 
-GtkWidget *renux_chromium_pane_v3(const char *script, const char *block, GSubprocess **child) {
+GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubprocess **child) {
     struct pane *p = g_new0(struct pane, 1);
     p->pic = g_object_ref_sink(gtk_picture_new());
     p->display = wl_display_create();
@@ -332,7 +352,9 @@ GtkWidget *renux_chromium_pane_v3(const char *script, const char *block, GSubpro
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
     g_subprocess_launcher_set_cwd(launcher, p->dir);
-    p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, block, NULL);
+    p->bridge = surface_open(launcher, p->pic, &p->target);
+    if (p->bridge)
+        p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, block, NULL);
     g_object_unref(launcher);
     g_free(socket);
     if (!p->child)

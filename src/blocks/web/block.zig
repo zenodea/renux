@@ -44,7 +44,13 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
         bar.append(entry.as(gtk.Widget));
     }
     b.address.setInputPurpose(.url);
-    b.address.setMaxLength(4096);
+    // Keep one excess character so an overlong paste fails validation rather
+    // than handing off a silently truncated address.
+    b.address.setMaxLength(4097);
+    b.address.setIconFromIconName(.secondary, "adw-external-link-symbolic");
+    b.address.setIconTooltipText(.secondary, "Open in default browser · Ctrl+Shift+Enter for Chromium");
+    _ = gtk.Entry.signals.icon_release.connect(b.address, *Browser, &external, b, .{});
+    _ = gtk.Editable.signals.changed.connect(b.address, *Browser, &addressChanged, b, .{});
     const address_click = gtk.GestureClick.new();
     address_click.as(gtk.EventController).setPropagationPhase(.capture);
     _ = gtk.GestureClick.signals.pressed.connect(address_click, *Browser, &addressPressed, b, .{});
@@ -117,6 +123,17 @@ fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
     if (b.page.stopped) return b.retry();
     if (b.page.loading) b.page.send(.{ .op = "stop" }) else b.page.send(.{ .op = "reload" });
 }
+fn addressChanged(_: *gtk.Entry, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
+    b.edited = true;
+    b.syncExternal();
+}
+fn external(_: *gtk.Entry, pos: gtk.EntryIconPosition, b: *Browser) callconv(.c) void {
+    if (pos != .secondary or !b.visible() or !b.canOpenExternal()) return;
+    const launcher = gtk.UriLauncher.new(b.page.url.ptr);
+    defer launcher.unref();
+    launcher.launch(@ptrCast(@alignCast(b.root.getRoot())), null, null, null);
+}
 fn addressPressed(click: *gtk.GestureClick, count: c_int, x: f64, y: f64, b: *Browser) callconv(.c) void {
     // Claim only the first click. Subsequent clicks position the caret or select a word.
     if (b.retired or count != 1 or b.editing() or b.address.getIconAtPos(@intFromFloat(x), @intFromFloat(y)) >= 0) return;
@@ -125,7 +142,7 @@ fn addressPressed(click: *gtk.GestureClick, count: c_int, x: f64, y: f64, b: *Br
     b.address.as(gtk.Editable).selectRegion(0, -1);
 }
 fn restoreAddress(_: *gtk.EventControllerFocus, b: *Browser) callconv(.c) void {
-    if (!b.retired) b.address.as(gtk.Editable).setText(b.page.url.ptr);
+    if (!b.retired) b.setAddress(b.page.url.ptr);
 }
 fn navigate(entry: *gtk.Entry, b: *Browser) callconv(.c) void {
     b.openUrl(std.mem.span(entry.as(gtk.Editable).getText()));
@@ -188,7 +205,7 @@ fn leaveAgent(_: *gtk.EventControllerFocus, b: *Browser) callconv(.c) void {
     if (!b.retired) b.agent.setActive(0);
 }
 fn selectAccess(btn: *gtk.Button, b: *Browser) callconv(.c) void {
-    if (!b.visible() or b.agent.getActive() == 0) return;
+    if (!b.visible() or !b.page.native() or b.agent.getActive() == 0) return;
     b.agent.setActive(0);
     _ = b.agent.as(gtk.Widget).grabFocus();
     for (std.enums.values(Page.Access), b.options) |mode, option| {
@@ -208,7 +225,7 @@ fn search(_: *gtk.Entry, b: *Browser) callconv(.c) void {
 fn newTab(b: *Browser) void {
     // Route typing to GTK immediately, even before Chromium acknowledges the tab.
     b.location();
-    b.address.as(gtk.Editable).setText("");
+    b.setAddress("");
     b.opening = true;
     b.page.send(.{ .op = "newTab" });
 }
@@ -236,6 +253,7 @@ pub const Browser = struct {
     canvas: *gtk.Overlay = undefined,
     selected: ?i64 = null,
     opening: bool = false,
+    edited: bool = false,
     retired: bool = false,
 
     fn button(b: *Browser, bar: *gtk.Box, icon: [*:0]const u8, tip: [*:0]const u8, comptime callback: *const fn (*gtk.Button, *Browser) callconv(.c) void) *gtk.Button {
@@ -255,7 +273,7 @@ pub const Browser = struct {
             b.find.as(gtk.Widget).setVisible(0);
             b.address.as(gtk.Widget).setVisible(1);
             b.find.as(gtk.Editable).setText("");
-            if (!b.opening or !b.page.blank) b.address.as(gtk.Editable).setText(b.page.url.ptr);
+            if (!b.opening or !b.page.blank) b.setAddress(b.page.url.ptr);
             if (refocus) _ = b.focusTarget().grabFocus();
             b.opening = false;
         }
@@ -352,7 +370,7 @@ pub const Browser = struct {
         return if (b.page.title.len != 0) b.page.title.ptr else "Browser";
     }
     fn syncAgent(b: *Browser) void {
-        const reason: ?[*:0]const u8 = if (b.page.stopped) "Restart Chromium first" else if (!b.page.available) "Agent access is active in another window" else null;
+        const reason: ?[*:0]const u8 = if (b.page.stopped) "Restart Chromium first" else if (!b.page.native()) "Return to the browser first" else if (!b.page.available) "Agent access is active in another window" else null;
         const access: Page.Access = if (b.page.stopped) .private else b.page.access;
         const mode = modes[@backingInt(access)];
         if (access == .private) b.access.as(gtk.Widget).removeCssClass("accent") else b.access.as(gtk.Widget).addCssClass("accent");
@@ -372,12 +390,15 @@ pub const Browser = struct {
     }
     pub fn sync(b: *Browser) void {
         const running = !b.page.stopped;
+        const kitty = running and b.page.view == .kitty;
+        const switched = kitty != (b.root.getVisible() == 0);
         const refocus = !running and b.hasFocus();
-        const blank = !running or b.page.blank;
+        const blank = !running or (b.page.blank and b.page.view != .inspector);
         const loading = running and b.page.loading;
         b.back.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.back));
         b.next.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.forward));
-        b.agent.as(gtk.Widget).setSensitive(@intFromBool(running));
+        if (!b.page.native()) b.agent.setActive(0);
+        b.agent.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.native()));
         b.syncActiveTab();
         b.syncAgent();
         b.transfer.as(gtk.Widget).setVisible(@intFromBool(b.page.download.len != 0 and running));
@@ -405,7 +426,15 @@ pub const Browser = struct {
         if (refocus) _ = b.reload.as(gtk.Widget).grabFocus();
         const field = b.address.as(gtk.Editable);
         const text = std.mem.span(field.getText());
-        if ((!b.editing() or (text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.page.url)) field.setText(b.page.url.ptr);
+        if ((!b.editing() or (!b.edited and text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.page.url)) b.setAddress(b.page.url.ptr);
+        b.syncExternal();
+        // Leave the PTY covered until the helper confirms the mirror is live.
+        if (switched) {
+            b.root.setVisible(@intFromBool(!kitty));
+            const term = b.term.widget();
+            if (kitty) term.queueDraw();
+            if (b.term.active_pane and term.getMapped() != 0) _ = (if (kitty) term else b.focusTarget()).grabFocus();
+        }
         b.term.updateTitle();
     }
     fn hasFocus(b: *Browser) bool {
@@ -426,6 +455,7 @@ pub const Browser = struct {
     }
     pub fn focusTarget(b: *Browser) *gtk.Widget {
         if (b.page.stopped) return b.reload.as(gtk.Widget);
+        if (b.page.view == .inspector) return b.view;
         if (b.find.as(gtk.Widget).getVisible() != 0) return b.find.as(gtk.Widget);
         return if (b.page.blank) b.address.as(gtk.Widget) else b.view;
     }
@@ -450,13 +480,37 @@ pub const Browser = struct {
         b.sync();
         b.location();
     }
+    fn setAddress(b: *Browser, text: [*:0]const u8) void {
+        b.address.as(gtk.Editable).setText(text);
+        b.edited = false;
+    }
+    fn canOpenExternal(b: *Browser) bool {
+        return !b.page.stopped and !b.opening and !b.page.blank and !b.page.loading and
+            std.mem.eql(u8, std.mem.span(b.address.as(gtk.Editable).getText()), b.page.url) and completeAddress(b.page.url);
+    }
+    fn syncExternal(b: *Browser) void {
+        b.address.setIconSensitive(.secondary, @intFromBool(b.canOpenExternal()));
+    }
+    fn openChromium(b: *Browser) void {
+        var buf: [4097]u8 = undefined;
+        const url = if (b.editing() and b.edited)
+            address(&buf, std.mem.span(b.address.as(gtk.Editable).getText())) orelse return b.term.server.notifyMessage("Enter a complete web address or start a search with ?")
+        else if (b.canOpenExternal())
+            b.page.url
+        else
+            return b.term.server.notifyMessage("Enter an address with Ctrl+L first");
+        for ([_][:0]const u8{ "chromium", "chromium-browser" }) |program| {
+            if (@import("../../util/proc.zig").start(&.{ program, url })) return;
+        }
+        b.term.server.notifyMessage("Could not start the system Chromium browser");
+    }
     pub fn openUrl(b: *Browser, input: []const u8) void {
         if (b.retired) return;
         var buf: [4097]u8 = undefined;
         const url = address(&buf, input) orelse return b.term.server.notifyMessage("Enter a web address or start a DuckDuckGo search with ?");
         _ = b.view.grabFocus();
         b.page.send(.{ .op = "navigate", .url = url });
-        b.address.as(gtk.Editable).setText(url.ptr);
+        b.setAddress(url.ptr);
     }
     fn findMatch(b: *Browser, backward_match: bool) void {
         b.page.send(.{ .op = "find", .text = std.mem.span(b.find.as(gtk.Editable).getText()), .backward = backward_match });
@@ -484,11 +538,45 @@ pub const Browser = struct {
     pub fn zoom(b: *Browser, step: f64) void {
         if (!b.page.stopped) b.page.zoom(if (step > 0) 1 else if (step < 0) -1 else 0);
     }
+    fn toggleKitty(b: *Browser) void {
+        if (b.page.stopped or b.page.switching != null or b.page.active == null) return;
+        if (b.page.view == .inspector) return b.term.server.notifyMessage("Close DevTools with F12 before switching to Kitty");
+        if (b.page.kitty_allowed) return b.page.toggle(.kitty);
+        const dialog = adw.AlertDialog.new("Show this page in Kitty?", "Anyone attached to this terminal can view and control this page while Kitty is active. Press Ctrl+Shift+U to return to the browser.");
+        dialog.addResponse("cancel", "Cancel");
+        dialog.addResponse("show", "Show in Kitty");
+        dialog.setDefaultResponse("cancel");
+        dialog.setCloseResponse("cancel");
+        // Don't transfer confirmation to a tab opened while the dialog is up.
+        b.page.kitty_prompt = b.page.active;
+        b.page.refs += 1;
+        _ = adw.AlertDialog.signals.response.connect(dialog, *Page, &kittyAnswered, b.page, .{});
+        dialog.as(adw.Dialog).present(b.root);
+    }
+    fn kittyAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *Page) callconv(.c) void {
+        defer p.release();
+        const b = p.owner orelse return;
+        if (!b.visible() or !b.term.active_pane or p.stopped or !p.native() or p.kitty_prompt != p.active or !std.mem.eql(u8, std.mem.span(response), "show")) return;
+        p.kitty_allowed = true;
+        p.toggle(.kitty);
+    }
     pub fn key(b: *Browser, keyval: c_uint, mods: u4) bool {
-        if (!b.visible()) return false;
+        if (b.retired or b.term.copy_mode != null) return false;
         const k = gdk.keyvalToLower(keyval);
         const ctrl_shift = keys.ctrl | keys.shift;
-        if (k == gdk.KEY_F11 or k == gdk.KEY_F12 or ((mods == keys.ctrl or mods == ctrl_shift) and k == 'n')) return true;
+        if (mods == ctrl_shift and k == 'u') {
+            b.toggleKitty();
+            return true;
+        }
+        if (!b.visible()) return false;
+        if (k == gdk.KEY_F12) {
+            if (mods == 0 and !b.page.stopped) {
+                _ = b.view.grabFocus();
+                b.page.toggle(.inspector);
+            }
+            return true;
+        }
+        if (k == gdk.KEY_F11 or ((mods == keys.ctrl or mods == ctrl_shift) and k == 'n')) return true;
         if (b.page.stopped) {
             if (mods == keys.ctrl and k == 'r') b.retry() else return false;
             return true;
@@ -511,6 +599,7 @@ pub const Browser = struct {
             return true;
         }
         if (mods == ctrl_shift) switch (k) {
+            gdk.KEY_Return, gdk.KEY_KP_Enter => b.openChromium(),
             '+' => b.zoom(1),
             'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
             'i', 'j', 'c', 't' => {},
@@ -543,7 +632,7 @@ pub const Browser = struct {
             b.findMatch(true);
         } else if (mods == 0 and k == gdk.KEY_Escape and (b.editing() or b.find.as(gtk.Widget).getVisible() != 0)) {
             b.searching(false);
-            b.address.as(gtk.Editable).setText(b.page.url.ptr);
+            b.setAddress(b.page.url.ptr);
         } else if (mods == 0 and k == gdk.KEY_Escape and b.page.loading) {
             b.page.send(.{ .op = "stop" });
         } else return false;
@@ -556,8 +645,9 @@ fn completeAddress(url: []const u8) bool {
 }
 
 fn address(buf: *[4097]u8, input: []const u8) ?[:0]const u8 {
+    if (input.len > 4096) return null;
     const s = std.mem.trim(u8, input, " \t\r\n");
-    if (s.len == 0 or s.len > 4096) return null;
+    if (s.len == 0) return null;
     if (s[0] == '?') {
         const glib = @import("glib");
         const query = std.mem.trim(u8, s[1..], " ");
@@ -576,6 +666,9 @@ fn address(buf: *[4097]u8, input: []const u8) ?[:0]const u8 {
 
 test "browser accepts web addresses and local development ports, never executable schemes" {
     var buf: [4097]u8 = undefined;
+    var long: [4097]u8 = @splat('a');
+    @memcpy(long[0..20], "https://example.org/");
+    try std.testing.expect(address(&buf, &long) == null);
     try std.testing.expectEqualStrings("http://localhost:8080/demo", address(&buf, "localhost:8080/demo").?);
     try std.testing.expectEqualStrings("https://example.com", address(&buf, "example.com").?);
     try std.testing.expectEqualStrings("https://duckduckgo.com/?q=red%20%26%20blue", address(&buf, "?red & blue").?);

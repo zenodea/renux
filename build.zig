@@ -90,16 +90,20 @@ pub fn build(b: *std.Build) void {
             const pane = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
             pane.addCSourceFiles(.{
                 .root = b.path("src/blocks/web"),
-                .files = &.{ "pane.c", "input.c", "clipboard.c" },
+                .files = &.{ "pane.c", "input.c", "clipboard.c", "surface.c" },
                 .flags = &.{ "-std=gnu17", "-DWLR_USE_UNSTABLE" },
             });
             pane.linkSystemLibrary("wlroots-0.20", .{ .use_pkg_config = .force });
-            for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1" }) |lib|
+            for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" }) |lib|
                 pane.linkSystemLibrary(lib, .{});
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
-            const dir = "lib/renux/browser-ui/";
+            const dir = "lib/renux/browser-v4/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
-            inline for (.{ "tabs.py", "native.py", "downloads.py", "extension/manifest.json", "extension/worker.js", "extension/document.js" }) |name|
+            inline for (.{
+                "tabs.py",                    "native.py",           "downloads.py",          "mirror.py",                "surface.py",
+                "extension/manifest.json",    "extension/worker.js", "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
+                "extension/devtools_page.js",
+            }) |name|
                 b.installFile("src/blocks/web/" ++ name, dir ++ name);
             inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|
                 b.installFile("scripts/rex_blocks/web/" ++ name, dir ++ "web/" ++ name);

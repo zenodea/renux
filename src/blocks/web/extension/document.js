@@ -1,16 +1,67 @@
 // Called by the service worker, never registered as a content script.
-async function documentAction(tabId, method, args) {
-    const tab = await chrome.tabs.get(tabId);
-    if (!/^https?:\/\//.test(tab.url)) throw new Error('Expected an HTTP or HTTPS page');
-    const url = new URL(tab.url);
-    if (url.username || url.password) throw new Error('Unsupported page URL');
+function webPage(address) {
+    if (!/^https?:\/\//.test(address)) return false;
+    const url = new URL(address);
+    return !url.username && !url.password;
+}
+
+// No await between the worker's grant check and dispatching a control action.
+async function documentAction(tab, method, args) {
+    if (!webPage(tab.url)) throw new Error('Unsupported page URL');
     const [reply] = await chrome.scripting.executeScript({
-        target: {tabId, frameIds: [0]}, world: 'ISOLATED', injectImmediately: true,
-        func: runDocumentAction, args: [url.origin, method, args],
+        target: {tabId: tab.id, frameIds: [0]}, world: 'ISOLATED', injectImmediately: true,
+        func: runDocumentAction, args: [new URL(tab.url).origin, method, args],
     });
     if (!reply?.result) throw new Error('Page unavailable');
     if (reply.result.error) throw new Error(reply.result.error);
     return reply.result;
+}
+
+async function surface(tab, issued) {
+    const tabId = tab.id;
+    if (!issued || issued.mode !== 'control' || !(tabId > 0) || !tab.active || tab.pendingUrl ||
+        tab.status !== 'complete' || !webPage(tab.url)) throw Error('Expected a loaded web page');
+    // An exposed Chromium toolbar or a docked inspector is not web content.
+    const [win, frames] = await Promise.all([chrome.windows.get(tab.windowId),
+        chrome.webNavigation.getAllFrames({tabId})]);
+    if (win.state !== 'fullscreen' || win.width !== tab.width || win.height !== tab.height)
+        throw Error('Page does not cover the surface');
+    const main = frames?.find(frame => frame.frameId === 0);
+    const origin = new URL(tab.url).origin;
+    if (issued !== grant || !main?.documentId || main.url !== tab.url || frames.some(frame =>
+        frame.errorOccurred || (!['about:blank', 'about:srcdoc'].includes(frame.url) &&
+        (!webPage(frame.url) || new URL(frame.url).origin !== origin)))) throw Error('Unsafe frame');
+    const [reply] = await chrome.scripting.executeScript({
+        target: {tabId, documentIds: [main.documentId]}, world: 'ISOLATED', injectImmediately: true,
+        func: safeSurface, args: [tab.url, frames.length],
+    });
+    if (issued !== grant || !reply?.result || reply.documentId !== main.documentId) throw Error('Unsafe surface');
+    return {url: tab.url.split(/[?#]/)[0], tabId, documentId: main.documentId};
+}
+
+// Walk live documents too: a blank or sandboxed frame may have an opaque origin.
+function safeSurface(address, frameCount) {
+    if (window !== top || location.href !== address || self.origin !== location.origin ||
+        document.visibilityState !== 'visible' || innerWidth <= 0 || innerHeight <= 0) return false;
+    const roots = [document];
+    let seen = 0;
+    for (const root of roots) {
+        if (root.nodeType === Node.DOCUMENT_NODE) {
+            if (!root.body || root.designMode !== 'off' || root.defaultView.origin !== self.origin) return false;
+            frameCount--;
+        }
+        if (root.querySelector('form,input,textarea,select,[contenteditable],[role="textbox" i],[role="searchbox" i],fencedframe,object,embed')) return false;
+        for (const el of root.querySelectorAll('*')) {
+            if (++seen > 50000) return false;
+            const shadow = chrome.dom.openOrClosedShadowRoot(el);
+            if (shadow) roots.push(shadow);
+            if (el.matches('iframe,frame')) {
+                if (!el.contentDocument) return false;
+                roots.push(el.contentDocument);
+            }
+        }
+    }
+    return frameCount === 0;
 }
 
 // Chrome serializes this function without its surrounding scope.
@@ -42,6 +93,13 @@ function runDocumentAction(origin, method, args) {
         return {y: scrollY};
     }
     if (!document.body) return fail('Page not ready');
+    if (method === 'performance') {
+        const [nav] = performance.getEntriesByType('navigation');
+        return {metrics: {Nodes: document.getElementsByTagName('*').length,
+            Resources: performance.getEntriesByType('resource').length,
+            DomContentLoaded: Math.round(nav?.domContentLoadedEventEnd || 0),
+            Load: Math.round(nav?.loadEventEnd || 0)}};
+    }
     if (method === 'viewport') {
         const {scrollWidth, scrollHeight} = document.scrollingElement || document.body;
         return {x: scrollX, y: scrollY, width: innerWidth, height: innerHeight, scrollWidth, scrollHeight};

@@ -81,7 +81,7 @@ async def ready(fd, writing=False):
         remove(fd)
 
 
-async def input_frames(reader, fd, read_only=False):
+async def input_frames(reader, fd, browser_pty=False):
     # Rex -> plugin: type byte, big-endian payload length, then input or four dimensions.
     try:
         while True:
@@ -90,10 +90,11 @@ async def input_frames(reader, fd, read_only=False):
                 raise ValueError('Terminal input frame too large')
             payload = await reader.readexactly(length)
             if kind == 1:
-                if read_only:
-                    continue
                 data = memoryview(payload)
                 while data:
+                    # Only the authenticated browser session puts its PTY in raw mode.
+                    if browser_pty and termios.tcgetattr(fd)[3] & termios.ICANON:
+                        break
                     try:
                         data = data[os.write(fd, data):]
                     except BlockingIOError:
@@ -147,6 +148,10 @@ class Block:
         self.master, slave = os.openpty()
         try:
             resize(slave, **size)
+            if isinstance(self.app, browser.Integration):
+                attrs = termios.tcgetattr(slave)
+                attrs[3] = termios.ICANON  # Private, without echo, even before exec.
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
             os.set_blocking(self.master, False)
             # Acquire the controlling terminal after setsid and before exec.
             launch = 'import os,fcntl,termios,sys; fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])'
@@ -219,7 +224,7 @@ class Block:
         # Rex keeps a single stream across client reconnects. An agent can start
         # the app before its first client: drain the PTY while waiting for it.
         # Don't discard the start of a Kitty transfer before Rex attaches.
-        images = isinstance(self.app, editor.Integration)
+        images = isinstance(self.app, (editor.Integration, browser.Integration))
         while True:
             if images and len(self.pending) >= 1024 * 1024:
                 await self.attached.wait()

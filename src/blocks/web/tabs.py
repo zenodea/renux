@@ -18,6 +18,8 @@ sys.path.insert(0, str(here))
 if here.parts[-3:] == ('src', 'blocks', 'web'):
     sys.path.insert(1, str(here.parents[2] / 'scripts/rex_blocks'))
 import downloads
+import mirror
+from surface import Surface
 from web import actions
 
 
@@ -37,8 +39,14 @@ def register(home):
 
 
 class Toolbar:
-    def __init__(self, emit, home):
+    def __init__(self, emit, home, block, surface):
         self.emit = emit
+        self.block = block
+        self.surface = surface
+        self.mirroring = None
+        self.session = 0
+        self.inspecting = False
+        self.inspector_change = asyncio.Event()
         self.folder = home / 'Downloads'
         self.download = None
         self.active = None
@@ -54,8 +62,15 @@ class Toolbar:
             await self.writer.drain()
 
     async def forward(self, method, args):
-        if self.active is None:
-            raise RuntimeError('Chromium is starting')
+        if method in ('screenshot', 'visual', 'click_at', 'scroll_at'):
+            if self.actions.mode != 'control':
+                raise RuntimeError('Control required')
+            return await self.surface.visual(method, args, self.extension)
+        return await self.extension(method, args)
+
+    async def extension(self, method, args):
+        if self.active is None or self.mirroring or self.inspecting:
+            raise RuntimeError('Page is unavailable')
         self.serial += 1
         future = self.pending = asyncio.get_running_loop().create_future()
         try:
@@ -68,9 +83,54 @@ class Toolbar:
             self.pending = None
 
     async def access(self, mode):
-        self.actions.access(mode if self.actions.available else 'private')
+        self.surface.invalidate()
+        allowed = self.actions.available and not self.mirroring and not self.inspecting
+        self.actions.access(mode if allowed else 'private')
         await self.send(dict(op='agentAccess', mode=self.actions.mode, tabId=self.active))
         await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available))
+
+    async def share(self, tab, blank):
+        self.session += 1
+        session = self.session
+
+        async def started():
+            await self.send(dict(op='sharing', stream=session, tabId=tab))
+            await self.emit(dict(event='mirror', active=True))
+
+        async def navigate(command):
+            await self.send(dict(command, stream=session, tabId=tab))
+
+        try:
+            if tab != self.active or not self.actions.available or self.inspecting:
+                raise RuntimeError
+            await mirror.run(self.block, self.surface, navigate, started, blank)
+        except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
+            await self.emit(dict(event='error', message='Kitty view unavailable. Check the local Rex plugin.'))
+        finally:
+            self.mirroring = None
+            await self.send(dict(op='sharing', stream=None))
+            await self.emit(dict(event='mirror', active=False))
+
+    async def stop_sharing(self):
+        if self.mirroring:
+            task = self.mirroring
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.mirroring = None
+
+    async def inspect(self):
+        self.inspecting = True  # Remain private until the extension confirms closure.
+        self.inspector_change.clear()
+        await self.access('private')
+        try:
+            await self.surface.inspector()
+            # The extension page's port, not the keypress, confirms DevTools.
+            async with asyncio.timeout(3):
+                await self.inspector_change.wait()
+        except (OSError, RuntimeError):
+            if self.inspecting:
+                await self.emit(dict(event='inspector', active=True))
+                await self.emit(dict(event='error', message='Cannot confirm DevTools state. Sharing is paused until DevTools closes.'))
 
     async def receive(self, server):
         async with asyncio.timeout(10):
@@ -90,9 +150,23 @@ class Toolbar:
                         else:
                             self.pending.set_result(msg['result'])
                     continue
+                if msg['event'] == 'invalidate':
+                    if msg.get('tabId') == self.active:
+                        self.surface.invalidate()
+                    continue
+                if msg['event'] == 'stopSharing':
+                    if msg['stream'] == self.session:
+                        await self.stop_sharing()
+                    continue
+                if msg['event'] == 'inspector':
+                    self.inspecting = msg['active']
+                    self.inspector_change.set()
+                    await self.stop_sharing()
+                    await self.access('private')
                 if msg['event'] == 'state':
                     if self.active != msg['active']:
                         self.active = msg['active']
+                        await self.stop_sharing()
                         await self.actions.ready.wait()
                         await self.access('private')
                     self.connected.set()
@@ -114,6 +188,18 @@ class Toolbar:
             if op == 'agentAccess':
                 # A click on a disappearing tab must never grant its successor access.
                 await self.access(command['mode'] if command.get('tabId') == self.active else 'private')
+            elif op == 'terminal':
+                await self.access('private')
+                if command.get('show'):
+                    if not self.mirroring:
+                        self.mirroring = asyncio.create_task(self.share(command.get('tabId'), command.get('blank', False)))
+                else:
+                    await self.stop_sharing()
+                    await self.emit(dict(event='mirror', active=False))
+            elif self.mirroring:
+                continue
+            elif op == 'inspector':
+                await self.inspect()
             elif op in ('save', 'discard'):
                 item = self.download
                 if not item or item['guid'] != command['guid']:
@@ -137,16 +223,26 @@ async def run(home, chrome, display, block, reader, emit, stop):
     extension = register(home)
     env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(home), XDG_RUNTIME_DIR=str(home),
                WAYLAND_DISPLAY=str(display), XDG_SESSION_TYPE='wayland', LANG='C.UTF-8')
-    toolbar = Toolbar(emit, home)
-    with socket.socket(socket.AF_UNIX) as server:
+    # Dock native DevTools in this one embedded window. Nothing is written to
+    # the user's desktop profile, and no debugging port or pipe is opened.
+    prefs = home / '.config/chromium/Default/Preferences'
+    prefs.parent.mkdir()
+    prefs.write_text(json.dumps({
+        'devtools': {'preferences': {'currentDockState': '"bottom"'}},
+        # Saving a password in this short-lived profile would be misleading.
+        'credentials_enable_service': False,
+        'profile': {'password_manager_enabled': False},
+    }))
+    with socket.socket(fileno=int(os.environ['RENUX_SURFACE_FD'])) as channel, socket.socket(socket.AF_UNIX) as server:
+        toolbar = Toolbar(emit, home, block, Surface(channel))
         server.bind(str(home / 'toolbar.sock'))
         server.listen(1)
         server.setblocking(False)
-        # Kiosk hides Chromium's own controls in our *private* Wayland display.
-        # The normal browser still owns tabs, navigation, sandbox and rendering.
+        # Fullscreen only covers the private Wayland surface. Unlike kiosk mode,
+        # it keeps Chromium's built-in F12 inspector available.
         proc = await asyncio.create_subprocess_exec(
             chrome, '--ozone-platform=wayland', '--no-first-run', '--no-default-browser-check',
-            '--kiosk', f'--load-extension={extension}', 'about:blank', cwd=home, env=env,
+            '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home, env=env,
             start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         jobs = [asyncio.create_task(coro) for coro in (
@@ -158,6 +254,8 @@ async def run(home, chrome, display, block, reader, emit, stop):
                 task.result()
         finally:
             jobs.append(gate)
+            if toolbar.mirroring:
+                jobs.append(toolbar.mirroring)
             for task in jobs:
                 task.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
@@ -203,7 +301,7 @@ async def main():
             await writer.drain()
 
     try:
-        with tempfile.TemporaryDirectory(prefix='renux-tabs-', dir='/tmp') as home:
+        with tempfile.TemporaryDirectory(prefix='renux-tabs-') as home:
             await run(Path(home), chrome, display, sys.argv[2], reader, emit, stop)
         await emit(dict(event='closed'))
     except asyncio.IncompleteReadError:

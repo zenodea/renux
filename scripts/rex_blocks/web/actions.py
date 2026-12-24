@@ -8,6 +8,10 @@ from .runtime import bind, endpoint, same_user
 
 _LIMIT = 60 * 1024
 _TARGET = {'type': 'string', 'minLength': 1, 'maxLength': 256}
+_POINT = dict(revision={'type': 'string', 'minLength': 24, 'maxLength': 24},
+              x={'type': 'integer', 'minimum': 0, 'maximum': 959},
+              y={'type': 'integer', 'minimum': 0, 'maximum': 719})
+_DELTA = {'type': 'integer', 'minimum': -2000, 'maximum': 2000}
 
 
 def _method(description, **fields):
@@ -25,6 +29,9 @@ _OBSERVE = {
     'forms': _method('List form controls without their values.'),
     'snapshot': _method('List page elements with opaque action targets.'),
     'viewport': _method('Read viewport dimensions and scroll position.'),
+    'console': _method('Recent console levels and counts, without message text.'),
+    'network': _method('Recent request types, methods, status and timing. No URLs or bodies.'),
+    'performance': _method('Read page timing and document metrics.'),
 }
 METHODS = {
     **_OBSERVE,
@@ -36,8 +43,11 @@ METHODS = {
     'click': _method('Click a snapshot target.', target=_TARGET),
     'focus': _method('Focus a snapshot target.', target=_TARGET),
     'fill': _method('Fill a snapshot target.', target=_TARGET, text={'type': 'string', 'maxLength': 4096}),
-    'scroll': _method('Scroll by a nonzero number of pixels, positive down.',
-                      dy={'type': 'integer', 'minimum': -2000, 'maximum': 2000}),
+    'scroll': _method('Scroll by a nonzero number of pixels, positive down.', dy=_DELTA),
+    'screenshot': _method('Control: bounded JPEG of the visible web page, without desktop UI.'),
+    'visual': _method('Control: capture a JPEG and get a single-use image revision for 45 seconds.'),
+    'click_at': _method('Click a point in a fresh visual capture, in image pixels.', **_POINT),
+    'scroll_at': _method('Scroll at an image point. Positive dy scrolls down.', **_POINT, dy=_DELTA),
 }
 
 
@@ -49,9 +59,9 @@ def _validate(method, args):
         raise ValueError('Unexpected browser arguments')
     for key, value in args.items():
         schema = fields[key]
-        if key == 'dy':
-            if type(value) is not int or not 0 < abs(value) <= schema['maximum']:
-                raise ValueError('Invalid scroll distance')
+        if schema['type'] == 'integer':
+            if type(value) is not int or not schema['minimum'] <= value <= schema['maximum'] or (key == 'dy' and not value):
+                raise ValueError('Invalid point or scroll distance')
         elif (not isinstance(value, str) or not schema.get('minLength', 0) <= len(value) <= schema['maxLength']
               or '\0' in value or (key != 'text' and not value.isprintable())
               or any(0xd800 <= ord(c) <= 0xdfff for c in value)):
@@ -101,6 +111,10 @@ async def request(block_id, method, args):
             raise RuntimeError('Agent access is Private')
         if reply.get('error') == 'observe':
             raise RuntimeError('This action requires Control access')
+    if method in ('screenshot', 'visual'):
+        raise RuntimeError('Visual capture needs a loaded page without forms, editable fields, cross-origin frames or popups.')
+    if method in ('click_at', 'scroll_at'):
+        raise RuntimeError('Check the page and take a fresh visual before retrying this point.')
     raise RuntimeError('Browser action failed. Check the page before retrying.')
 
 
