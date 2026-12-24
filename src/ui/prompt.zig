@@ -81,7 +81,7 @@ pub const Picker = struct {
             row.* = .{
                 .widget = undefined,
                 .id = try alloc.dupe(u8, item.id),
-                .haystack = try searchText(alloc, item),
+                .haystack = try filterdialog.searchText(alloc, &.{ item.title, item.subtitle, item.detail }),
             };
         }
         const text = try gpa.alloc(u8, text_len + 1);
@@ -217,9 +217,11 @@ pub const Picker = struct {
     }
 
     fn filter(p: *Picker, query: []const u8) void {
+        const typed = filterdialog.fold(std.heap.c_allocator, query) catch return;
+        defer std.heap.c_allocator.free(typed);
         var first: ?*gtk.ListBoxRow = null;
         for (p.rows) |row| {
-            const match = filterdialog.matchesWords(row.haystack, query);
+            const match = filterdialog.rank(row.haystack, typed) != null;
             row.widget.as(gtk.Widget).setVisible(@intFromBool(match));
             if (match and first == null) first = row.widget;
         }
@@ -381,17 +383,3 @@ const icon_names = std.StaticStringMap([:0]const u8).initComptime(.{
     .{ "gear", "emblem-system-symbolic" },
     .{ "plus", "list-add-symbolic" },
 });
-
-fn searchText(alloc: std.mem.Allocator, item: Item) ![]const u8 {
-    const buf = try alloc.alloc(u8, item.title.len + item.subtitle.len + item.detail.len + 2);
-    var at: usize = 0;
-    for ([_][]const u8{ item.title, item.subtitle, item.detail }, 0..) |field, i| {
-        if (i != 0) {
-            buf[at] = ' ';
-            at += 1;
-        }
-        _ = std.ascii.lowerString(buf[at..][0..field.len], field);
-        at += field.len;
-    }
-    return buf;
-}

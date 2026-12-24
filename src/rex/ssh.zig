@@ -68,6 +68,31 @@ pub fn normalizeUrl(allocator: std.mem.Allocator, typed: []const u8) ![]u8 {
     return allocator.dupe(u8, raw);
 }
 
+/// Whether what is typed and shown over this address can be read on its way: plain HTTP to
+/// anything but this computer and Tailscale's addresses, whose network encrypts it.
+pub fn unencrypted(url: []const u8) bool {
+    const scheme = "http://";
+    if (!std.mem.startsWith(u8, url, scheme)) return false;
+    var host = url[scheme.len..];
+    host = host[0 .. std.mem.indexOfAny(u8, host, "/?#") orelse host.len];
+    if (std.mem.lastIndexOfScalar(u8, host, '@')) |at| host = host[at + 1 ..];
+    if (std.mem.startsWith(u8, host, "[")) {
+        const v6 = host[1 .. std.mem.indexOfScalar(u8, host, ']') orelse host.len];
+        return !std.mem.eql(u8, v6, "::1") and !std.ascii.startsWithIgnoreCase(v6, "fd7a:115c:a1e0:");
+    }
+    host = host[0 .. std.mem.indexOfScalar(u8, host, ':') orelse host.len];
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".ts.net")) return false;
+    const ip = std.Io.net.Ip4Address.parse(host, 0) catch return true;
+    return ip.bytes[0] != 127 and !(ip.bytes[0] == 100 and ip.bytes[1] & 0xC0 == 64);
+}
+
+test unencrypted {
+    for ([_][]const u8{ "https://box", "ssh://me@box", "unix:///run/rex.sock", "http://127.0.0.1:8765", "http://localhost:8765/", "http://[::1]:8765", "http://100.101.102.103:8765", "http://mac.tail0000.ts.net", "http://[fd7a:115c:a1e0::1]:8765" }) |url|
+        try std.testing.expect(!unencrypted(url));
+    for ([_][]const u8{ "http://192.168.1.20:8765", "http://box:8765", "http://100.1.2.3", "http://127.0.0.1.example.com", "http://127.0.0.1@example.com", "http://[2001:db8::1]:8765" }) |url|
+        try std.testing.expect(unencrypted(url));
+}
+
 fn validSocket(path: []const u8) bool {
     if (path.len < 2 or path[0] != '/') return false;
     // Colons change the meaning of OpenSSH's -L argument; no shell ever sees this path.

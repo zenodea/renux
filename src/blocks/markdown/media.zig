@@ -53,6 +53,11 @@ pub const Cache = struct {
             c.len += 1;
             return;
         }
+        // A closed expander's child is not in the ordinary widget tree.
+        if (gobject.ext.cast(gtk.Expander, root)) |e| {
+            if (e.getChild()) |body| c.collect(body);
+            return;
+        }
         var child = root.getFirstChild();
         while (child) |w| : (child = w.getNextSibling()) c.collect(w);
     }
@@ -65,14 +70,14 @@ pub const Cache = struct {
     }
 };
 
-pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
+pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, text: []const u8, alt: []const u8) *gtk.Widget {
     const box = gtk.Box.new(.vertical, 4);
     const status = gtk.Label.new("Loading…");
     status.as(gtk.Widget).addCssClass("caption");
     status.setWrap(1);
     status.setWrapMode(.word_char);
-    const text = if (alt.len != 0 and std.mem.eql(u8, kind, "image")) alt else source;
-    const valid = glib.utf8MakeValid(@ptrCast(text.ptr), @intCast(@min(text.len, 32 * 1024)));
+    const shown = if (alt.len != 0 and std.mem.eql(u8, kind, "image")) alt else text;
+    const valid = glib.utf8MakeValid(@ptrCast(shown.ptr), @intCast(@min(shown.len, 32 * 1024)));
     defer glib.free(valid);
     const fallback = gtk.Label.new(valid);
     fallback.setSelectable(1);
@@ -83,12 +88,12 @@ pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, source: []co
     box.append(fallback.as(gtk.Widget));
     const root = box.as(gtk.Widget);
     const k = std.meta.stringToEnum(Kind, kind) orelse return unavailable(box);
-    if (source.len == 0) return unavailable(box);
-    if (k == .image and !relative(source)) {
+    if (text.len == 0) return unavailable(box);
+    const source = if (k != .image) text else projectPath(text) orelse {
         status.setXalign(0);
         status.setText("External image blocked");
         return root;
-    }
+    };
     if (k != .image) fallback.as(gtk.Widget).addCssClass("monospace");
     const max_source: usize = if (k == .image) 4096 else 16384;
     if (source.len > max_source) return unavailable(box);
@@ -112,9 +117,14 @@ pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, source: []co
     return root;
 }
 
-fn relative(source: []const u8) bool {
-    const path = std.mem.trim(u8, source, " \t\r\n");
-    return path.len > 0 and path[0] != '/' and std.mem.findAny(u8, path, ":\\\x00\r\n") == null;
+/// The project file an image names, or null for anything outside the project.
+/// As on GitHub, a query such as ?raw=true doesn't matter and a leading slash
+/// is the project's root. The host still checks where the path leads.
+pub fn projectPath(source: []const u8) ?[]const u8 {
+    const all = std.mem.trim(u8, source, " \t\r\n");
+    const path = all[0 .. std.mem.findAny(u8, all, "?#") orelse all.len];
+    if (path.len == 0 or std.mem.startsWith(u8, path, "//") or std.mem.findAny(u8, path, ":\\\x00\r\n") != null) return null;
+    return path;
 }
 
 fn unavailable(box: *gtk.Box) *gtk.Widget {
@@ -166,6 +176,7 @@ const Load = struct {
     bytes: []u8 = &.{},
     offset: usize = 0,
     texture: ?*gdk.Texture = null,
+    problem: ?[:0]u8 = null,
 
     fn create(tv: *TermView, box: *gtk.Box, kind: Kind, source: []const u8) !*Load {
         const doc = tv.document orelse return error.NoDocument;
@@ -191,6 +202,7 @@ const Load = struct {
 
     fn free(j: *Load) void {
         if (j.texture) |t| t.as(gobject.Object).unref();
+        if (j.problem) |text| gpa.free(text);
         if (j.timer != 0) _ = glib.Source.remove(j.timer);
         j.owner.clear();
         j.cancel.unref();
@@ -272,6 +284,8 @@ const Load = struct {
             // Typing can supersede the page before its first asset request.
             // Keep its existing picture until the next poll, not on file errors.
             j.unchanged = j.previous != null and j.offset == 0 and std.mem.eql(u8, result.err.message, "Document changed while loading this asset");
+            // The host says whether Node, its packages or the figure's source is at fault.
+            if (j.kind != .image) j.problem = gpa.dupeSentinel(u8, result.err.message, 0) catch null;
             return j.finish();
         }
         const mime = std.meta.stringToEnum(Mime, json.str(result.ok, "mime") orelse return j.finish()) orelse return j.finish();
@@ -333,7 +347,8 @@ const Load = struct {
                 if (reserve(texture)) return display(box, j.kind, texture, j.source, j.generation);
             }
         };
-        _ = unavailable(box);
+        const status = unavailable(box).getFirstChild().?;
+        if (j.problem) |text| gobject.ext.cast(gtk.Label, status).?.setText(text);
     }
 };
 
@@ -386,7 +401,7 @@ fn raster(data: []const u8) ?*gdk.Texture {
     return gdk.Texture.newFromBytes(bytes, null);
 }
 
-fn webpSize(data: []const u8) ?[2]u32 {
+pub fn webpSize(data: []const u8) ?[2]u32 {
     if (data.len < 30 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WEBP")) return null;
     const kind = data[12..16];
     if (std.mem.eql(u8, kind, "VP8X") and data[20] & 2 == 0) return .{
@@ -408,7 +423,8 @@ fn svg(data: []const u8, cancel: *gio.Cancellable) ?*gdk.Texture {
     // No base URI: librsvg cannot resolve files or network references. Allow
     // local fragments (MathJax glyphs) but not embedded raster images or SVGZ.
     if (std.mem.startsWith(u8, data, "\x1f\x8b") or std.mem.findScalar(u8, data, 0) != null or !std.unicode.utf8ValidateSlice(data)) return null;
-    for ([_][]const u8{ "<!doctype", "<!entity", "<image", ":image", "feimage", "data:", "@import", "<script", "foreignobject" }) |tag| {
+    // The host drops harmless extras first; see the SVG policy in markdown/assets.py.
+    for ([_][]const u8{ "<!doctype", "<!entity", "<image", ":image", "feimage", "\"data:", "'data:", "(data:", "@import", "<script", "foreignobject" }) |tag| {
         if (std.ascii.findIgnoreCase(data, tag) != null) return null;
     }
     const handle = rsvg.Handle.newFromData(data.ptr, data.len, null) orelse return null;
@@ -606,13 +622,15 @@ test "Markdown live revisions reuse the equation texture and zoom it with the do
     var tv: TermView = undefined;
     tv.document = null; // No host: a cache miss can only show the fallback.
     const old = widget(&tv, &cache, "math", "x", "");
-    root.append(old);
+    const section = gtk.Expander.new("Closed");
+    section.setChild(old);
+    root.append(section.as(gtk.Widget));
     display(gobject.ext.cast(gtk.Box, old).?, .math, texture, "x", @splat('0'));
     cache.collect(page);
     try std.testing.expect(cache.find(.mermaid, "x") == null);
     try std.testing.expect(cache.find(.math, "y") == null);
     const replacement = widget(&tv, &cache, "math", "x", "");
-    root.remove(old);
+    root.remove(section.as(gtk.Widget));
     root.append(replacement);
     const button = replacement.getFirstChild().?;
     const pic = gobject.ext.cast(gtk.Picture, button.getFirstChild().?) orelse return error.MissingImage;
@@ -631,9 +649,10 @@ test "Markdown live revisions reuse the equation texture and zoom it with the do
 }
 
 test "Markdown image references stay on the host and chunks have exact bounds" {
-    try std.testing.expect(relative("../images/a%20b.png"));
-    for ([_][]const u8{ "HTTPS://example.com/a.png", " //example.com", "data:image/png;base64,AA==", "file:///tmp/abc", "/etc/passwd", "\\\\server", "x\x00.png" }) |src| {
-        try std.testing.expect(!relative(src));
+    try std.testing.expectEqualStrings("../images/a%20b.png", projectPath("../images/a%20b.png").?);
+    try std.testing.expectEqualStrings("/docs/a.png", projectPath("/docs/a.png?raw=true#top").?);
+    for ([_][]const u8{ "HTTPS://example.com/a.png?raw=true", " //example.com", "data:image/png;base64,AA==", "file:///tmp/abc", "?raw=true", "\\\\server", "x\x00.png" }) |src| {
+        try std.testing.expect(projectPath(src) == null);
     }
     var expected: [64]u8 = undefined;
     try std.testing.expect(!pin(&expected, "a", 0));

@@ -3,26 +3,19 @@ import asyncio
 import json
 import os
 import secrets
-import shutil
 
-
-def _method(description, **properties):
-    return {
-        'description': description,
-        'input_schema': {'type': 'object', 'properties': properties,
-                         'required': list(properties), 'additionalProperties': False},
-        'output_schema': {'type': 'object'},
-    }
+import common
+from common import method as _method
 
 
 _PATH = {'type': 'string', 'minLength': 1, 'maxLength': 4096}
 METHODS = {
     'state': _method('Read the active tab cwd, hovered path and selection.'),
     'selected': _method('Read selected paths (up to 100 and 32 KiB, no hovered fallback).'),
-    'cd': _method('Change to an existing local directory, relative to the active cwd or absolute.', path=_PATH),
-    'reveal': _method('Hover an existing local entry, relative to the active cwd or absolute.', path=_PATH),
+    'cd': _method('Change to an existing local directory, relative to the active cwd or absolute.', ('path',), path=_PATH),
+    'reveal': _method('Hover an existing local entry, relative to the active cwd or absolute.', ('path',), path=_PATH),
     'select': _method('Replace selection with visible entries in the current directory (32 KiB). Empty clears it.',
-                      paths={'type': 'array', 'items': _PATH, 'maxItems': 100, 'uniqueItems': True}),
+                      ('paths',), paths={'type': 'array', 'items': _PATH, 'maxItems': 100, 'uniqueItems': True}),
 }
 
 _STATE = '''
@@ -58,27 +51,16 @@ return true
 '''
 
 
-class Integration:
+class Integration(common.Integration):
     def __init__(self, directory: str, cwd: str):
-        if not shutil.which('yazi') or not shutil.which('ya'):
-            raise RuntimeError('Yazi and ya are required on the Rex host')
         # DDS addresses an instance by ID, not a path. Zero means broadcast.
         self.client = str(secrets.randbits(63) or 1)
-        self.argv = ['yazi', '--client-id', self.client]
-        self.env = {}
+        super().__init__('yazi', '--client-id', self.client)
 
     async def _exec(self, *action):
-        proc = await asyncio.create_subprocess_exec(
-            'ya', 'exec', *action, env=dict(os.environ, YAZI_ID=self.client),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        try:
-            raw, _ = await proc.communicate()
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        if proc.returncode:
-            raise RuntimeError('Yazi unavailable or action failed')
+        # A full selection is at most 32 KiB of paths, or six times that as escaped JSON.
+        raw, _ = await common.run(('ya', 'exec', *action), 256 * 1024, 'Yazi unavailable or action failed',
+                                  env=dict(os.environ, YAZI_ID=self.client))
         return json.loads(raw)
 
     async def _state(self):
@@ -98,14 +80,10 @@ class Integration:
         return state
 
     async def call(self, method: str, args: dict) -> dict:
-        if not isinstance(method, str) or method not in METHODS or not isinstance(args, dict):
-            raise ValueError('Invalid Yazi request')
-        if args.keys() != METHODS[method]['input_schema']['properties'].keys():
-            raise ValueError('Invalid Yazi arguments')
+        common.check('Yazi', METHODS, method, args)
         paths = args['paths'] if method == 'select' else list(args.values())
-        if not isinstance(paths, list) or len(paths) > 100 or any(
-                not isinstance(p, str) or not 1 <= len(p) <= 4096 or not p.isprintable() for p in paths):
-            raise ValueError('Expected up to 100 printable paths')
+        if not all(p.isprintable() for p in paths):
+            raise ValueError('Expected printable paths')
         try:
             async with asyncio.timeout(3):
                 state = await self._state()
@@ -136,6 +114,6 @@ class Integration:
                     raise RuntimeError('Yazi state changed unexpectedly; check state before retrying')
                 return state
         except TimeoutError:
-            raise RuntimeError('Yazi timed out; outcome unknown. Check state before retrying.') from None
+            raise common.BlockError('timeout', 'Yazi timed out; outcome unknown. Check state before retrying.') from None
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             raise RuntimeError('Yazi unavailable or invalid response') from None

@@ -8,7 +8,8 @@ struct wlr_surface;
 
 // Loaded by page.zig. The widget owns the helper process.
 GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubprocess **child);
-void renux_zoom(GtkWidget *picture, int direction);
+// Called when the pane closes a second window, such as a sign-in popup or a file chooser.
+void renux_on_blocked(GtkWidget *pane, void (*blocked)(void *), void *data);
 
 // Private, per-pane channel to the owning helper.
 struct surface_bridge;

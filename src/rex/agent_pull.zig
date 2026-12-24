@@ -23,7 +23,8 @@ pub const Target = struct {
     }
 };
 
-fn validRepo(repo: []const u8) bool {
+/// GitHub's `owner/name`. An organization's managed accounts have a `_` in theirs.
+pub fn validRepo(repo: []const u8) bool {
     const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
     const owner = repo[0..slash];
     const name = repo[slash + 1 ..];
@@ -206,6 +207,7 @@ test "manual links only accept a public GitHub PR URL with optional outer whites
     }) |text| {
         try std.testing.expect(parseUrl(text) == null);
     }
+    for ([_][]const u8{ "alice_acme/r", "old--name-/-r" }) |repo| try std.testing.expect(validRepo(repo));
     for ([_][]const u8{ "--web/r", "a/b/x", "a/..", "x/y\x00", "evil.com/owner/repo" }) |repo| {
         try std.testing.expect(!validRepo(repo));
     }

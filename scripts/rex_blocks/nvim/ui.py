@@ -99,7 +99,19 @@ _encode = json.JSONEncoder(separators=(',', ':'), allow_nan=False, check_circula
 _PLACEHOLDER = _encode('\U0010eeee')[1:-1]
 _REPLY_LIMIT = 192 * 1024
 _BACKLOG_LIMIT = 2 * 1024 * 1024
+_INPUT_LIMIT = 1024 * 1024
 _IDLE = 10
+# Long enough to cover previews that follow the cursor from image to image.
+_IMAGE_HOLD = 3
+# How long a Neovim that doesn't answer counts as busy instead of broken.
+_GRACE = 30
+# One completion event has to fit in a reply with room to spare.
+_MENU_ITEMS = 512
+_MENU_EDGE = 64
+_MENU_TEXT = 96 * 1024
+_MENU_LIMIT = 160 * 1024
+# Losing one of these leaves a message or a list out of date, never the grid.
+_DROPPABLE = ('msg_', 'cmdline_', 'tabline_', 'wildmenu_')
 
 
 def _number(n, maximum):
@@ -108,7 +120,7 @@ def _number(n, maximum):
 
 def _event(event):
     if isinstance(event, list) and len(event) == 2:
-        if event[0] == 'popup' and _number(event[1], 100000):
+        if event[0] == 'popup' and _number(event[1], 2147483647):
             return ['nvim_select_popupmenu_item', [event[1], True, True, {}]]
         if event[0] == 'tab' and _number(event[1], 2147483647) and event[1] > 0:
             return ['nvim_set_current_tabpage', [event[1]]]
@@ -132,9 +144,42 @@ def _handle(code, data):
     raise ValueError('Unexpected Neovim handle')
 
 
+def _menu(items, selected):
+    """Nvim sends every completion at once, even 50,000 files. Choose those around the selection.
+
+    Returns the index of the first one, the items to send, and the range of selections
+    that they still serve: away from a cut edge and with their documentation included."""
+    center = max(0, min(selected, len(items) - 1))
+    start = max(0, min(center - _MENU_ITEMS // 2, len(items) - _MENU_ITEMS))
+    near = sorted(range(start, min(start + _MENU_ITEMS, len(items))), key=lambda i: abs(i - center))
+    texts, infos, used = {}, {}, 0
+    for i in near:
+        text = [s[:256] for s in items[i][:3]]
+        used += len(_encode(text)) + 4
+        if used > _MENU_TEXT:
+            break
+        texts[i] = text
+    for i in near[:len(texts)]:
+        info = items[i][3][:4096]
+        used += len(_encode(info)) - 2
+        if used > _MENU_LIMIT:
+            break
+        infos[i] = info
+    if not infos:
+        return 0, [], range(0)  # The list is empty: the limits leave room for any one item.
+    # Both dicts grew outward from the selection, so neither has gaps.
+    first, end = min(texts), max(texts) + 1
+    serves = range(max(min(infos), first + _MENU_EDGE if first else 0),
+                   min(max(infos) + 1, end - _MENU_EDGE if end < len(items) else end))
+    return first, [[*texts[i], infos.get(i, '')] for i in range(first, end)], serves
+
+
 class View:
     def __init__(self, reader, writer, size, compose, probe):
         self.writer, self.size = writer, size
+        self.reason = 'Neovim closed the connection'
+        self.menu, self.menu_place = [], []
+        self.menu_first, self.menu_serves = 0, range(0)
         self.seq = self.pending = self.next_status = 0
         self.title = None
         self.queue = deque()
@@ -155,6 +200,24 @@ class View:
 
     def send(self, message):
         self.writer.write(msgpack.packb(message, use_bin_type=True))
+
+    def popup(self, event):
+        """Keep a completion menu within a reply. Renux learns which part of the list it has."""
+        if event[0] == 'popupmenu_hide':
+            self.menu = []
+            return event
+        args = event[-1]  # Only the last of several updates in one event matters.
+        if event[0] == 'popupmenu_show':
+            self.menu, selected, *self.menu_place = args[:5]
+        else:
+            selected = args[0]
+            if not self.menu:
+                return event
+            if max(selected, 0) in self.menu_serves:
+                return ['popupmenu_select', [max(selected - self.menu_first, -1)]]
+        self.menu_first, items, self.menu_serves = _menu(self.menu, selected)
+        return ['popupmenu_show', [items, max(selected - self.menu_first, -1), *self.menu_place,
+                                   self.menu_first, len(self.menu)]]
 
     def images(self, event):
         # One bit per composed cell. Partial redraws and scrolls can remove just part of an image.
@@ -186,8 +249,9 @@ class View:
                     rows[row] = (old.get(row, 0) & ~mask) | (source & mask)
 
     async def receive(self, reader):
-        unpacker = msgpack.Unpacker(ext_hook=_handle, unicode_errors='replace', max_buffer_size=1024 * 1024,
-                                    max_array_len=65536, max_map_len=4096)
+        # A completion menu can list every file in a large project.
+        unpacker = msgpack.Unpacker(ext_hook=_handle, unicode_errors='replace', max_buffer_size=16 * 1024 * 1024,
+                                    max_array_len=262144, max_map_len=4096)
         loop = asyncio.get_running_loop()
         retry_after = loop.time() + .25
         try:
@@ -209,7 +273,8 @@ class View:
                             self.configured = configured is True
                             self.popup_info = popup_info is True
                             if isinstance(title, str) and title.isprintable():
-                                self.title = title[:256]
+                                # Renux ignores a title over 224 bytes.
+                                self.title = title.encode()[:224].decode(errors='ignore')
                         if msg[1] == 3:
                             self.composed = self.composed or self.configured
                             self.probe = self.probe and not self.composed
@@ -217,7 +282,7 @@ class View:
                             self.send([0, 1, 'nvim_ui_attach', [*self.size, options]])
                     elif msg[:2] == [1, 1]:
                         if msg[2] is not None:
-                            return
+                            raise ValueError(f'nvim_ui_attach failed: {msg[2]}')
                         # Only before override does option_set reveal widgets owned by vim.ui_attach().
                         if self.probe:
                             self.probe = False
@@ -238,24 +303,25 @@ class View:
                     elif msg[:2] == [1, 5]:
                         chan = msg[3]['id']
                         if not _number(chan, 2147483647) or not chan:
-                            return
+                            raise ValueError('Neovim sent an invalid channel')
                         self.send([0, 6, 'nvim_exec_lua', [_WINDOWS, [chan]]])
                     elif msg[:2] in ([1, 6], [2, 'renux_windows']):
                         windows = msg[3] if msg[0] == 1 else msg[2][0]
                         if not isinstance(windows, list) or len(windows) > 256 or not all(
                                 isinstance(w, list) and len(w) == 5 and all(_number(n, 2147483647) for n in w)
                                 for w in windows):
-                            return
+                            raise ValueError('Neovim sent an invalid window layout')
                         if msg[0] == 1:
                             # The initial flush is already queued when ui_attach replies.
-                            self.windows.extend(windows)
+                            # Keep the list object: queued flushes already refer to it.
+                            self.windows[:] = windows
                             self.attached.set()
                         else:
                             self.windows = windows
                     elif msg[:2] == [1, 4]:
                         # The probe can emit a final partial flush before detach.
                         if msg[2] is not None:
-                            return
+                            raise ValueError(f'nvim_ui_detach failed: {msg[2]}')
                         self.queue.clear()
                         self.pending = 0
                         self.placeholders = False
@@ -263,7 +329,9 @@ class View:
                     elif msg[:2] == [2, 'redraw']:
                         for event in msg[2]:
                             if not isinstance(event, list) or not event or not isinstance(event[0], str):
-                                return
+                                raise ValueError('Neovim sent an invalid redraw')
+                            if event[0].startswith('popupmenu_') and len(event) > 1:
+                                event = self.popup(event)
                             # Even without multigrid, Nvim can report viewport changes for
                             # private windows. Only grid 1 is rendered in this mode.
                             if self.composed and event[0].startswith('win_'):
@@ -297,12 +365,17 @@ class View:
                                     self.placeholders = any(self.image_rows.values())
                             windows = self.windows if event[0] == 'flush' and (self.composed or self.probe) else None
                             length = len(encoded) + 1
+                            if length > _REPLY_LIMIT:
+                                if event[0].startswith(_DROPPABLE):
+                                    continue
+                                raise ValueError(f'{event[0]} is {length >> 10} KiB, over the '
+                                                 f'{_REPLY_LIMIT >> 10} KiB limit')
                             self.pending += length
-                            if length > _REPLY_LIMIT or self.pending > _BACKLOG_LIMIT:
-                                return
+                            if self.pending > _BACKLOG_LIMIT:
+                                raise ValueError(f'over {_BACKLOG_LIMIT >> 10} KiB of redraws are waiting')
                             self.queue.append((length, event, windows))
-        except (OSError, ValueError, TypeError, IndexError, KeyError, RecursionError, msgpack.BufferFull):
-            pass
+        except (OSError, ValueError, TypeError, IndexError, KeyError, RecursionError, msgpack.BufferFull) as error:
+            self.reason = str(error)[:160] or type(error).__name__
         finally:
             self.writer.transport.abort()
             self.attached.set()
@@ -358,7 +431,7 @@ async def _attach(socket, size, compose, probe):
 
 
 async def poll(editor, args):
-    """Serialized by the owning Block. Only its private socket can be used."""
+    """Serialized by the owning Integration. Only its private socket can be used."""
     socket, views = editor.socket, editor.views
     if not isinstance(args, dict) or args.keys() - PROPERTIES.keys():
         raise ValueError('Invalid Neovim GUI arguments')
@@ -388,7 +461,11 @@ async def poll(editor, args):
         return {'seq': 0, 'redraw': []}
     # Multigrid suppresses the TUI's image positions. Switch all views back
     # together once the last placeholder or custom widget is gone.
-    composed = any(v.placeholders or v.configured or v.widgets for v in views.values())
+    # Each switch is a full reattach, so wait a little in case another image follows.
+    loop = asyncio.get_running_loop()
+    if any(v.placeholders for v in views.values()):
+        editor.image_hold = loop.time() + _IMAGE_HOLD
+    composed = loop.time() < editor.image_hold or any(v.configured or v.widgets for v in views.values())
     if any(v.composed != composed for v in views.values()):
         for attached in list(views):
             _detach(views, attached)
@@ -399,33 +476,38 @@ async def poll(editor, args):
             _detach(views, client)
             if len(views) >= 4:
                 raise ValueError('Too many Neovim GUI clients')
-            loop = asyncio.get_running_loop()
             if editor.gui_deadline is None:
-                editor.gui_deadline = loop.time() + 30
+                editor.gui_deadline = loop.time() + _GRACE
             try:
                 view = await _attach(socket, size, composed, not views)
             except TimeoutError:
-                # A synchronous plugin install may block even the startup query.
-                # Keep the PTY usable and release the channel between attempts.
+                # A synchronous plugin install or language server call may block even the
+                # first query. Keep the PTY usable and release the channel between attempts.
                 if loop.time() < editor.gui_deadline:
                     return {'seq': 1, 'redraw': []}
-                raise
+                raise TimeoutError('Neovim is busy and did not answer') from None
             if view.starting:
                 # A live editor still running init.lua is not a failed GUI. Poll again after VimEnter.
                 return {'seq': 1, 'redraw': []}
-            editor.gui_deadline = 0
+            editor.gui_deadline = None
             views[client] = view
             inputs.clear()  # Never replay a stale click against a new layout.
-        if view.task.done() or view.writer.transport.get_write_buffer_size() > 65536:
-            raise OSError
+        if view.task.done():
+            raise OSError(view.reason)
+        unread = view.writer.transport.get_write_buffer_size()
+        if unread > _INPUT_LIMIT:
+            raise OSError('Neovim stopped reading input')
         if size != view.size:
             view.send([2, 'nvim_ui_try_resize', size])
             view.size = size
         for method, params in inputs:
-            if view.composed and method == 'nvim_input_mouse':
-                params[3] = 0  # Screen coordinates, including floats and popup menus.
+            if method == 'nvim_input_mouse':
+                # A busy Neovim isn't reading. Don't save up scrolling and motion for later.
+                if unread and (params[0] in ('wheel', 'move') or params[1] == 'drag'):
+                    continue
+                if view.composed:
+                    params[3] = 0  # Screen coordinates, including floats and popup menus.
             view.send([2, method, params])
-        loop = asyncio.get_running_loop()
         if loop.time() >= view.next_status:
             view.send([0, 2, 'nvim_exec_lua', [_STATUS, []]])
             view.next_status = float('inf')
@@ -443,6 +525,6 @@ async def poll(editor, args):
         if view.title:
             result['title'] = view.title
         return result
-    except OSError:
+    except OSError as error:
         _detach(views, client)
-        raise RuntimeError('Neovim GUI unavailable or redraw limit exceeded') from None
+        raise RuntimeError(f'Neovim GUI unavailable: {str(error) or type(error).__name__}') from None

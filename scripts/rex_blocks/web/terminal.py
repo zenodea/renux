@@ -63,8 +63,8 @@ async def _write(data):
                     loop.remove_writer(1)
 
 
-async def _controls(send, write, blank):
-    address = '' if blank else None
+async def _controls(send, write):
+    address = None
     pending = ''
     paste = False
     size = None
@@ -160,7 +160,7 @@ async def _frames(reader, send, write):
         image = 3 - image
 
 
-async def _session(reader, writer, blank):
+async def _session(reader, writer):
     lock = asyncio.Lock()
 
     async def write(data):
@@ -178,7 +178,7 @@ async def _session(reader, writer, blank):
         tty.setraw(0, termios.TCSAFLUSH)
         await write(_ENTER)
         jobs = [asyncio.create_task(_frames(reader, send, write)),
-                asyncio.create_task(_controls(send, write, blank))]
+                asyncio.create_task(_controls(send, write))]
         await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
     finally:
         for job in jobs:
@@ -220,10 +220,9 @@ async def serve():
                 return
             current = asyncio.current_task()
             async with asyncio.timeout(2):
-                mode = await reader.readexactly(1)
-                if mode not in (b'B', b'P') or not await _owner(block, writer):
+                if await reader.readexactly(1) != b'P' or not await _owner(block, writer):
                     return
-            await _session(reader, writer, mode == b'B')
+            await _session(reader, writer)
         except (OSError, ValueError, asyncio.IncompleteReadError, termios.error):
             pass
         finally:

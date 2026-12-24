@@ -6,11 +6,11 @@ function webPage(address) {
 }
 
 // No await between the worker's grant check and dispatching a control action.
-async function documentAction(tab, method, args) {
+async function documentAction(tab, method, args, deadline) {
     if (!webPage(tab.url)) throw new Error('Unsupported page URL');
     const [reply] = await chrome.scripting.executeScript({
         target: {tabId: tab.id, frameIds: [0]}, world: 'ISOLATED', injectImmediately: true,
-        func: runDocumentAction, args: [new URL(tab.url).origin, method, args],
+        func: runDocumentAction, args: [new URL(tab.url).origin, method, args, deadline],
     });
     if (!reply?.result) throw new Error('Page unavailable');
     if (reply.result.error) throw new Error(reply.result.error);
@@ -65,13 +65,17 @@ function safeSurface(address, frameCount) {
 }
 
 // Chrome serializes this function without its surrounding scope.
-function runDocumentAction(origin, method, args) {
+function runDocumentAction(origin, method, args, deadline) {
     const fail = error => ({error});
+    // The worker gave up on a page that was busy until now. Don't act late.
+    if (Date.now() > deadline) return fail('Too late');
     const page = new URL(location.href);
     if (window !== top || !['http:', 'https:'].includes(page.protocol) ||
         page.origin !== origin || self.origin !== origin || page.username || page.password)
         return fail('Page changed');
 
+    // Drop half of a surrogate pair: the host cannot encode one.
+    const cut = (value, size) => value.slice(0, size).replace(/[\ud800-\udbff]$/, '').toWellFormed();
     const validText = value => typeof value === 'string' && value.length <= 8192 && [...value].length <= 4096;
     if (method === 'stop') {
         window.stop();
@@ -80,10 +84,15 @@ function runDocumentAction(origin, method, args) {
     if (method === 'find') {
         if (!validText(args.text) || typeof args.backward !== 'boolean')
             return fail('Invalid search');
+        const last = Symbol.for('renux.find'), selection = getSelection();
+        const typing = globalThis[last] !== args.text;
+        globalThis[last] = args.text;
         if (!args.text) {
-            getSelection()?.removeAllRanges();
+            selection?.removeAllRanges();
             return {matched: false};
         }
+        // Typing refines the current match. Only a repeated search moves on.
+        if (typing && selection?.rangeCount) selection.collapseToStart();
         return {matched: window.find(args.text, false, args.backward, true, false, false, false)};
     }
     if (method === 'scroll') {
@@ -113,20 +122,26 @@ function runDocumentAction(origin, method, args) {
     }
 
     // Walk text nodes even for selections: selection.toString() can include editor contents.
-    function text(root, limit, range = null) {
+    function text(root, limit, range = null, budget = 10000) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         let out = '', node;
-        for (let i = 0; i < 10000 && out.length < limit && (node = walker.nextNode()); i++) {
+        for (let i = 0; i < budget && out.length < limit && (node = walker.nextNode()); i++) {
             const parent = node.parentElement;
             if ((range && !range.intersectsNode(node)) || !visible(parent) ||
                 parent.closest('input,textarea,select,option,output')) continue;
             const start = range?.startContainer === node ? range.startOffset : 0;
             const end = range?.endContainer === node ? range.endOffset : node.length;
-            out += ' ' + node.substringData(start, Math.min(end - start, limit - out.length));
+            const part = node.data.slice(start, end).replace(/\s+/g, ' ').trim();
+            if (part) out += (out && ' ') + part;
         }
-        return out.replace(/\s+/g, ' ').trim().slice(0, limit);
+        return cut(out, limit);
     }
-    if (method === 'read') return {text: text(document.body, 6500)};
+    if (method === 'read') {
+        const offset = args.offset || 0;
+        const all = text(document.body, offset + 6502, null, 100000);
+        const page = cut(all.slice(offset), 6500), next = offset + page.length;
+        return {text: page, ...(all.length > next ? {next} : {})};
+    }
     if (method === 'selection') {
         const selection = getSelection();
         if (!selection?.rangeCount || selection.isCollapsed ||
@@ -148,7 +163,7 @@ function runDocumentAction(origin, method, args) {
             const url = new URL(el.href);
             if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
             role = 'link';
-            href = (url.origin + url.pathname).slice(0, 240);
+            href = cut(url.origin + url.pathname, 240);
         } else if (el.matches('button')) {
             if (el.type === 'reset' || (el.type === 'submit' && el.form)) return;
             role = 'button';
@@ -156,7 +171,7 @@ function runDocumentAction(origin, method, args) {
             if (el.autocomplete && !['on', 'off'].includes(el.autocomplete)) return;
             if (el.matches('select')) role = 'combobox';
             else if (el.type === 'checkbox') role = 'checkbox';
-            else if (['text', 'search', 'textarea'].includes(el.type)) role = 'textbox';
+            else if (['text', 'search', 'textarea', 'url', 'tel', 'number'].includes(el.type)) role = 'textbox';
             else return;
         }
         const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/, 9).filter(Boolean);
@@ -164,9 +179,11 @@ function runDocumentAction(origin, method, args) {
         const labels = [...ids.map(id => document.getElementById(id)), ...(el.labels || [])]
             .filter(visible).map(label => text(label, 160)).join(' ');
         const content = text(el, 160);
-        const name = (el.ariaLabel || labels || content || el.placeholder || el.title || '').slice(0, 160);
-        if (sensitive.test([el.id, el.name, el.placeholder, el.title, el.ariaLabel, ...ids, labels, content, href].join(' '))) return;
-        return {role, name, ...(href ? {href} : {})};
+        const name = cut(el.ariaLabel || labels || content || el.placeholder || el.title || '', 160);
+        const options = el.type === 'select-one' && Array.from(el.options).slice(0, 20).map(option => cut(option.label, 80));
+        if (sensitive.test([el.id, el.name, el.placeholder, el.title, el.ariaLabel, ...ids, labels, content, href,
+            ...(options || [])].join(' '))) return;
+        return {role, name, ...(href ? {href} : {}), ...(options ? {options} : {})};
     }
 
     // Keep node identities in this document's isolated world. A new listing
@@ -202,10 +219,17 @@ function runDocumentAction(origin, method, args) {
         return fail('Stale target; request a new snapshot');
     if (method === 'click') el.click();
     else if (method === 'focus') el.focus();
-    else {
+    else if (item.info.options) {
+        const option = Array.from(el.options).find(option => !option.disabled &&
+            [cut(option.label, 80), option.label, option.value].includes(args.text));
+        if (!option) return fail('No such option');
+        el.selectedIndex = option.index;
+        for (const name of ['input', 'change']) el.dispatchEvent(new Event(name, {bubbles: true}));
+    } else {
         if (item.info.role !== 'textbox' || el.readOnly || !validText(args.text))
             return fail('Cannot fill this target');
         el.value = args.text;
+        if (args.text && !el.value) return fail('Value not accepted');
         el.dispatchEvent(new Event('input', {bubbles: true}));
     }
     return {ok: true};

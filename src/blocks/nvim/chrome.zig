@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const invalid = error.InvalidRedraw;
 const tabs_id = grid.cmdline_id + 1;
 const detail_id = grid.cmdline_id + 2;
+const separator_id = grid.cmdline_id + 3;
 const max_cells = 8192;
 const max_lines = 128;
 const max_rows = 4096;
@@ -131,16 +132,26 @@ const Command = struct {
         try chunks(alloc, &c.line, a[0]);
     }
 
-    fn draw(c: *const Command, dest: []Cell) u32 {
-        // cmdline_pos counts bytes of content only, including combining marks.
+    // Neovim counts bytes of content only, including combining marks.
+    fn cellAt(c: *const Command, offset: usize) usize {
         var bytes: usize = 0;
         var col = c.prefix;
         for (c.line.items[c.prefix..]) |*cell| {
-            if (cell.len != 0 and bytes >= c.pos) break;
+            if (cell.len != 0 and bytes >= offset) break;
             bytes += cell.len;
             col += 1;
         }
-        const start = (col + 1) -| dest.len;
+        return col;
+    }
+
+    // Cells scrolled off the left edge to keep the cursor in view.
+    fn scrolled(c: *const Command, width: usize) usize {
+        return (c.cellAt(c.pos) + 1) -| width;
+    }
+
+    fn draw(c: *const Command, dest: []Cell) u32 {
+        const col = c.cellAt(c.pos);
+        const start = c.scrolled(dest.len);
         const x = col - start;
         copy(dest, c.line.items[start..]);
         if (c.special) |special| {
@@ -234,6 +245,7 @@ pub const Chrome = struct {
     tab: u32 = 0,
     tab_sel: u32 = 0,
     tab_fill: u32 = 0,
+    separator: u32 = 0,
     commands: [8]Command = @splat(.{}),
     saved: grid.Cursor = .{},
     block: Messages = .{},
@@ -353,6 +365,7 @@ pub const Chrome = struct {
                 if (std.mem.eql(u8, name, "TabLine")) c.tab = try number(u32, a, 1);
                 if (std.mem.eql(u8, name, "TabLineSel")) c.tab_sel = try number(u32, a, 1);
                 if (std.mem.eql(u8, name, "TabLineFill")) c.tab_fill = try number(u32, a, 1);
+                if (std.mem.eql(u8, name, "MsgSeparator")) c.separator = try number(u32, a, 1);
             },
             .wildmenu_show => {
                 if (a.len == 0) return invalid;
@@ -380,6 +393,14 @@ pub const Chrome = struct {
             c.first_row -|= @abs(delta);
         } else c.first_row +|= @abs(delta);
         try c.compose(model);
+    }
+
+    // Neovim's own separator is part of the message grid, which it doesn't send
+    // with external messages. Draw one so messages don't read as buffer text.
+    fn separate(c: *const Chrome, model: *grid.Model, width: u32, top: u32) !void {
+        if (top == 0) return model.hideOverlay(separator_id);
+        const line = try model.overlay(separator_id, width, 1, @intCast(top - 1), 0);
+        @memset(line.cells, .{ .hl = c.separator });
     }
 
     fn compose(c: *Chrome, model: *grid.Model) !void {
@@ -410,6 +431,7 @@ pub const Chrome = struct {
             cursor.grid = grid.cmdline_id;
             cursor.row = 0;
             cursor.col = cmd.draw(footer.cells);
+            model.popup.cmd_col = @intCast(cmd.cellAt(model.popup.col) -| cmd.scrolled(w));
         } else {
             cursor.grid = c.saved.grid;
             cursor.row = c.saved.row;
@@ -423,7 +445,7 @@ pub const Chrome = struct {
                 for (footer.cells[0..@min(w, hint.len)], 0..) |*cell, i| cell.set(hint[i..][0..1]);
                 const detail = try model.overlay(detail_id, w, n, @intCast(h - n), 0);
                 for (rows[c.first_row..][0..n], 0..) |row, i| copy(detail.cells[i * w ..][0..w], row);
-                return;
+                return c.separate(model, w, h - n);
             } else if (count != 0) {
                 count -= 1;
                 copy(footer.cells, rows[count]);
@@ -437,11 +459,16 @@ pub const Chrome = struct {
         if (c.wild.items.items.len != 0) {
             const menu = try model.overlay(detail_id, w, 1, @intCast(h - 1), 0);
             c.wild.draw(menu.cells, model.pmenu, model.pmenu_sel, model.pmenu);
+            try c.separate(model, w, 0);
         } else if (count != 0) {
             const n: u32 = @intCast(@min(count, @max(1, h / 3)));
             const detail = try model.overlay(detail_id, w, n, @intCast(h - n), 0);
             for (rows[count - n .. count], 0..) |row, i| copy(detail.cells[i * w ..][0..w], row);
-        } else model.hideOverlay(detail_id);
+            try c.separate(model, w, h - n);
+        } else {
+            model.hideOverlay(detail_id);
+            model.hideOverlay(separator_id);
+        }
     }
 };
 
@@ -490,6 +517,21 @@ test "cmdline tracks byte offsets across flushes, nested prompts and incsearch" 
     try testing.expectEqual(7, m.cursor.col);
 }
 
+test "a command-line menu starts at the completed word, not at its byte offset" {
+    var m = grid.Model.init(testing.allocator);
+    defer m.deinit();
+    var c = Chrome.init(testing.allocator);
+    defer c.deinit();
+    try feed(&c, &m,
+        \\[["grid_resize",[1,40,5]], ["cmdline_show",[[[0,"e ééé src/",0]],13,":","",0,1,-1]],
+        \\ ["popupmenu_show",[[["a.zig","","",""]],-1,0,13,-1]], ["flush",[]]]
+    );
+    try testing.expectEqual(11, m.popup.cmd_col);
+    // The footer drops the start of a long command to show the cursor.
+    try feed(&c, &m, "[[\"grid_resize\",[1,8,5]], [\"flush\",[]]]");
+    try testing.expectEqual(7, m.popup.cmd_col);
+}
+
 test "long output pages from the first row to the last and closes locally" {
     var m = grid.Model.init(testing.allocator);
     defer m.deinit();
@@ -515,7 +557,7 @@ test "chrome reserves tabs and footer, displays messages and wildmenu" {
     var c = Chrome.init(testing.allocator);
     defer c.deinit();
     try feed(&c, &m,
-        \\[["grid_resize",[1,10,9]], ["hl_group_set",["TabLineSel",42],["PmenuSel",36]],
+        \\[["grid_resize",[1,10,9]], ["hl_group_set",["TabLineSel",42],["PmenuSel",36],["MsgSeparator",5]],
         \\ ["tabline_update",[2,[{"tab":1,"name":"aa"},{"tab":2,"name":"界"}]]],
         \\ ["msg_show",["echo",[[0,"A"]],false,false,false,1], ["echo",[[0,"B"]],false,false,false,2],
         \\ ["echo",[[7,"C"]],false,false,false,2], ["echo",[[8,"D"]],false,false,true,3]], ["flush",[]]]
@@ -528,6 +570,7 @@ test "chrome reserves tabs and footer, displays messages and wildmenu" {
     try testing.expectEqualStrings("A", m.grid(detail_id).?.cell(0, 0).text());
     try testing.expectEqualStrings("C", m.grid(detail_id).?.cell(1, 0).text());
     try testing.expectEqualStrings("D", m.grid(detail_id).?.cell(1, 1).text());
+    try testing.expect(m.grid(separator_id).?.row == 6 and m.grid(separator_id).?.cell(0, 9).hl == 5);
     try feed(&c, &m,
         \\[["tabline_update",[1,[{"tab":1,"name":"aa"}]]], ["msg_clear",[]],
         \\ ["msg_showmode",[[[9,"INS"]]]], ["wildmenu_show",[["a","b"]]], ["wildmenu_select",[1]], ["flush",[]]]
@@ -536,6 +579,7 @@ test "chrome reserves tabs and footer, displays messages and wildmenu" {
     try testing.expect(!m.grid(tabs_id).?.visible);
     try testing.expectEqual(9, m.grid(grid.cmdline_id).?.cell(0, 0).hl);
     try testing.expectEqual(36, m.grid(detail_id).?.cell(0, 4).hl);
+    try testing.expect(!m.grid(separator_id).?.visible);
     try feed(&c, &m, "[[\"wildmenu_hide\",[]], [\"flush\",[]]]");
     try testing.expect(!m.grid(detail_id).?.visible);
     try testing.expectError(error.InvalidRedraw, feed(&c, &m, "[[\"cmdline_pos\",[1,0]]]"));

@@ -52,7 +52,7 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
             previous_start = part.start;
         }
         if (std.mem.trim(u8, part.text, whitespace).len > 0) {
-            const content = markdown.renderPart(part.text, part_hooks, compact);
+            const content = markdown.renderPart(part.text, part_hooks, compact, plan.linksFor(part.text));
             if (frame.box.as(gtk.Widget).getLastChild() != null) {
                 if (content.getFirstChild()) |first| markdown.spaceHeading(first);
             }
@@ -85,7 +85,7 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
             n.as(gtk.Widget).setValign(.start);
             n.as(gtk.Widget).setMarginTop(5);
             row.attach(n.as(gtk.Widget), 0, 0, 1, 1);
-            const body = markdown.renderPart(note.body, hooks, compact);
+            const body = markdown.renderPart(note.body, hooks, compact, plan.linksFor(note.body));
             body.setHexpand(1);
             row.attach(body, 1, 0, 1, 1);
             if (note.backlink) |link| {
@@ -100,16 +100,21 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
     return root.as(gtk.Widget);
 }
 
+/// The first heading with this displayed title, also in a closed section. A
+/// leading # is part of the title.
+pub fn titled(content: *gtk.Widget, title: []const u8) ?*gtk.Widget {
+    var search: Search = .{ .a = std.heap.c_allocator, .target = title };
+    return search.find(content);
+}
+
 /// Host goto uses displayed titles. Markdown #links use GitHub-style fragment
 /// IDs, with duplicate headings numbered in document order, even when hidden.
 pub fn heading(content: *gtk.Widget, title: []const u8) ?*gtk.Widget {
     if (title.len == 0 or !std.unicode.utf8ValidateSlice(title)) return null;
+    if (title[0] != '#') if (titled(content, title)) |w| return w;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    var search: Search = .{ .a = arena.allocator(), .target = title };
-    if (title[0] != '#') {
-        if (search.find(content)) |w| return w;
-    } else search.target = title[1..];
+    var search: Search = .{ .a = arena.allocator(), .target = if (title[0] == '#') title[1..] else title };
     if (search.target.len == 0) return null;
     if (std.mem.startsWith(u8, search.target, "fnref-")) {
         search.ref = std.fmt.allocPrint(search.a, "<a href=\"#fn-{s}\"", .{search.target[6..]}) catch return null;
@@ -137,6 +142,10 @@ const Search = struct {
                 if (std.mem.eql(u8, s.target, std.mem.span(@as([*:0]const u8, @ptrCast(ptr))))) return widget;
             }
         }
+        if (s.fragment) if (widget.as(gobject.Object).getData(markdown.anchor_key)) |ptr| {
+            var names = std.mem.splitScalar(u8, std.mem.span(@as([*:0]const u8, @ptrCast(ptr))), '\n');
+            while (names.next()) |name| if (std.ascii.eqlIgnoreCase(name, s.target)) return widget;
+        };
         if (gobject.ext.cast(gtk.Label, widget)) |label| {
             if (s.ref) |ref| if (label.getUseMarkup() != 0 and std.mem.find(u8, std.mem.span(label.getLabel()), ref) != null) return widget;
             if (widget.hasCssClass("md-heading") != 0) {
@@ -226,6 +235,11 @@ const Plan = struct {
     metadata: ?[:0]const u8 = null,
     parts: std.ArrayList(Part) = .empty,
     notes: std.ArrayList(*Note) = .empty,
+    links: []const u8 = "",
+
+    fn linksFor(plan: Plan, text: []const u8) []const u8 {
+        return if (std.mem.findScalar(u8, text, '[') != null) plan.links else "";
+    }
 };
 
 fn prepare(a: Allocator, text: []const u8) !Plan {
@@ -237,16 +251,18 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
         return plan;
     }
     const body = try a.dupe(u8, raw);
-    const prose = try Prose.scan(a, body, .sections);
-    var notes = try definitions(a, body, prose);
+    const source = try Prose.scan(a, body, .sections);
+    var notes = try definitions(a, body, source);
+    plan.links = try linkDefinitions(a, body, source);
     var chunk: std.ArrayList(u8) = .empty;
     var depth: usize = 0;
+    var nested: usize = 0;
     var cursor: usize = 0;
     var part_start = start;
     var refs: usize = 0;
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
-        if (!prose[i] or (body[i] != '[' and body[i] != '<')) continue;
+        if (!source[i].prose or (body[i] != '[' and body[i] != '<')) continue;
         var before = i;
         while (before > 0 and body[before - 1] == '\\') before -= 1;
         if ((i - before) % 2 != 0) continue;
@@ -273,6 +289,21 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
             cursor = end;
             i = end - 1;
         } else {
+            // Splitting inside a list item or a quote would end the list or the
+            // quote, so a section there stays open in its place. A tag at the
+            // start of a line is never inside: md4c only takes it for more of
+            // the paragraph above.
+            if (source[i].contained and i != 0 and body[i - 1] != '\n') {
+                if (std.ascii.startsWithIgnoreCase(rest, "</details>")) {
+                    if (nested != 0) {
+                        nested -= 1;
+                        continue;
+                    }
+                } else {
+                    if (try disclosure(a, rest) != null) nested += 1;
+                    continue;
+                }
+            } else nested = 0;
             if (std.ascii.startsWithIgnoreCase(rest, "</details>") and depth != 0) {
                 try chunk.appendSlice(a, body[cursor..i]);
                 try plan.parts.append(a, .{ .start = part_start, .text = try chunk.toOwnedSlice(a), .after = .close });
@@ -349,7 +380,7 @@ fn noteId(rest: []const u8) ?[]const u8 {
     return null;
 }
 
-fn definitions(a: Allocator, body: []u8, prose: []const bool) !std.StringArrayHashMapUnmanaged(Note) {
+fn definitions(a: Allocator, body: []u8, source: []const Source) !std.StringArrayHashMapUnmanaged(Note) {
     var notes: std.StringArrayHashMapUnmanaged(Note) = .empty;
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.index) |pos| {
@@ -358,7 +389,7 @@ fn definitions(a: Allocator, body: []u8, prose: []const bool) !std.StringArrayHa
         const id = noteId(line) orelse continue;
         const colon = id.len + 3;
         const indent = raw.len - line.len;
-        if (indent > 3 or !prose[pos + indent] or colon >= line.len or line[colon] != ':' or notes.contains(id)) continue;
+        if (indent > 3 or !source[pos + indent].prose or colon >= line.len or line[colon] != ':' or notes.contains(id)) continue;
         if (notes.count() >= 96) return error.TooManyNotes;
         var note: std.ArrayList(u8) = .empty;
         try note.appendSlice(a, std.mem.trim(u8, line[colon + 1 ..], whitespace));
@@ -384,6 +415,57 @@ fn definitions(a: Allocator, body: []u8, prose: []const bool) !std.StringArrayHa
     return notes;
 }
 
+// Each part is parsed on its own, but a link can use a definition from any part
+// of the document. md4c shows nothing at all for a definition, unlike for an
+// example of one in a paragraph or a code block.
+fn linkDefinitions(a: Allocator, body: []const u8, source: []const Source) ![]const u8 {
+    var links: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.index) |pos| {
+        const raw = lines.next().?;
+        const line = std.mem.trimStart(u8, raw, " \t>");
+        if (line.len == 0 or line[0] != '[' or noteId(line) != null) continue;
+        const start = pos + raw.len - line.len;
+        const colon = std.mem.find(u8, line, "]:") orelse continue;
+        if (source[start + colon + 1].shown) continue;
+        const text = if (isDefinition(line)) line else blk: {
+            // The address may be on the next line.
+            const next = lines.peek() orelse continue;
+            const both = body[start .. pos + raw.len + 1 + next.len];
+            if (!isDefinition(both)) continue;
+            break :blk both;
+        };
+        if (links.items.len + text.len > 32 * 1024) break;
+        try links.appendSlice(a, text);
+        try links.append(a, '\n');
+    }
+    return links.items;
+}
+
+// Whether md4c takes all of this text as link definitions, and shows nothing.
+fn isDefinition(text: []const u8) bool {
+    const Check = struct {
+        fn block(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return @intFromBool(kind != md.MD_BLOCK_DOC);
+        }
+        fn span(_: md.MD_SPANTYPE, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+            return 1;
+        }
+        fn shown(_: md.MD_TEXTTYPE, _: [*c]const u8, _: md.MD_SIZE, _: ?*anyopaque) callconv(.c) c_int {
+            return 1;
+        }
+    };
+    const parser: md.MD_PARSER = .{
+        .flags = md.MD_FLAG_NOHTMLBLOCKS,
+        .enter_block = Check.block,
+        .leave_block = Check.block,
+        .enter_span = Check.span,
+        .leave_span = Check.span,
+        .text = Check.shown,
+    };
+    return md.md_parse(text.ptr, @intCast(text.len), &parser, null) == 0;
+}
+
 fn previewText(buf: []u8, body: []const u8) []const u8 {
     var len = @min(buf.len, body.len);
     while (len > 0 and !std.unicode.utf8ValidateSlice(body[0..len])) len -= 1;
@@ -399,13 +481,13 @@ fn previewText(buf: []u8, body: []const u8) []const u8 {
 // across blank lines. Preserve source line numbers and literal code examples.
 pub fn withoutComments(a: Allocator, text: []const u8) ![]const u8 {
     if (std.mem.find(u8, text, "<!--") == null) return text;
-    const prose = try Prose.scan(a, text, .comments);
+    const source = try Prose.scan(a, text, .comments);
     var out: std.ArrayList(u8) = .empty;
     var cursor: usize = 0;
     var i: usize = 0;
     while (std.mem.findPos(u8, text, i, "<!--")) |start| {
         i = start + 4;
-        if (!prose[start]) continue;
+        if (!source[start].prose) continue;
         var before = start;
         while (before > 0 and text[before - 1] == '\\') before -= 1;
         if ((start - before) % 2 != 0) continue;
@@ -422,15 +504,20 @@ pub fn withoutComments(a: Allocator, text: []const u8) ![]const u8 {
 
 // Ask the same Markdown parser about literal ranges instead of approximating
 // fences in nested quotes/lists, escaped delimiters, inline code and math.
+/// What md4c says about one byte: ordinary text, any text at all, or inside a
+/// list item or a quote.
+const Source = struct { prose: bool = false, shown: bool = false, contained: bool = false };
 const Prose = struct {
     source: []const u8,
-    mask: []bool,
+    mask: []Source,
     blocks_left: usize = 2048,
     items_left: usize = markdown.max_items,
+    containers: usize = 0,
+    wide_table: bool = false,
     link_depth: usize = 0,
     mode: enum { sections, comments },
 
-    fn scan(a: Allocator, body: []const u8, mode: @FieldType(Prose, "mode")) ![]bool {
+    fn scan(a: Allocator, body: []const u8, mode: @FieldType(Prose, "mode")) ![]Source {
         const source = try a.dupe(u8, body);
         // Otherwise md4c may consume a one-word note as a link definition.
         for (source, 0..) |*c, i| if (c.* == '[') {
@@ -438,8 +525,8 @@ const Prose = struct {
             const end = i + id.len + 3;
             if (end < source.len and source[end] == ':') c.* = 'x';
         };
-        var p = Prose{ .source = source, .mask = try a.alloc(bool, source.len), .mode = mode };
-        @memset(p.mask, false);
+        var p = Prose{ .source = source, .mask = try a.alloc(Source, source.len), .mode = mode };
+        @memset(p.mask, .{});
         const parser: md.MD_PARSER = .{
             .flags = md.MD_FLAG_NOHTML | md.MD_FLAG_LATEXMATHSPANS | md.MD_FLAG_TABLES,
             .enter_block = enterBlock,
@@ -451,15 +538,24 @@ const Prose = struct {
         if (md.md_parse(source.ptr, @intCast(source.len), &parser, &p) != 0) return error.Markdown;
         return p.mask;
     }
-    fn enterBlock(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+    fn enterBlock(kind: md.MD_BLOCKTYPE, info: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         // Splitting the file must not grant every section a fresh widget budget.
         const p: *Prose = @ptrCast(@alignCast(data.?));
+        if (p.wide_table) return 0; // Shown as source, in a single block.
+        if (kind == md.MD_BLOCK_TABLE) {
+            const table: *const md.MD_BLOCK_TABLE_DETAIL = @ptrCast(@alignCast(info.?));
+            p.wide_table = table.col_count > markdown.max_columns;
+        }
+        if (kind == md.MD_BLOCK_LI or kind == md.MD_BLOCK_QUOTE) p.containers += 1;
         const left = if (kind == md.MD_BLOCK_LI) &p.items_left else &p.blocks_left;
         if (left.* == 0) return 1;
         left.* -= 1;
         return 0;
     }
-    fn leaveBlock(_: md.MD_BLOCKTYPE, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) c_int {
+    fn leaveBlock(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+        const p: *Prose = @ptrCast(@alignCast(data.?));
+        if (kind == md.MD_BLOCK_TABLE) p.wide_table = false;
+        if (kind == md.MD_BLOCK_LI or kind == md.MD_BLOCK_QUOTE) p.containers -= 1;
         return 0;
     }
     fn enterSpan(kind: md.MD_SPANTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
@@ -474,10 +570,10 @@ const Prose = struct {
     }
     fn mark(kind: md.MD_TEXTTYPE, ptr: [*c]const u8, len: md.MD_SIZE, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
-        if (kind != md.MD_TEXT_NORMAL or (p.mode == .sections and p.link_depth != 0)) return 0;
         const start = @intFromPtr(ptr) -% @intFromPtr(p.source.ptr);
         if (start > p.mask.len or len > p.mask.len - start) return 0;
-        @memset(p.mask[start..][0..len], true);
+        const prose = kind == md.MD_TEXT_NORMAL and (p.mode == .comments or p.link_depth == 0);
+        @memset(p.mask[start..][0..len], .{ .prose = prose, .shown = true, .contained = p.containers != 0 });
         return 0;
     }
 };
@@ -530,6 +626,38 @@ test "Markdown sections preserve rules, reject arbitrary attributes and bound ex
     for (0..513) |_| try input.appendSlice(a, "[^x]");
     try input.appendSlice(a, "\n\n[^x]: Text");
     try std.testing.expectError(error.TooManyReferences, prepare(a, input.items));
+}
+
+test "Markdown parts share link definitions, and a section in a list stays in it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan = try prepare(a,
+        \\See the [docs][d] and [this][e].
+        \\<details><summary>More</summary>
+        \\
+        \\```
+        \\[code]: https://example.org/no
+        \\```
+        \\</details>
+        \\
+        \\1. One
+        \\   <details><summary>Log</summary>
+        \\
+        \\   text
+        \\
+        \\   </details>
+        \\2. Two
+        \\
+        \\[d]: https://example.org/docs "Title"
+        \\[e]:
+        \\  https://example.org/next
+        \\[plain]: is not a definition
+    );
+    try std.testing.expectEqualStrings("[d]: https://example.org/docs \"Title\"\n[e]:\n  https://example.org/next\n", plan.links);
+    try std.testing.expectEqual(3, plan.parts.items.len);
+    try std.testing.expectEqualStrings("More", plan.parts.items[0].after.open.title);
+    try std.testing.expect(std.mem.find(u8, plan.parts.items[2].text, "   <details><summary>Log</summary>") != null);
 }
 
 test "Markdown comments hide entire sections and notes, not literal examples" {
@@ -673,5 +801,22 @@ test "Markdown GTK sections: reload, nested navigation, note previews and backli
     const ref = gobject.ext.cast(gtk.Label, heading(updated, "#fnref-n").?).?;
     try std.testing.expect(old_outer.getExpanded() != 0);
     try std.testing.expectEqualStrings("A note[1].", std.mem.span(ref.getText()));
+
+    const linked = render(
+        \\See [docs][d].
+        \\<details><summary>More</summary>
+        \\
+        \\<a name="Here"></a>
+        \\
+        \\## # Literal
+        \\</details>
+        \\
+        \\[d]: https://example.org/docs
+    , hooks, null);
+    window.setChild(linked);
+    const link = gobject.ext.cast(gtk.Label, linked.getFirstChild().?.getFirstChild().?).?;
+    try std.testing.expectEqualStrings("See <a href=\"https://example.org/docs\">docs</a>.", std.mem.span(link.getLabel()));
+    const literal = titled(linked, "# Literal") orelse return error.MissingHeading;
+    try std.testing.expect(heading(linked, "#here") == literal);
     try std.testing.expect(std.mem.find(u8, std.mem.span(ref.getLabel()), "Text of the note.") != null);
 }

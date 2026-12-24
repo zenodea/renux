@@ -25,6 +25,11 @@ const deliver_priority = glib.PRIORITY_HIGH_IDLE + 25;
 const deliver_budget_us = 5 * std.time.us_per_ms;
 /// At most this much waiting data counts as "a little" and is delivered ahead of the frame.
 const quick_bytes = 32 * 1024;
+/// Room for a TLS handshake and a proxy lookup. There may be dozens of these threads, and Zig
+/// would give each 16 MiB.
+const stack_size = 1024 * 1024;
+/// How long the answer to a server's close may take to go out.
+const close_wait_us = 2 * std.time.us_per_s;
 
 pub const Handler = struct {
     ctx: *anyopaque,
@@ -47,11 +52,14 @@ pub const Options = struct {
     peek: ?*const fn (data: []const u8) void = null,
 };
 
-/// The wait before retry number `retries`, doubling from `base` up to `cap`; counts the retry.
+/// The wait before retry number `retries`: at random in the upper half of a time that doubles
+/// from `base` up to `cap`, so panes that lost a server together don't all come back at once.
+/// Counts the retry.
 pub fn backoffMs(base: c_uint, cap: c_uint, retries: *u5) c_uint {
     const wait = @min(cap, base << @min(retries.*, 5));
     if (retries.* < 31) retries.* += 1;
-    return wait;
+    const half = wait / 2;
+    return half + glib.randomInt() % (wait - half + 1);
 }
 
 pub const Socket = struct {
@@ -74,7 +82,7 @@ pub const Socket = struct {
     out_cond: glib.Cond = undefined,
     /// The writer thread is taking frames.
     writing: bool = false,
-    /// The owner closed the socket: the writer sends what is queued, then ends the connection.
+    /// Either end closed the socket: the writer sends what is queued, then ends the connection.
     finishing: bool = false,
     /// The reader ended, so the writer must too.
     stop: bool = false,
@@ -109,7 +117,7 @@ pub const Socket = struct {
             s.in_cond.clear();
             s.cancellable.as(gobject.Object).unref();
         }
-        const thread = try std.Thread.spawn(.{}, readLoop, .{s});
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, readLoop, .{s});
         thread.detach();
         return s;
     }
@@ -195,6 +203,16 @@ pub const Socket = struct {
         return true;
     }
 
+    /// Queues a close frame from the reader, after which nothing else is sent.
+    fn answerClose(s: *Socket, payload: []const u8) void {
+        const frame: ?[]u8 = encodeFrame(0x8, payload, randomMask()) catch null;
+        s.lock.lock();
+        defer s.lock.unlock();
+        if (frame) |f| if (!s.writing or s.finishing or !s.queue(f)) gpa.free(f);
+        s.finishing = true;
+        s.out_cond.signal();
+    }
+
     /// Takes `frame` if there is room. Call with the lock held.
     fn queue(s: *Socket, frame: []u8) bool {
         if (s.out_bytes + frame.len > max_out_bytes) return false;
@@ -238,7 +256,7 @@ fn writeLoop(s: *Socket, out: *gio.OutputStream) void {
     var next_ping = glib.getMonotonicTime() + ping_interval_us;
     var failed = false;
     s.lock.lock();
-    while (!s.stop and !failed) {
+    while (!failed and (!s.stop or s.finishing)) {
         if (glib.getMonotonicTime() >= next_ping) {
             next_ping = glib.getMonotonicTime() + ping_interval_us;
             if (encodeFrame(0x9, "", randomMask())) |f| {
@@ -269,6 +287,8 @@ fn writeLoop(s: *Socket, out: *gio.OutputStream) void {
     }
     s.writing = false;
     const reader_ended = s.stop;
+    // The reader may be waiting for the last frames to go out.
+    s.in_cond.signal();
     s.lock.unlock();
     // After a close or a failed write nothing more can be sent, so the reader ends too.
     if (!reader_ended) s.cancellable.cancel();
@@ -396,7 +416,7 @@ fn run(s: *Socket, ending: *Ending) !void {
     s.lock.lock();
     s.writing = true;
     s.lock.unlock();
-    const writer = std.Thread.spawn(.{}, writeLoop, .{ s, io.getOutputStream() }) catch {
+    const writer = std.Thread.spawn(.{ .stack_size = stack_size }, writeLoop, .{ s, io.getOutputStream() }) catch {
         s.lock.lock();
         s.writing = false;
         s.lock.unlock();
@@ -406,7 +426,12 @@ fn run(s: *Socket, ending: *Ending) !void {
         s.lock.lock();
         s.stop = true;
         s.out_cond.signal();
+        // A close gets a moment to go out. A write stuck on a lost connection gets none, so
+        // the owner hears of the loss, and can connect again, at once.
+        const until = glib.getMonotonicTime() + close_wait_us;
+        while (s.finishing and s.writing) if (s.in_cond.waitUntil(&s.lock, until) == 0) break;
         s.lock.unlock();
+        s.cancellable.cancel();
         writer.join();
     }
 
@@ -416,12 +441,19 @@ fn run(s: *Socket, ending: *Ending) !void {
     var message: std.ArrayList(u8) = .empty;
     defer message.deinit(gpa);
     var message_binary = false;
+    // A message has begun, and more of it is to come.
+    var partial = false;
     while (true) {
         var h: [2]u8 = undefined;
         try r.readInto(&h);
+        if (!allowed(h, partial)) {
+            s.answerClose(&.{ 0x03, 0xea }); // 1002, protocol error
+            ending.code = 1002;
+            ending.reason = "The server sent something Renux can't read";
+            return error.Closed;
+        }
         const fin = h[0] & 0x80 != 0;
         const opcode = h[0] & 0x0f;
-        const masked = h[1] & 0x80 != 0;
         var len: u64 = h[1] & 0x7f;
         if (len == 126) {
             var b: [2]u8 = undefined;
@@ -433,21 +465,14 @@ fn run(s: *Socket, ending: *Ending) !void {
             len = std.mem.readInt(u64, &b, .big);
         }
         if (len > max_message_bytes) return error.Closed;
-        var mask: [4]u8 = .{ 0, 0, 0, 0 };
-        if (masked) try r.readInto(&mask);
         const payload = try gpa.alloc(u8, @intCast(len));
         defer gpa.free(payload);
         try r.readInto(payload);
-        if (masked) for (payload, 0..) |*b, i| {
-            b.* ^= mask[i % 4];
-        };
 
         switch (opcode) {
             0x0, 0x1, 0x2 => {
-                if (opcode != 0) {
-                    message.clearRetainingCapacity();
-                    message_binary = opcode == 0x2;
-                }
+                if (opcode != 0) message_binary = opcode == 0x2;
+                partial = !fin;
                 if (message.items.len + payload.len > max_message_bytes) return error.Closed;
                 try message.appendSlice(gpa, payload);
                 if (fin) {
@@ -457,7 +482,7 @@ fn run(s: *Socket, ending: *Ending) !void {
                 }
             },
             0x8 => {
-                _ = s.sendFrame(0x8, payload[0..@min(payload.len, 2)]);
+                s.answerClose(payload[0..if (payload.len >= 2) 2 else 0]);
                 ending.code = if (payload.len >= 2) std.mem.readInt(u16, payload[0..2], .big) else 1005;
                 ending.reason = "Connection closed";
                 if (payload.len > 2) {
@@ -471,6 +496,20 @@ fn run(s: *Socket, ending: *Ending) !void {
             else => {},
         }
     }
+}
+
+/// Whether a frame that starts with `h` may come from a server, where `partial` says that a
+/// message is still arriving: unmasked, using no extension, a kind of frame there is, in its
+/// place, and small and whole if it is a close, a ping or a pong.
+fn allowed(h: [2]u8, partial: bool) bool {
+    const fin = h[0] & 0x80 != 0;
+    if (h[0] & 0x70 != 0 or h[1] & 0x80 != 0) return false;
+    return switch (h[0] & 0x0f) {
+        0x0 => partial,
+        0x1, 0x2 => !partial,
+        0x8, 0x9, 0xA => fin and h[1] <= 125,
+        else => false,
+    };
 }
 
 /// The socket file a unix:// address names, such as /run/user/1000/rex/server.sock from
@@ -491,7 +530,9 @@ fn connectUnix(client: *gio.SocketClient, path: []const u8, cancellable: ?*gio.C
 
 fn hostOf(url: []const u8) []const u8 {
     const after = if (std.mem.indexOf(u8, url, "://")) |i| url[i + 3 ..] else url;
-    return after[0 .. std.mem.indexOfScalar(u8, after, '/') orelse after.len];
+    const host = after[0 .. std.mem.indexOfScalar(u8, after, '/') orelse after.len];
+    // An account name before the host isn't part of it.
+    return if (std.mem.lastIndexOfScalar(u8, host, '@')) |at| host[at + 1 ..] else host;
 }
 
 fn statusOf(head: []const u8) u16 {
@@ -609,6 +650,7 @@ fn deliver(s: *Socket, p: Posted) void {
 test "host and status parsing" {
     try std.testing.expectEqualStrings("127.0.0.1:18765", hostOf("http://127.0.0.1:18765"));
     try std.testing.expectEqualStrings("mac.tail.ts.net", hostOf("https://mac.tail.ts.net/x"));
+    try std.testing.expectEqualStrings("box:8765", hostOf("http://me@box:8765"));
     try std.testing.expectEqualStrings("/run/user/1000/rex/server.sock", unixPath("unix:///run/user/1000/rex/server.sock").?);
     try std.testing.expect(unixPath("unix://") == null);
     try std.testing.expect(unixPath("http://box:8765") == null);
@@ -639,13 +681,29 @@ test "frames carry their length and unmask to the payload" {
     }
 }
 
-test "backoff doubles to its cap and counts the retries" {
-    var retries: u5 = 0;
-    try std.testing.expectEqual(@as(c_uint, 1000), backoffMs(1000, 30_000, &retries));
-    try std.testing.expectEqual(@as(c_uint, 2000), backoffMs(1000, 30_000, &retries));
-    retries = 5;
-    try std.testing.expectEqual(@as(c_uint, 30_000), backoffMs(1000, 30_000, &retries));
-    retries = 31;
-    try std.testing.expectEqual(@as(c_uint, 10_000), backoffMs(500, 10_000, &retries));
-    try std.testing.expectEqual(@as(u5, 31), retries);
+test "backoff doubles to its cap, varies within its upper half and counts the retries" {
+    for ([_][4]c_uint{ .{ 1000, 30_000, 0, 1000 }, .{ 1000, 30_000, 1, 2000 }, .{ 1000, 30_000, 5, 30_000 }, .{ 500, 10_000, 31, 10_000 } }) |case| {
+        for (0..50) |_| {
+            var retries: u5 = @intCast(case[2]);
+            const wait = backoffMs(case[0], case[1], &retries);
+            try std.testing.expect(wait >= case[3] / 2 and wait <= case[3]);
+            try std.testing.expectEqual(@min(case[2] + 1, 31), retries);
+        }
+    }
+}
+
+test "frames a server must not send are refused" {
+    try std.testing.expect(allowed(.{ 0x81, 126 }, false)); // text
+    try std.testing.expect(allowed(.{ 0x02, 5 }, false)); // the start of a binary message
+    try std.testing.expect(allowed(.{ 0x80, 5 }, true)); // and its end
+    try std.testing.expect(allowed(.{ 0x89, 125 }, true)); // a ping in between
+    for ([_]struct { [2]u8, bool }{
+        .{ .{ 0x80, 5 }, false }, // more of a message that never began
+        .{ .{ 0x81, 5 }, true }, // a message inside another
+        .{ .{ 0x81, 0x85 }, false }, // masked
+        .{ .{ 0xC1, 5 }, false }, // compressed
+        .{ .{ 0x83, 5 }, false }, // no such kind
+        .{ .{ 0x89, 126 }, false }, // a long ping
+        .{ .{ 0x09, 5 }, false }, // half a ping
+    }) |case| try std.testing.expect(!allowed(case[0], case[1]));
 }

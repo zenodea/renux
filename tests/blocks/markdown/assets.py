@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Run after npm ci --ignore-scripts --prefix scripts/rex_blocks. No Rex server required."""
+"""Needs Python 3.11+. Figures need npm ci --ignore-scripts --prefix scripts/rex_blocks. No Rex server required."""
 import asyncio
 import base64
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
+if sys.version_info < (3, 11):
+    sys.exit('This suite needs Python 3.11 or newer.')
+PLUGIN = Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'
+sys.path.insert(0, str(PLUGIN))
 from markdown import assets
 
 
@@ -38,6 +42,7 @@ async def test(root):
     last = await request('image', name, offset=96 * 1024, generation=generation)
     assert len(generation) == 64 and generation == last['generation']
     assert last == await request('image', name, offset=96 * 1024)  # Legacy client without a pin.
+    assert first == await request('image', '/my%20image.png')  # From the project's root, as on GitHub.
     assert first['mime'] == 'image/png' and first['total'] == last['total'] == image.stat().st_size
     assert len(base64.b64decode(first['data'])) == 96 * 1024
     assert base64.b64decode(first['data']) + base64.b64decode(last['data']) == image.read_bytes()
@@ -88,12 +93,28 @@ async def test(root):
     await reject(request('image', 'icon.svg', offset=1, generation=local['generation']))
     for unsafe in ['<script/>', '<g onload="fn()"/>', '<style>@import url(https://example.org);</style>',
                    '<image href="file:///a.png"/>', '<rect fill="&#117;rl(https://example.org)"/>',
-                   '<use href="#other"/>', '<foreignObject/>', '<rect style="fill:url(//example.org)"/>']:
+                   '<use href="other.svg#a"/>', '<foreignObject/>', '<rect style="fill:url(//example.org)"/>',
+                   '<style>.a{fill:url(https://example.org)}</style>', '<rect mask="u\\72l(//example.org)"/>']:
         icon.write_text(f'<svg>{unsafe}</svg>')
         await reject(request('image', 'icon.svg'))
     icon.write_text('<!DOCTYPE svg [<!ENTITY x "Y">]><svg><text>&x;</text></svg>')
     await reject(request('image', 'icon.svg'))
+    # What Illustrator, Inkscape and Figma add to an ordinary drawing.
+    icon.write_text('''<?xml version="1.0"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xml:space="preserve" viewBox="0 0 9 9">
+<style type="text/css">.a{fill:#fff;enable-background:new;}</style><metadata>Logo</metadata><inkscape:grid/>
+<defs><mask id="m"><use xlink:href="#r"/></mask></defs>
+<rect id="r" class="a" mask="url(#m)" inkscape:label="Box" style="stroke:none;-inkscape-stroke:none"/></svg>''')
+    svg = base64.b64decode((await request('image', 'icon.svg'))['data'])
+    assert b'.a{fill:#fff}' in svg and b'<use href="#r"' in svg and b'style="stroke:none"' in svg
+    assert not any(token in svg for token in (b'DOCTYPE', b'inkscape', b'Logo', b'version', b'background'))
 
+    if not shutil.which('node') or not (PLUGIN / 'node_modules').is_dir():
+        await reject(request('math', 'x'), RuntimeError)
+        print('Skipped the figure tests: they need Node.js and npm ci in scripts/rex_blocks.')
+        return
     formula = r'\int_0^1 \frac{x}{\sqrt{1-x^2}}\,dx \in \mathbb{R}'
     for kind, source, mark in [('math', formula, b'<path '), ('mermaid', 'graph LR; A-->B;', b'>B</text>')]:
         light, again = await asyncio.gather(request(kind, source), request(kind, source))
@@ -109,6 +130,11 @@ async def test(root):
             await reject(request('math', 'x+1'), RuntimeError)
     await reject(request('math', r'\require{html}\href{https://example.org}{x}'))
     await reject(request('mermaid', 'not a diagram'))
+    with patch.dict(os.environ, PATH=str(root)):
+        await reject(request('mermaid', 'not a diagram'))  # The failure is remembered.
+    labels = 'A{a; b}-->|c; d|B(e; f);B-.->C[g; h];C-- i; j -->D;D==>E'
+    svg = base64.b64decode((await request('mermaid', 'graph LR;' + labels))['data']).decode()
+    assert all(f'>{text}</text>' in svg for text in ('a; b', 'c; d', 'e; f', 'g; h', 'i; j', 'D', 'E'))
     await reject(request('math', 'π' * 8193))
     with patch.object(assets, '_TIMEOUT', .01):
         await reject(request('math', 'x+1'), RuntimeError)
@@ -116,4 +142,4 @@ async def test(root):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    asyncio.run(test(Path(tmp)))
+    asyncio.run(test(Path(tmp).resolve()))  # macOS keeps temporary files behind a symlink.

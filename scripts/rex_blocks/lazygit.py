@@ -1,16 +1,9 @@
 """Read the launch repository and request commit diffs in this block's Lazygit (0.68+)."""
 import asyncio
 import os
-import signal
 
-
-def _method(description, required=(), **properties):
-    return {
-        "description": description,
-        "input_schema": {"type": "object", "properties": properties,
-                         "required": list(required), "additionalProperties": False},
-        "output_schema": {"type": "object"},
-    }
+import common
+from common import method as _method
 
 
 _PATH = {"type": "string", "minLength": 1, "maxLength": 4096, "description": "Literal repository-relative path."}
@@ -49,45 +42,21 @@ def _files(raw, truncated, staged):
     return {'files': files, 'truncated': truncated}
 
 
-class Integration:
+class Integration(common.Integration):
     def __init__(self, directory: str, cwd: str):
         self.cwd = cwd
         self.socket = os.path.join(directory, 'lazygit.sock')
-        self.argv = ['lazygit', '--listen', self.socket]
-        self.env = {}
+        super().__init__('lazygit', '--listen', self.socket)
 
     async def _run(self, *argv):
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=self.cwd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
-            env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1'))
-        try:
-            raw = await proc.stdout.readexactly(_LIMIT + 1)
-            return raw[:_LIMIT], True
-        except asyncio.IncompleteReadError as end:
-            if await proc.wait():
-                raise RuntimeError(f'{argv[0]} request failed in this repository') from None
-            return end.partial, False
-        finally:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
+        return await common.run(argv, _LIMIT, f'{argv[0]} request failed in this repository', cwd=self.cwd,
+                                env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1'))
 
     async def call(self, method: str, args: dict) -> dict:
-        if not isinstance(method, str) or method not in METHODS or not isinstance(args, dict):
-            raise ValueError('Invalid Lazygit request')
-        schema = METHODS[method]['input_schema']
-        if not set(schema['required']) <= args.keys() <= schema['properties'].keys():
-            raise ValueError('Invalid Lazygit arguments')
+        common.check('Lazygit', METHODS, method, args)
         path, line, staged = args.get('path'), args.get('line', 1), args.get('staged', False)
-        if 'path' in args and (not isinstance(path, str) or not 1 <= len(path) <= 4096 or not path.isprintable()
-                               or any(part in ('', '.', '..') for part in path.split('/'))):
+        if path and (not path.isprintable() or any(part in ('', '.', '..') for part in path.split('/'))):
             raise ValueError('Expected a literal repository-relative path')
-        if type(line) is not int or not 1 <= line <= 2147483647 or type(staged) is not bool:
-            raise ValueError('Invalid line or staged flag')
 
         try:
             async with asyncio.timeout(3):
@@ -117,6 +86,6 @@ class Integration:
                 await self._run('lazygit', '--server', self.socket, f'--blame={absolute}:{line}')
                 return {'path': path, 'line': line}
         except TimeoutError:
-            raise RuntimeError('Lazygit request timed out') from None
+            raise common.BlockError('timeout', 'Lazygit request timed out') from None
         except OSError:
             raise RuntimeError('Git or Lazygit unavailable') from None

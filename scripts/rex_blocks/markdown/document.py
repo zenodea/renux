@@ -9,6 +9,7 @@ import select
 import stat
 import sys
 import termios
+import time
 import tty
 import unicodedata
 
@@ -33,7 +34,7 @@ METHODS = {
                     ('path',), path={'type': 'string', 'minLength': 1, 'maxLength': 4096}),
     'render': _method('Preview inline Markdown instead of watching a file. Does not write to the project.',
                       ('markdown',), markdown={'type': 'string', 'maxLength': _LIMIT}),
-    'outline': _method('List up to 200 headings with level and 1-based source line.'),
+    'outline': _method('List up to 200 headings, also in quotes and lists, with level and 1-based source line.'),
     'goto': _method('Jump to the first matching heading title, ignoring case.',
                     ('heading',), heading={'type': 'string', 'minLength': 1, 'maxLength': 1024}),
 }
@@ -100,7 +101,8 @@ _ESCAPED = r'\\[!-/:-@\[-`{-~]'
 _LITERAL = _ESCAPED + r'|\$\$[^$\n]*\$\$|(?<!\$)\$[^$\n]+\$(?!\$)'
 _INLINE = re.compile(_LITERAL + r'|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|\b_([^_]+)_\b|'
                      r'~~([^~]+)~~|!?\[([^\[\]]+)\]\([^)]{1,1024}\)')
-_TOKEN = re.compile(_LITERAL + r'|&(?:lt|gt|amp|quot|apos|nbsp|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});'
+_AUTOLINK = r'<(?:(?:https?://|mailto:)[^<>\s]+|[\w.+-]+@[\w.-]+)>'
+_TOKEN = re.compile(_LITERAL + '|' + _AUTOLINK + r'|&(?:lt|gt|amp|quot|apos|nbsp|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});'
                     r'|(?i:</?(?:kbd|sub|sup|mark)>|<br\s*/?>|'
                     r'</?(?:a|div|span|center|section|article|picture|source|header|footer|p)(?:\s[^>]*)?/?>)')
 
@@ -123,6 +125,8 @@ def _decode(match):
     if token.startswith('\\'):
         return token[1]
     if token.startswith('<'):
+        if re.fullmatch(_AUTOLINK, token):
+            return token[1:-1]
         return ' ' if token[:3].lower() == '<br' else ''
     if token.startswith('$'):
         if token.startswith('$$'):
@@ -151,7 +155,11 @@ def _spans(line):
         yield '', _inline(line[start:match.start()])
         style = ('33', '1', '1', '3', '3', '9', '4;36')[match.lastindex - 1]
         part = match[match.lastindex]
-        yield style, part if style == '33' else _inline(part)
+        if style != '33' and '`' in part:
+            for inner, text in _spans(part):
+                yield inner or style, text
+        else:
+            yield style, part if style == '33' else _inline(part)
         start = match.end()
     yield '', _inline(line[start:])
 
@@ -167,10 +175,37 @@ _COMMENT = re.compile(r'^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?(?:^ {0,3}\1[`~]*[ \t\
                       r'`[^`\n]*`|' + _LITERAL + r'|<!--.*?(?:(-->)|\Z)', re.M | re.S)
 
 
+_LINK_DEFINITION = re.compile(r' {0,3}\[(?!\^)([^\[\]]{1,256})\]:\s*\S+(?:\s+["\'(].*)?\s*$')
+_LINK_REFERENCE = re.compile(r'`[^`]*`|' + _LITERAL + r'|(!?\[([^\[\]]+)\])(?:\[([^\[\]]{0,256})\])?(?![(\[])')
+
+
+def _reference_links(source):
+    # The reader shows only the text of [text][name] and hides the line that defines it.
+    lines = source.splitlines()
+    prose = [n - 1 for n, level, _ in _lines(source) if level is not None]
+    names = set()
+    for i in prose:
+        if match := _LINK_DEFINITION.match(lines[i]):
+            names.add(' '.join(match[1].split()).casefold())
+            lines[i] = ''
+    if not names:
+        return source
+
+    def link(match):
+        name = ' '.join((match[3] or match[2] or '').split()).casefold()
+        return match[1] + '(#)' if match[1] and name in names else match[0]
+
+    for i in prose:
+        lines[i] = _LINK_REFERENCE.sub(link, lines[i])
+    return '\n'.join(lines)
+
+
 def _prepare(source, include_notes=True):
     # Remove complete prose comments before counting footnotes, retaining source lines.
     if '<!--' in source:
         source = _COMMENT.sub(lambda m: '\n' * m[0].count('\n') if m[2] else m[0], source)
+    if ']:' in source:
+        source = _reference_links(source)
     # Mirror sections.zig: number references by first use, move definitions to Footnotes.
     if '[^' not in source:
         return source
@@ -211,13 +246,34 @@ def _prepare(source, include_notes=True):
     return '\n'.join(lines)
 
 
+_QUOTED = re.compile(r' {0,3}> ?')
+_ITEM_HEADING = re.compile(r' *(?:[-+*]|\d{1,9}[.)]) +(#{1,6}) +(.*)')
+
+
+def _nested_headings(text, depth=0):
+    # A quote has its own headings and fences, and a list item can start with a heading.
+    quote, start = [], 0
+    for n, level, line in (*_lines(text), (0, 0, '')):
+        quoted = _QUOTED.match(line) if level == 0 and depth < 8 else None
+        if quote and (not quoted or n != start + len(quote)):
+            for inner, *heading in _nested_headings('\n'.join(quote), depth + 1):
+                yield start + inner - 1, *heading
+            quote = []
+        if quoted:
+            start = start if quote else n
+            quote.append(line[quoted.end():])
+        elif level:
+            yield n, level, line
+        elif level == 0 and (item := _ITEM_HEADING.match(line)):
+            yield n, len(item[1]), re.sub(r' +#+$', '', item[2].rstrip())
+
+
 def _headings(text):
     # Only source headings have a line number; omit the generated Footnotes section.
-    for n, level, line in _lines(_prepare(text, include_notes=False)):
-        if level:
-            title = _title(line)
-            if 0 < len(title) <= 1024:
-                yield {'heading': title, 'level': level, 'line': n}
+    for n, level, line in _nested_headings(_prepare(text, include_notes=False)):
+        title = _title(line)
+        if 0 < len(title) <= 1024:
+            yield {'heading': title, 'level': level, 'line': n}
 
 
 def open_regular(path):
@@ -258,8 +314,9 @@ class Integration:
         self.snapshot = os.path.join(directory, 'preview.json')
         self.argv = [sys.executable, '-IB', os.path.abspath(__file__), self.snapshot]
         self.env = {}
-        self.doc = self.stamp = self.watcher = None
+        self.doc = self.stamp = self.watcher = self.read = None
         self.navigation = 0
+        self.heading_line = None
 
     def configure(self, options):
         if (not isinstance(options, dict) or options.keys() - {'cwd', 'path', 'markdown'}
@@ -287,6 +344,28 @@ class Integration:
             self._publish(path, text, following=True)
             self.stamp = None
 
+    async def follow(self, editor, alive, seen):
+        """Keep copying an Nvim block's buffer until that block closes. `seen` is the last copy."""
+        wait, checked = .6, time.monotonic()
+        while alive():
+            await asyncio.sleep(wait)
+            now = time.monotonic()
+            # A visible reader keeps asking for the document. Once it stops, look only now and then:
+            # someone may still be watching the plain terminal view.
+            if self.read is not None and now - self.read > 10 and now - checked < 30:
+                continue
+            checked = now
+            wait = min(wait * 1.1, 2)
+            try:
+                snapshot = await editor.preview(self.cwd, seen)
+                if snapshot is not None:
+                    self.preview(snapshot)
+                    seen, wait = snapshot, .6
+            except (RuntimeError, ValueError):
+                # Pausing on a non-Markdown buffer keeps the last preview without
+                # publishing arbitrary editor contents to the document.
+                continue
+
     def _publish(self, path, markdown, heading=None, following=False):
         if not isinstance(markdown, str) or '\0' in markdown:
             raise ValueError('Expected Markdown text without NUL characters')
@@ -295,7 +374,9 @@ class Integration:
                 raise ValueError('Markdown exceeds 128 KiB or the JSON response limit')
         except UnicodeError:
             raise ValueError('Expected UTF-8 Markdown') from None
-        doc = dict(cwd=self.cwd, path=path, heading=heading, markdown=markdown, following=following)
+        # The line tells the reader which heading was meant, however it displays the title.
+        doc = dict(cwd=self.cwd, path=path, heading=heading, heading_line=heading and self.heading_line,
+                   markdown=markdown, following=following)
         if path is None:
             # Navigation does not create a new document. Replacing its text does:
             # never silently publish old feedback on a different inline draft.
@@ -329,7 +410,9 @@ class Integration:
         except UnicodeError:
             raise ValueError('Expected a UTF-8 file') from None
         except OSError:
-            raise ValueError('Cannot read file. Check the path, permissions and symlinks.') from None
+            error = ValueError('Cannot read file. Check the path, permissions and symlinks.')
+            error.code = 'file_unreadable'  # Renux tells this apart from other failures.
+            raise error from None
         if text is not None:
             heading = self.doc['heading'] if previous and text == self.doc['markdown'] else None
             self._publish(path, text, heading)
@@ -368,6 +451,8 @@ class Integration:
             prop = schema['properties'][key]
             if not isinstance(value, str) or not prop.get('minLength', 0) <= len(value) <= prop['maxLength']:
                 raise ValueError('Invalid Markdown argument: ' + key)
+        if method == 'document':
+            self.read = time.monotonic()
         if self.doc is None:
             self.configure({})
         if method == 'open':
@@ -393,14 +478,15 @@ class Integration:
             for entry in _headings(self.doc['markdown']):
                 candidate = entry['heading'].casefold()
                 if candidate == title:
-                    target = entry['heading']
+                    target = entry
                     break
                 if target is None and candidate.split() == title.split():
-                    target = entry['heading']
+                    target = entry
             if target is None:
                 raise ValueError('Heading not found')
             self.navigation += 1
-            self._publish(self.doc['path'], self.doc['markdown'], target, self.doc['following'])
+            self.heading_line = target['line']
+            self._publish(self.doc['path'], self.doc['markdown'], target['heading'], self.doc['following'])
         result = self.doc.copy()
         if method != 'document' or args.get('revision') == result['revision']:
             del result['markdown']
@@ -473,7 +559,9 @@ def _layout(doc, width):
     rows, target = [], None
     i = 0
     while i < len(lines):
-        _, level, text = lines[i]
+        n, level, text = lines[i]
+        if target is None and doc['heading'] and n == doc.get('heading_line'):
+            target = len(rows)
         if level == 0 and '|' in text and i + 1 < len(lines) and lines[i + 1][1] == 0:
             end = _table(lines, i, width, rows)
             if end != i:
@@ -482,8 +570,6 @@ def _layout(doc, width):
         i += 1
         prefix = style = ''
         if level:
-            if target is None and doc['heading'] == _title(text):
-                target = len(rows)
             style = '1;36' if level == 1 else '1;34' if level == 2 else '1;35'
         elif level is None:
             prefix, style = '▎ ', '33'

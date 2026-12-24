@@ -140,11 +140,16 @@ const defs = [_]Def{
     .{ .keyval = 0xff9b, .api = "page_down", .config = "page_down" },
     .{ .keyval = 0xff9e, .api = "insert", .config = "insert" },
     .{ .keyval = 0xff9f, .api = "delete", .config = "delete" },
+    .{ .keyval = 0xff9d, .api = "numpad_begin", .config = "numpad_begin" }, // KP_Begin, the 5 without Num Lock
+    .{ .keyval = 0xff67, .api = "context_menu", .config = "context_menu" },
+    .{ .keyval = 0xff61, .api = "print_screen", .config = "print_screen" },
+    .{ .keyval = 0xff14, .api = "scroll_lock", .config = "scroll_lock" },
+    .{ .keyval = 0xff13, .api = "pause", .config = "pause" },
 } ++ f_defs;
 
 const f_defs = blk: {
-    var t: [12]Def = undefined;
-    for (0..12) |i| {
+    var t: [24]Def = undefined;
+    for (0..24) |i| {
         const name = std.fmt.comptimePrint("f{d}", .{i + 1});
         t[i] = .{ .keyval = 0xffbe + i, .api = name, .config = name };
     }
@@ -416,6 +421,9 @@ test "function, editing and keypad keys have names for bindings and for sending"
     try std.testing.expectEqualStrings("shift+insert", rexName(&buf, 0xff63, 0, shift).?);
     try std.testing.expectEqualStrings("up", rexName(&buf, 0xff97, 0, 0).?);
     try std.testing.expectEqualStrings("f12", fromGdk(0xffc9, 0, 0).?.name);
+    try std.testing.expectEqualStrings("f13", fromGdk(0xffca, 0, 0).?.name);
+    try std.testing.expectEqualStrings("f24", fromGdk(0xffd5, 0, 0).?.name);
+    try std.testing.expectEqualStrings("context_menu", fromGdk(0xff67, 0, 0).?.name);
     try std.testing.expectEqualStrings("arrow_left", fromGdk(0xff96, 0, 0).?.name);
     try std.testing.expectEqualStrings("delete", fromGdk(0xff9f, 0, 0).?.name);
     try std.testing.expectEqualStrings("f5", fromName("f5").?.name);

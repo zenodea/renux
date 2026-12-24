@@ -19,8 +19,14 @@ pub const Link = struct {
     }
 };
 
+/// Stands for a cell that only holds the rest of a wide character beside it. It is no
+/// character itself, so it neither ends a link nor adds to its text.
+pub const spacer: u21 = 0x1fffff;
+
 fn notUrl(c: u21) bool {
     return switch (c) {
+        // Chinese and Japanese punctuation, which follows an address with no space between.
+        0x3000...0x303f, 0xff01, 0xff08, 0xff09, 0xff0c, 0xff1a, 0xff1b, 0xff1f => true,
         ' ', '\t', '<', '>', '"', '\'', '`', '|', '\\', '^', '{', '}', 0 => true,
         else => false,
     };
@@ -45,7 +51,7 @@ pub fn at(gpa: std.mem.Allocator, rows: []const []const u21, wraps: []const bool
         while (x + 7 < r.len) : (x += 1) {
             const is_https = startsWith(r[x..], "https://");
             if (!is_https and !startsWith(r[x..], "http://")) continue;
-            if (x > 0 and !notUrl(r[x - 1]) and r[x - 1] != '(' and r[x - 1] != '[') continue;
+            if (x > 0 and !notUrl(r[x - 1]) and r[x - 1] != '(' and r[x - 1] != '[' and r[x - 1] != spacer) continue;
             var link: Link = .{ .url = &.{}, .segments = .empty };
             errdefer link.segments.deinit(gpa);
             var text: std.ArrayList(u8) = .empty;
@@ -97,6 +103,7 @@ fn startsWith(r: []const u21, prefix: []const u8) bool {
 }
 
 fn appendCp(gpa: std.mem.Allocator, text: *std.ArrayList(u8), cp: u21) !void {
+    if (cp == spacer) return;
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
     try text.appendSlice(gpa, buf[0..n]);
@@ -143,4 +150,19 @@ test "a link ending at the right edge doesn't swallow the next line" {
     var cut = (try at(gpa, &.{ &a, &b, &c }, &.{true}, 2, 1)).?;
     defer cut.deinit(gpa);
     try std.testing.expectEqualStrings("https://a.example/lo", cut.url);
+}
+
+test "wide characters stay in a link, and their punctuation ends it" {
+    const gpa = std.testing.allocator;
+    // The second half of each wide character is a spacer cell.
+    const a = toRow("https://a.example/") ++ [_]u21{ 0x6587, spacer, 0x4ef6, spacer } ++ toRow("/x ok");
+    var l = (try at(gpa, &.{&a}, &.{false}, 19, 0)).?;
+    defer l.deinit(gpa);
+    try std.testing.expectEqualStrings("https://a.example/\u{6587}\u{4ef6}/x", l.url);
+    try std.testing.expectEqual(@as(usize, 23), l.segments.items[0].end);
+
+    const b = [_]u21{ 0x770b, spacer } ++ toRow("https://a.example") ++ [_]u21{ 0xff0c, spacer, 0x597d, spacer };
+    var cut = (try at(gpa, &.{&b}, &.{false}, 5, 0)).?;
+    defer cut.deinit(gpa);
+    try std.testing.expectEqualStrings("https://a.example", cut.url);
 }

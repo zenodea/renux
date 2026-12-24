@@ -22,6 +22,7 @@ pub const Listener = struct {
     finished: *const fn (ctx: *anyopaque, outcome: Outcome, message: []const u8) void,
 };
 var active: std.ArrayList(*Fetch) = .empty;
+const cant_write = "Couldn't write the file to this computer";
 /// With nothing heard from the host for this long, the fetch gives up.
 const quiet_us = 60 * std.time.us_per_s;
 
@@ -64,6 +65,9 @@ pub const Fetch = struct {
     bytes: u64 = 0,
     /// How big a file by itself is, as Rex said when it began. A folder's size isn't known.
     total: u64 = 0,
+    /// How much of the file arriving now has come, and how much makes it whole.
+    got: u64 = 0,
+    expected: u64 = 0,
     /// Files and folders left out: links to folders, what couldn't be read, names that
     /// aren't safe to make here, and the rest of a listing Rex cut short.
     skipped: u32 = 0,
@@ -166,7 +170,7 @@ pub const Fetch = struct {
         defer glib.free(id);
         var buf: [48]u8 = undefined;
         const ref = std.fmt.bufPrint(&buf, "download:{s}", .{std.mem.span(id)}) catch unreachable;
-        f.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = f.sid, .block_id = f.bid, .args = .{ .ref = ref, .path = path } }, control.Callback.of(Fetch, f, reserved));
+        f.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = f.sid, .block_id = f.bid, .args = .{ .ref = ref, .path = json.Text{ .bytes = path } } }, control.Callback.of(Fetch, f, reserved));
     }
 
     fn reserved(f: *Fetch, result: control.Result) void {
@@ -194,6 +198,8 @@ pub const Fetch = struct {
             return f.finish(.failed, "Couldn't write to the folder on this computer");
         }
         f.part = part;
+        f.got = 0;
+        f.expected = @import("download.zig").expectedSize(payload);
         f.welcomed = false;
         f.socket = ws.Socket.open(.{ .url = f.server.connectionUrl(), .path = "/api/data", .protocol = "rex.data.bytes.v1", .first_message = &hello }, .{
             .ctx = f,
@@ -217,9 +223,14 @@ pub const Fetch = struct {
         var rest = data;
         while (rest.len > 0) {
             const n = std.c.write(f.fd, rest.ptr, rest.len);
-            if (n <= 0) return f.finish(.failed, "Couldn't write to this computer: the disk may be full");
+            if (n <= 0) switch (std.c.errno(n)) {
+                .INTR => continue,
+                .NOSPC, .DQUOT => return f.finish(.failed, "Couldn't write to this computer: the disk is full"),
+                else => return f.finish(.failed, cant_write),
+            };
             rest = rest[@intCast(n)..];
         }
+        f.got += data.len;
         f.bytes += data.len;
         f.tell(false);
     }
@@ -228,9 +239,11 @@ pub const Fetch = struct {
         f.socket = null;
         if (f.done) return;
         f.heard_us = glib.getMonotonicTime();
-        if (!f.welcomed or code != 1000) return f.fileFailed();
-        _ = std.c.close(f.fd);
+        if (!f.welcomed or code != 1000 or f.got < f.expected) return f.fileFailed();
+        // A disk reached over the network may only say now that it couldn't take the file.
+        const rc = std.c.close(f.fd);
         f.fd = -1;
+        if (rc != 0 and std.c.errno(rc) != .INTR) return f.finish(.failed, cant_write);
         gpa.free(f.part.?);
         f.part = null;
         f.count += 1;
@@ -278,7 +291,7 @@ pub const Fetch = struct {
     fn list(f: *Fetch) void {
         const path = f.remote() catch return f.finish(.failed, "Not enough memory for this download");
         defer gpa.free(path);
-        f.ctl.?.call("com.superlogical.terminal.list_dir", .{ .session_id = f.sid, .block_id = f.bid, .args = .{ .path = path, .files = true, .limit = 100_000 } }, control.Callback.of(Fetch, f, listed));
+        f.ctl.?.call("com.superlogical.terminal.list_dir", .{ .session_id = f.sid, .block_id = f.bid, .args = .{ .path = json.Text{ .bytes = path }, .files = true, .limit = 100_000 } }, control.Callback.of(Fetch, f, listed));
     }
 
     fn listed(f: *Fetch, result: control.Result) void {

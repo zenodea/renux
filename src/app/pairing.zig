@@ -29,7 +29,7 @@ pub fn openLocal(a: *@import("app.zig").App, socket_url: [:0]const u8) void {
 }
 
 pub fn open(parent: *gtk.Widget, url: []const u8) void {
-    shown = qr.encode(url) orelse return;
+    shown = qr.encode(url);
     const dialog = adw.Dialog.new();
     dialog.setTitle("Pair Device");
     dialog.setContentWidth(380);
@@ -38,12 +38,14 @@ pub fn open(parent: *gtk.Widget, url: []const u8) void {
     box.as(gtk.Widget).setMarginBottom(24);
     box.as(gtk.Widget).setMarginStart(24);
     box.as(gtk.Widget).setMarginEnd(24);
-    const code = gtk.DrawingArea.new();
-    code.setContentWidth(260);
-    code.setContentHeight(260);
-    code.setDrawFunc(&draw, null, null);
-    code.as(gtk.Widget).setHalign(.center);
-    box.append(code.as(gtk.Widget));
+    if (shown != null) {
+        const code = gtk.DrawingArea.new();
+        code.setContentWidth(260);
+        code.setContentHeight(260);
+        code.setDrawFunc(&draw, null, null);
+        code.as(gtk.Widget).setHalign(.center);
+        box.append(code.as(gtk.Widget));
+    }
     const z = gpa.dupeSentinel(u8, url, 0) catch return;
     defer gpa.free(z);
     const label = gtk.Label.new(z.ptr);
@@ -51,7 +53,10 @@ pub fn open(parent: *gtk.Widget, url: []const u8) void {
     label.setWrap(1);
     label.as(gtk.Widget).addCssClass("monospace");
     box.append(label.as(gtk.Widget));
-    const note = gtk.Label.new("In Compy on your phone, add a server and choose Scan pairing code. The phone needs to reach this address, such as over Tailscale.");
+    const note = gtk.Label.new(if (shown != null)
+        "In Compy on your phone, add a server and choose Scan pairing code. The phone needs to reach this address, such as over Tailscale."
+    else
+        "This address is too long for a pairing code. In Compy on your phone, add a server and enter the address by hand.");
     note.setWrap(1);
     note.setJustify(.center);
     note.as(gtk.Widget).addCssClass("dim-label");

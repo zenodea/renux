@@ -148,7 +148,7 @@ pub fn build(p: *adw.PreferencesPage, a: *App) void {
     const update_row = adw.ActionRow.new();
     update_row.as(gtk.Widget).setVisible(0);
     const update_button = button("Update Server…");
-    update_button.as(gtk.Widget).setVisible(@intFromBool(local));
+    update_button.as(gtk.Widget).setVisible(@intFromBool(local and updateCommand() != null));
     update_row.addSuffix(update_button.as(gtk.Widget));
     g.add(update_row.as(gtk.Widget));
     const look = adw.SwitchRow.new();
@@ -485,7 +485,7 @@ fn startStopClicked(_: *gtk.Button, p: *adw.PreferencesPage) callconv(.c) void {
     const panel = Panel.of(p) orelse return;
     if (!panel.running) {
         panel.server_row.setSubtitle("Starting…");
-        return run(p, &.{ "rex", "server", "start" }, .started);
+        return run(p, &.{ "rex", "-S", panel.url, "server", "start" }, .started);
     }
     const dialog = adw.AlertDialog.new("Stop the Rex server?", "Every program running in its sessions ends.");
     dialog.addResponse("cancel", "Cancel");
@@ -510,22 +510,21 @@ fn stopAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *adw.Preference
 /// done in a tab where it can ask for a password.
 fn updateClicked(_: *gtk.Button, p: *adw.PreferencesPage) callconv(.c) void {
     const panel = Panel.of(p) orelse return;
+    panel.app.runInNewTab(updateCommand() orelse return);
+}
+
+/// Null where Renux knows no way to update it, as on a Mac.
+fn updateCommand() ?[]const u8 {
+    const have = @import("manage.zig").have;
     const restart = " && echo && echo 'Restart the Rex server to run the new version: Settings, Server, Stop Server, then Start Server.'";
-    const command: []const u8 = if (have("pacman"))
+    return if (have("pacman"))
         "sudo pacman -Syu rex" ++ restart
     else if (have("apt-get"))
         "sudo apt-get update && sudo apt-get install --only-upgrade rex" ++ restart
     else if (have("dnf"))
         "sudo dnf upgrade rex" ++ restart
     else
-        return panel.app.toastText("Update the rex package with your package manager");
-    panel.app.runInNewTab(command);
-}
-
-fn have(program: [:0]const u8) bool {
-    const path = glib.findProgramInPath(program.ptr) orelse return false;
-    glib.free(path);
-    return true;
+        null;
 }
 
 fn copyClicked(_: *gtk.Button, p: *adw.PreferencesPage) callconv(.c) void {
@@ -582,6 +581,7 @@ fn accountClicked(_: *gtk.Button, p: *adw.PreferencesPage) callconv(.c) void {
             // No link yet: ask Tailscale for one; the next reading shows it.
             return run(p, &.{ "rex", "--autostart=false", "-S", panel.url, "server", "tailscale", "login" }, .read);
         };
+        if (!std.mem.startsWith(u8, url, "https://")) return panel.app.toastText("The sign-in link isn’t a secure web address, so it wasn’t opened");
         const launcher = gtk.UriLauncher.new(url.ptr);
         defer launcher.unref();
         launcher.launch(null, null, null, null);
@@ -611,10 +611,26 @@ fn signOutAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *adw.Prefere
 fn hostnameApplied(row: *adw.EntryRow, p: *adw.PreferencesPage) callconv(.c) void {
     const panel = Panel.of(p) orelse return;
     const name = std.mem.trim(u8, std.mem.span(row.as(gtk.Editable).getText()), " ");
+    if (name.len > 0 and !validHostname(name)) return panel.app.toastText("Use up to 63 letters, digits and hyphens, with no hyphen at either end");
     settings.setString(&settings.current.tailscale_hostname, name);
     // A device that's on takes the new name now; one that's off asks for it when it starts.
     if (!panel.serving or name.len == 0) return;
     const z = gpa.dupeSentinel(u8, name, 0) catch return;
     defer gpa.free(z);
     run(p, &.{ "rex", "--autostart=false", "-S", panel.url, "server", "tailscale", "rename", z }, .read);
+}
+
+/// Whether Tailscale takes this as a device's name, which is one part of a DNS name. One that
+/// starts with a hyphen would also read as an option of the rex command.
+fn validHostname(name: []const u8) bool {
+    if (name.len == 0 or name.len > 63 or name[0] == '-' or name[name.len - 1] == '-') return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    return true;
+}
+
+test "only a name Tailscale takes is sent to it" {
+    for ([_][]const u8{ "studio", "Mac-2", "7" }) |name| try std.testing.expect(validHostname(name));
+    const long: [64]u8 = @splat('x');
+    try std.testing.expect(validHostname(long[1..]));
+    for ([_][]const u8{ "", "-h", "end-", "two words", "a.b", "caf\xc3\xa9", &long }) |name| try std.testing.expect(!validHostname(name));
 }

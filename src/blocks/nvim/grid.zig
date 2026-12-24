@@ -307,7 +307,15 @@ pub const Popup = struct {
     grid: u32 = 1,
     row: u32 = 0,
     col: u32 = 0,
+    // For a command-line menu `col` counts bytes of the command. This is the
+    // screen column of the same place, set when the command line is drawn.
+    cmd_col: u32 = 0,
     selected: i32 = -1,
+    // First item shown after the wheel moved the list. Null follows the selection.
+    top: ?usize = null,
+    // The host sends part of a long menu: `items[0]` is item `offset` of Neovim's `total`.
+    offset: usize = 0,
+    total: usize = 0,
     items: std.ArrayList(PopupItem) = .empty,
     arena: std.heap.ArenaAllocator,
 
@@ -318,10 +326,12 @@ pub const Popup = struct {
         p.kind_cols = 0;
         p.menu_cols = 0;
         p.selected = -1;
+        p.top = null;
     }
 
     fn select(p: *Popup, n: i32) void {
         p.selected = if (n >= 0 and n < p.items.items.len) n else -1;
+        p.top = null;
     }
 
     fn show(p: *Popup, a: Args) !void {
@@ -331,8 +341,10 @@ pub const Popup = struct {
         if (p.row > max_side or p.col > max_side) return invalid;
         const anchor = if (a.len > 4) try number(i32, a, 4) else 1;
         p.grid = if (anchor == -1) cmdline_id else std.math.cast(u32, anchor) orelse return invalid;
-        const items = try array(a[0]);
-        if (items.len > 8192) return limit;
+        const all = try array(a[0]);
+        const items = all[0..@min(all.len, 8192)];
+        p.offset = number(u32, a, 5) catch 0;
+        p.total = @max(p.offset + items.len, number(u32, a, 6) catch 0);
         const alloc = p.arena.allocator();
         try p.items.ensureTotalCapacity(alloc, items.len);
         var remaining: usize = 2 * 1024 * 1024;
@@ -386,6 +398,7 @@ const Event = enum {
     mouse_off,
     busy_start,
     busy_stop,
+    visual_bell,
     flush,
 };
 
@@ -393,6 +406,8 @@ pub const Model = struct {
     alloc: Allocator,
     grids: std.ArrayList(Grid) = .empty,
     attrs: std.ArrayList(Highlight) = .empty,
+    // Hyperlinks by highlight id.
+    urls: std.AutoHashMapUnmanaged(u32, [:0]const u8) = .empty,
     defaults: Highlight = .{ .fg = 0xffffff, .bg = 0, .sp = 0xff0000 },
     cursor: Cursor = .{},
     modes: [64]Cursor = @splat(.{}),
@@ -408,7 +423,10 @@ pub const Model = struct {
     linespace: i32 = 0,
     font_changed: bool = false,
     mouse_on: bool = false,
+    visual_bell: bool = false,
     flushed: bool = false,
+    /// What `apply` was reading, to explain an error.
+    event: Event = .flush,
 
     pub fn init(alloc: Allocator) Model {
         return .{ .alloc = alloc, .popup = .{ .arena = .init(alloc) } };
@@ -418,6 +436,9 @@ pub const Model = struct {
         for (m.grids.items) |g| m.alloc.free(g.cells);
         m.grids.deinit(m.alloc);
         m.attrs.deinit(m.alloc);
+        var links = m.urls.valueIterator();
+        while (links.next()) |link| m.alloc.free(link.*);
+        m.urls.deinit(m.alloc);
         m.popup.arena.deinit();
     }
 
@@ -441,6 +462,11 @@ pub const Model = struct {
             else => h.fg,
         };
         return h;
+    }
+
+    /// The hyperlink of a highlight, valid until the next redraw.
+    pub fn url(m: *const Model, id: u32) ?[:0]const u8 {
+        return m.urls.get(id);
     }
 
     pub fn cursorColors(m: *const Model, accent: u32) Highlight {
@@ -473,6 +499,13 @@ pub const Model = struct {
             .strikethrough = flag(h, "strikethrough"),
             .blend = if (h.object.contains("blend")) @intCast(@min(100, uint(h, "blend", 0))) else null,
         };
+        if (m.urls.fetchRemove(id)) |previous| m.alloc.free(previous.value);
+        const link = h.object.get("url") orelse return;
+        if (link != .string or link.string.len == 0 or link.string.len > 2048 or m.urls.count() >= 4096 or
+            std.mem.indexOfScalar(u8, link.string, 0) != null) return;
+        const copy = try m.alloc.dupeSentinel(u8, link.string, 0);
+        errdefer m.alloc.free(copy);
+        try m.urls.put(m.alloc, id, copy);
     }
 
     fn setModes(m: *Model, a: Args) !void {
@@ -654,12 +687,14 @@ pub const Model = struct {
             const batch = try array(event);
             const name = try string(batch, 0);
             const kind = std.meta.stringToEnum(Event, name) orelse continue;
+            m.event = kind;
             for (batch[1..]) |args| {
                 const a = try array(args);
                 switch (kind) {
                     .flush => m.flushed = true,
                     .busy_start => m.busy = true,
                     .busy_stop => m.busy = false,
+                    .visual_bell => m.visual_bell = true,
                     .mouse_on => m.mouse_on = true,
                     .mouse_off => m.mouse_on = false,
                     .option_set => {
@@ -789,6 +824,16 @@ test "popup blend distinguishes an opaque highlight override and mouse options t
     try testing.expect(!m.mouse_on and !m.mousemoveevent and m.mousehide);
 }
 
+test "hyperlinks follow their highlight id and go away when it is redefined" {
+    var m = Model.init(testing.allocator);
+    defer m.deinit();
+    _ = try feed(&m,
+        \\[["hl_attr_define",[1,{"url":"https://a.example"}],[2,{"url":"https://b.example"}],[1,{"url":"https://c.example"}],[2,{}]], ["flush",[]]]
+    );
+    try testing.expectEqualStrings("https://c.example", m.url(1).?);
+    try testing.expect(m.url(2) == null and m.url(0) == null);
+}
+
 test "scroll copies only the rectangle; viewport wins without counting the same movement twice" {
     var m = Model.init(testing.allocator);
     defer m.deinit();
@@ -871,6 +916,9 @@ test "cursor modes, popup and command line layer" {
     try testing.expectEqualStrings("item", m.popup.items.items[0].word);
     _ = try feed(&m, "[[\"busy_stop\",[]],[\"popupmenu_select\",[0]],[\"flush\",[]]]");
     try testing.expect(!m.busy and m.popup.selected == 0);
+    try testing.expect(m.popup.offset == 0 and m.popup.total == 1);
+    _ = try feed(&m, "[[\"popupmenu_show\",[[[\"item\",\"\",\"\",\"\"]],0,0,2,-1,4000,9000]],[\"flush\",[]]]");
+    try testing.expect(m.popup.offset == 4000 and m.popup.total == 9000);
     m.hideOverlay(cmdline_id);
     _ = try feed(&m, "[[\"popupmenu_hide\",[]],[\"flush\",[]]]");
     try testing.expect(!m.grid(cmdline_id).?.visible and m.popup.items.items.len == 0);

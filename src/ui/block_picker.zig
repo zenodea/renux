@@ -12,48 +12,39 @@ const programs = @import("../icons/programs.zig");
 const draw = @import("../util/draw.zig");
 const Rgb = @import("../theme/theme.zig").Rgb;
 
-const SplitBlock = @import("../rex/server.zig").Server.SplitBlock;
-const blocks = std.enums.values(SplitBlock);
-const names = [blocks.len][:0]const u8{
-    "Terminal",     "Yazi",   "Nvim",     "Lazygit",
-    "File Browser", "Viewer", "Markdown", "System",
-    "Browser",
-};
-const Choose = *const fn (*anyopaque, ?SplitBlock) void;
+const Server = @import("../rex/server.zig").Server;
+const catalog = @import("../blocks/catalog.zig");
+const Kind = catalog.Kind;
+const Choose = *const fn (*anyopaque, ?Kind) void;
 
 // Snapshot the visible order on open. Both window and split pickers return
 // the same block kind, even if preferences change while the picker has focus.
 const Choices = struct {
-    indices: [names.len]usize = undefined,
+    kinds: [catalog.all.len]Kind = undefined,
     len: usize = 0,
 
-    fn filtered(show: [names.len]bool) Choices {
+    fn filtered(show: std.EnumSet(Kind)) Choices {
         var choices: Choices = .{};
-        for (show, 0..) |visible, i| {
-            if (!visible) continue;
-            choices.indices[choices.len] = i;
+        for (catalog.all) |block| {
+            if (!show.contains(block.kind)) continue;
+            choices.kinds[choices.len] = block.kind;
             choices.len += 1;
         }
         return choices;
     }
 
-    fn blockAt(choices: *const Choices, at: usize) SplitBlock {
-        return blocks[choices.indices[at]];
-    }
-
-    fn current() Choices {
-        const s = &settings.current;
-        const web = s.picker_web and @import("build_options").chromium;
-        return filtered(.{
-            s.picker_terminal, s.picker_yazi,   s.picker_nvim,     s.picker_lazygit,
-            s.picker_browser,  s.picker_viewer, s.picker_markdown, s.picker_system,
-            web,
-        });
+    /// What the person wants to see and the host can make.
+    fn current(server: *const Server) Choices {
+        var show: std.EnumSet(Kind) = .empty;
+        inline for (catalog.all) |block| {
+            if (@field(settings.current, block.setting) and server.canCreate(block.kind)) show.insert(block.kind);
+        }
+        return filtered(show);
     }
 };
 
-pub fn enabled() bool {
-    return Choices.current().len != 0;
+pub fn enabled(server: *const Server) bool {
+    return Choices.current(server).len != 0;
 }
 
 fn gridHeight(len: usize) c_int {
@@ -66,15 +57,15 @@ fn gridHeight(len: usize) c_int {
     };
 }
 
-pub fn windowHeight() c_int {
-    return gridHeight(Choices.current().len) + 48;
+pub fn windowHeight(server: *const Server) c_int {
+    return gridHeight(Choices.current(server).len) + 48;
 }
 
 const Picker = struct {
     ctx: *anyopaque,
     choose: Choose,
     choices: Choices,
-    buttons: [names.len]*gtk.Widget = undefined,
+    buttons: [catalog.all.len]*gtk.Widget = undefined,
 
     fn free(data: ?*anyopaque) callconv(.c) void {
         const p: *Picker = @ptrCast(@alignCast(data.?));
@@ -83,7 +74,7 @@ const Picker = struct {
 
     fn clicked(button: *gtk.Button, p: *Picker) callconv(.c) void {
         for (p.buttons[0..p.choices.len], 0..) |w, at| {
-            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.blockAt(at));
+            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.kinds[at]);
         }
     }
 
@@ -107,7 +98,7 @@ pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
     } else 0;
     switch (keyval) {
         gdk.KEY_Escape => p.choose(p.ctx, null),
-        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.blockAt(at)),
+        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.kinds[at]),
         else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
     }
     return true;
@@ -144,11 +135,9 @@ test "picker navigation stays in its column and stops at the edges" {
     try expect(@as(?usize, 6), step(8, 9, 'k'));
 }
 
-test "filtered picker keeps original indices and navigates an unpaired last tile" {
-    const choices = Choices.filtered(.{ false, true, false, false, true, false, false, false, true });
-    try std.testing.expectEqualSlices(usize, &.{ 1, 4, 8 }, choices.indices[0..choices.len]);
-    try std.testing.expectEqual(SplitBlock.browser, choices.blockAt(1));
-    try std.testing.expectEqual(SplitBlock.web, choices.blockAt(2));
+test "filtered picker keeps the table's order and navigates an unpaired last tile" {
+    const choices = Choices.filtered(.initMany(&.{ .web, .yazi, .files }));
+    try std.testing.expectEqualSlices(Kind, &.{ .yazi, .files, .web }, choices.kinds[0..choices.len]);
     const expect = std.testing.expectEqual;
     try expect(@as(?usize, 2), step(0, choices.len, 'j'));
     try expect(@as(?usize, 2), step(1, choices.len, gdk.KEY_Down));
@@ -156,11 +145,11 @@ test "filtered picker keeps original indices and navigates an unpaired last tile
     try expect(@as(?usize, 0), step(2, choices.len, 'k'));
     try expect(@as(?usize, null), step(2, choices.len, gdk.KEY_Tab));
     for ("hjkl") |keyval| try expect(@as(?usize, 0), step(0, 1, keyval));
-    try expect(0, Choices.filtered(@splat(false)).len);
+    try expect(0, Choices.filtered(.empty).len);
 }
 
 /// The caller owns `ctx` and may remove the picker inside `choose`. Escape passes null.
-pub fn create(ctx: *anyopaque, choose: Choose) *gtk.Widget {
+pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
     const bin = adw.BreakpointBin.new();
     const root = bin.as(gtk.Widget);
     installCss(root.getDisplay());
@@ -170,14 +159,15 @@ pub fn create(ctx: *anyopaque, choose: Choose) *gtk.Widget {
     root.setFocusable(1);
     root.setSizeRequest(1, 1);
     const p = std.heap.c_allocator.create(Picker) catch @panic("OOM");
-    p.* = .{ .ctx = ctx, .choose = choose, .choices = Choices.current() };
+    p.* = .{ .ctx = ctx, .choose = choose, .choices = Choices.current(server) };
+    server.recheckCreators();
     const len = p.choices.len;
     root.as(gobject.Object).setDataFull("renux-picker", p, &Picker.free);
 
     // In shallow, wide splits put each icon beside its label rather than scrolling.
     const compact = adw.Breakpoint.new(adw.BreakpointCondition.parse("max-height: 390sp or max-width: 290sp"));
     // File Browser needs more room when promoted to a large tile.
-    const large_browser = std.mem.indexOfScalar(usize, p.choices.indices[0..@min(len, 4)], 4) != null;
+    const large_browser = std.mem.indexOfScalar(Kind, p.choices.kinds[0..@min(len, 4)], .files) != null;
     const shallow = adw.Breakpoint.new(adw.BreakpointCondition.parse(if (large_browser)
         "max-height: 320sp and min-width: 380sp"
     else
@@ -187,20 +177,20 @@ pub fn create(ctx: *anyopaque, choose: Choose) *gtk.Widget {
     grid.setColumnSpacing(10);
     grid.setRowSpacing(10);
     // The first four visible choices fill the primary rows, regardless of block type.
-    for (p.choices.indices[0..len], 0..) |i, at| {
+    for (p.choices.kinds[0..len], 0..) |kind, at| {
         const primary = at < 4;
         const button = gtk.Button.new();
         const w = button.as(gtk.Widget);
         p.buttons[at] = w;
         w.setCursorFromName("pointer");
-        if (i == 0) w.addCssClass("terminal");
+        if (kind == .terminal) w.addCssClass("terminal");
         if (primary) w.setVexpand(1) else w.addCssClass("minor");
         const content = gtk.Box.new(.vertical, if (primary) 8 else 4);
         content.as(gtk.Widget).setValign(.center);
         content.as(gtk.Widget).setHalign(.center);
         shallow.addSetters(content.as(gobject.Object), "orientation", @backingInt(gtk.Orientation.horizontal), @as(?*anyopaque, null));
-        content.append(iconFor(i, if (primary) 40 else 22));
-        const label = gtk.Label.new(names[i].ptr);
+        content.append(iconFor(kind, if (primary) 40 else 22));
+        const label = gtk.Label.new(kind.label().ptr);
         label.setEllipsize(.end);
         content.append(label.as(gtk.Widget));
         button.setChild(content.as(gtk.Widget));
@@ -260,21 +250,22 @@ fn mapped(root: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     if (adw.getEnableAnimations(root) != 0) root.addCssClass("arriving");
 }
 
-fn iconFor(i: usize, size: c_int) *gtk.Widget {
-    switch (i) {
-        0 => return icons.image(.terminal, size),
-        4 => {
+fn iconFor(kind: Kind, size: c_int) *gtk.Widget {
+    const icon = kind.info().icon;
+    switch (icon) {
+        .terminal => return icons.image(.terminal, size),
+        .folder => {
             const folder = gtk.Image.newFromIconName("folder-open-symbolic");
             folder.setPixelSize(size);
             return folder.as(gtk.Widget);
         },
-        5 => return icons.image(.eye, size),
-        7 => return icons.image(.host_desktop, size),
-        else => {
+        .eye => return icons.image(.eye, size),
+        .monitor => return icons.image(.host_desktop, size),
+        .markdown, .program => {
             const area = gtk.DrawingArea.new();
             area.setContentWidth(size);
             area.setContentHeight(size);
-            area.setDrawFunc(if (i == 6) &drawMarkdown else &drawProgram, @ptrFromInt(i), null);
+            area.setDrawFunc(if (icon == .markdown) &drawMarkdown else &drawProgram, @constCast(kind.info()), null);
             area.as(gtk.Widget).setHalign(.center);
             return area.as(gtk.Widget);
         },
@@ -304,7 +295,8 @@ fn drawMarkdown(area: *gtk.DrawingArea, cr: *cairo.Context, width: c_int, _: c_i
 }
 
 fn drawProgram(area: *gtk.DrawingArea, cr: *cairo.Context, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
-    const icon = programs.iconFor(null, names[@intFromPtr(data)]);
+    const block: *const catalog.Block = @ptrCast(@alignCast(data.?));
+    const icon = programs.iconFor(null, block.name);
     var rgba: gdk.RGBA = undefined;
     area.as(gtk.Widget).getColor(&rgba);
     const ink = Rgb.fromRgba(&rgba);

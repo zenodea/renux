@@ -9,7 +9,7 @@ const TermView = @import("../../terminal/termview.zig").TermView;
 const Page = @import("page.zig").Page;
 const webLink = @import("../web_link.zig").valid;
 const gpa = std.heap.c_allocator;
-const start_hint = "Press Ctrl+L to enter a web address or type ? followed by a search.";
+const start_hint = "Press Ctrl+L to enter a web address or search the web.";
 
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     if (!tv.server.supportsBrowser()) return;
@@ -36,7 +36,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     b.back = b.button(bar, "go-previous-symbolic", "Back (Alt+Left)", &backward);
     b.next = b.button(bar, "go-next-symbolic", "Forward (Alt+Right)", &forward);
     b.reload = b.button(bar, "view-refresh-symbolic", "Reload (Ctrl+R)", &refresh);
-    inline for (.{ b.address, b.find }, .{ "Address or ?search", "Find on page" }) |entry, hint| {
+    inline for (.{ b.address, b.find }, .{ "Address or search", "Find on page" }) |entry, hint| {
         entry.setPlaceholderText(hint);
         entry.as(gtk.Widget).setHexpand(1);
         entry.as(gtk.Editable).setWidthChars(4);
@@ -370,7 +370,7 @@ pub const Browser = struct {
         return if (b.page.title.len != 0) b.page.title.ptr else "Browser";
     }
     fn syncAgent(b: *Browser) void {
-        const reason: ?[*:0]const u8 = if (b.page.stopped) "Restart Chromium first" else if (!b.page.native()) "Return to the browser first" else if (!b.page.available) "Agent access is active in another window" else null;
+        const reason: ?[*:0]const u8 = if (b.page.stopped) "Restart Chromium first" else if (!b.page.native()) "Return to the browser first" else if (!b.page.available and b.page.elsewhere) "Agent access is active in another window" else if (!b.page.available) "Agent access needs a private runtime folder (XDG_RUNTIME_DIR)" else null;
         const access: Page.Access = if (b.page.stopped) .private else b.page.access;
         const mode = modes[@backingInt(access)];
         if (access == .private) b.access.as(gtk.Widget).removeCssClass("accent") else b.access.as(gtk.Widget).addCssClass("accent");
@@ -411,7 +411,7 @@ pub const Browser = struct {
         if (!running) {
             const start: *adw.StatusPage = @ptrCast(b.start);
             start.setTitle(b.title());
-            start.setDescription(if (b.page.failed) "Check that Chromium is installed, then press Ctrl+R to retry." else "Press Ctrl+R to start a new session.");
+            start.setDescription(if (b.page.failed) "Check that Chromium is installed, then press Ctrl+R to retry. The Snap and Flatpak versions don't work here." else "Press Ctrl+R to start a new session.");
             b.find.as(gtk.Widget).setVisible(0);
             b.address.as(gtk.Widget).setVisible(1);
             b.address.as(gtk.Widget).setSensitive(0);
@@ -493,7 +493,7 @@ pub const Browser = struct {
     fn openChromium(b: *Browser) void {
         var buf: [4097]u8 = undefined;
         const url = if (b.editing() and b.edited)
-            address(&buf, std.mem.span(b.address.as(gtk.Editable).getText())) orelse return b.term.server.notifyMessage("Enter a complete web address or start a search with ?")
+            address(&buf, std.mem.span(b.address.as(gtk.Editable).getText())) orelse return b.term.server.notifyMessage("Enter a complete web address or search words")
         else if (b.canOpenExternal())
             b.page.url
         else
@@ -506,7 +506,7 @@ pub const Browser = struct {
     pub fn openUrl(b: *Browser, input: []const u8) void {
         if (b.retired) return;
         var buf: [4097]u8 = undefined;
-        const url = address(&buf, input) orelse return b.term.server.notifyMessage("Enter a web address or start a DuckDuckGo search with ?");
+        const url = address(&buf, input) orelse return b.term.server.notifyMessage("Enter a complete web address or search words");
         _ = b.view.grabFocus();
         b.page.send(.{ .op = "navigate", .url = url });
         b.setAddress(url.ptr);
@@ -535,7 +535,12 @@ pub const Browser = struct {
         }
     }
     pub fn zoom(b: *Browser, step: f64) void {
-        if (!b.page.stopped) b.page.zoom(if (step > 0) 1 else if (step < 0) -1 else 0);
+        const direction: i8 = if (step > 0) 1 else if (step < 0) -1 else 0;
+        b.page.send(.{ .op = "zoom", .step = direction });
+    }
+    fn toggleInspector(b: *Browser) void {
+        _ = b.view.grabFocus();
+        b.page.toggle(.inspector);
     }
     fn toggleKitty(b: *Browser) void {
         if (b.page.view == .inspector) return b.term.server.notifyMessage("Close DevTools with F12 before switching to Kitty");
@@ -551,13 +556,17 @@ pub const Browser = struct {
         }
         if (!b.visible()) return false;
         if (k == gdk.KEY_F12) {
-            if (mods == 0 and !b.page.stopped) {
-                _ = b.view.grabFocus();
-                b.page.toggle(.inspector);
-            }
+            if (mods == 0 and !b.page.stopped) b.toggleInspector();
             return true;
         }
-        if (k == gdk.KEY_F11 or ((mods == keys.ctrl or mods == ctrl_shift) and k == 'n')) return true;
+        if (k == gdk.KEY_F11) {
+            b.term.server.notifyMessage("Full screen isn't available here. The page already fills the pane.");
+            return true;
+        }
+        if ((mods == keys.ctrl or mods == ctrl_shift) and k == 'n') {
+            b.term.server.notifyMessage("New browser windows aren't available here. Press Ctrl+T for a new tab.");
+            return true;
+        }
         if (b.page.stopped) {
             if (mods == keys.ctrl and k == 'r') b.retry() else return false;
             return true;
@@ -583,7 +592,9 @@ pub const Browser = struct {
             gdk.KEY_Return, gdk.KEY_KP_Enter => b.openChromium(),
             '+' => b.zoom(1),
             'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
-            'i', 'j', 'c', 't' => {},
+            'i', 'j' => b.toggleInspector(),
+            'c' => b.term.server.notifyMessage("Press Ctrl+C to copy, or F12 for Developer Tools."),
+            't' => b.term.server.notifyMessage("Closed tabs can't be reopened here."),
             else => return false,
         } else if (mods == keys.ctrl) switch (k) {
             't' => newTab(b),
@@ -625,22 +636,46 @@ fn completeAddress(url: []const u8) bool {
     return webLink(url) and !std.mem.endsWith(u8, url, "/…");
 }
 
+fn searchAddress(buf: *[4097]u8, words: []const u8) ?[:0]const u8 {
+    const glib = @import("glib");
+    const query = std.mem.trim(u8, words, " ");
+    if (query.len == 0) return null;
+    const z = std.fmt.bufPrintSentinel(buf, "{s}", .{query}, 0) catch return null;
+    const escaped = glib.Uri.escapeString(z.ptr, null, 0);
+    defer glib.free(escaped);
+    return std.fmt.bufPrintSentinel(buf, "https://duckduckgo.com/?q={s}", .{escaped}, 0) catch null;
+}
+
+/// Hosts on this computer or a private network, which rarely have a certificate.
+fn localHost(host: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, host, '.') == null) return true;
+    for ([_][]const u8{ ".localhost", ".local" }) |suffix| if (std.ascii.endsWithIgnoreCase(host, suffix)) return true;
+    var ip: [4]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    for (&ip) |*part| part.* = std.fmt.parseInt(u8, parts.next() orelse return false, 10) catch return false;
+    if (parts.next() != null) return false;
+    return switch (ip[0]) {
+        0, 10, 127 => true,
+        169 => ip[1] == 254,
+        172 => ip[1] >= 16 and ip[1] <= 31,
+        192 => ip[1] == 168,
+        else => false,
+    };
+}
+
 fn address(buf: *[4097]u8, input: []const u8) ?[:0]const u8 {
     if (input.len > 4096) return null;
     const s = std.mem.trim(u8, input, " \t\r\n");
     if (s.len == 0) return null;
-    if (s[0] == '?') {
-        const glib = @import("glib");
-        const query = std.mem.trim(u8, s[1..], " ");
-        if (query.len == 0) return null;
-        const z = std.fmt.bufPrintSentinel(buf, "{s}", .{query}, 0) catch return null;
-        const escaped = glib.Uri.escapeString(z.ptr, null, 0);
-        defer glib.free(escaped);
-        return std.fmt.bufPrintSentinel(buf, "https://duckduckgo.com/?q={s}", .{escaped}, 0) catch null;
-    }
+    if (s[0] == '?') return searchAddress(buf, s[1..]);
+    const complete = std.mem.indexOf(u8, s, "://") != null;
     const host = s[0 .. std.mem.indexOfAny(u8, s, ":/?#") orelse s.len];
-    const local = std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or std.mem.startsWith(u8, s, "[::1]");
-    const prefix: []const u8 = if (std.mem.indexOf(u8, s, "://") != null) "" else if (local) "http://" else "https://";
+    // Several words, or one that names neither a site nor a port or path.
+    const words = std.mem.indexOfAny(u8, s, " \t") != null or
+        (std.mem.indexOfAny(u8, s, ":/") == null and std.mem.indexOfScalar(u8, host, '.') == null and !std.ascii.eqlIgnoreCase(host, "localhost"));
+    if (!complete and words) return searchAddress(buf, s);
+    const local = if (s[0] == '[') std.mem.startsWith(u8, s, "[::1]") else localHost(host);
+    const prefix: []const u8 = if (complete) "" else if (local) "http://" else "https://";
     const url = std.fmt.bufPrintSentinel(buf, "{s}{s}", .{ prefix, s }, 0) catch return null;
     return if (completeAddress(url)) url else null;
 }
@@ -653,5 +688,18 @@ test "browser accepts web addresses and local development ports, never executabl
     try std.testing.expectEqualStrings("http://localhost:8080/demo", address(&buf, "localhost:8080/demo").?);
     try std.testing.expectEqualStrings("https://example.com", address(&buf, "example.com").?);
     try std.testing.expectEqualStrings("https://duckduckgo.com/?q=red%20%26%20blue", address(&buf, "?red & blue").?);
+    for ([_][2][]const u8{
+        .{ "rust lifetimes", "https://duckduckgo.com/?q=rust%20lifetimes" },
+        .{ "zig", "https://duckduckgo.com/?q=zig" },
+        .{ "localhost", "http://localhost" },
+        .{ "devbox:3000", "http://devbox:3000" },
+        .{ "192.168.1.20:5173", "http://192.168.1.20:5173" },
+        .{ "0.0.0.0:8000/x", "http://0.0.0.0:8000/x" },
+        .{ "172.31.0.2:80", "http://172.31.0.2:80" },
+        .{ "172.32.0.2:80", "https://172.32.0.2:80" },
+        .{ "printer.local", "http://printer.local" },
+        .{ "[::1]:3000", "http://[::1]:3000" },
+        .{ "8.8.8.8", "https://8.8.8.8" },
+    }) |case| try std.testing.expectEqualStrings(case[1], address(&buf, case[0]).?);
     for ([_][]const u8{ "file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.org", "https://example.org/…", "https://example.org:", "", "data:text/plain,x" }) |s| try std.testing.expect(address(&buf, s) == null);
 }

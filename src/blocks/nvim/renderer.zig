@@ -21,7 +21,14 @@ const draw = @import("../../util/draw.zig");
 const gpa = std.heap.c_allocator;
 
 pub const Size = struct { cols: usize, rows: usize };
-pub const Hit = struct { grid: usize = 1, row: usize = 0, col: usize = 0, popup: ?usize = null };
+pub const Hit = struct {
+    grid: usize = 1,
+    row: usize = 0,
+    col: usize = 0,
+    popup: ?usize = null,
+    // Over the tabs, messages or command line, which Neovim doesn't know the place of.
+    chrome: bool = false,
+};
 
 fn px(n: anytype) f64 {
     return @floatFromInt(n);
@@ -539,8 +546,8 @@ pub const Paint = struct {
         if (p.area) |a| a.as(gtk.Widget).queueDraw();
     }
 
-    pub fn zoom(p: *Paint, delta: i32) bool {
-        const next = if (delta == 0) p.base_scale else std.math.clamp(p.scale * std.math.pow(f64, 1.1, px(delta)), 0.4, 4);
+    pub fn zoom(p: *Paint, steps: f64) bool {
+        const next = if (steps == 0) p.base_scale else std.math.clamp(p.scale * std.math.pow(f64, 1.1, steps), 0.4, 4);
         if (next == p.scale) return false;
         p.scale = next;
         p.fontChanged();
@@ -583,16 +590,26 @@ pub const Paint = struct {
         return b;
     }
 
+    fn shownMenu(p: *const Paint) ?Menu {
+        const w = (p.area orelse return null).as(gtk.Widget);
+        return p.menu(px(w.getWidth()) - p.pad_x - p.pad_right, px(w.getHeight()) - p.pad_y - p.pad_bottom);
+    }
+
+    // The wheel moves a long completion list, not the selection.
+    pub fn scrollMenu(p: *Paint, lines: i32) void {
+        const m = p.shownMenu() orelse return;
+        const pop = &p.model.popup;
+        pop.top = if (lines < 0) m.first -| @abs(lines) else @min(m.first + @abs(lines), pop.items.items.len - m.count);
+        p.area.?.as(gtk.Widget).queueDraw();
+    }
+
     pub fn hit(p: *const Paint, widget_x: f64, widget_y: f64) Hit {
         var x = widget_x - p.pad_x;
         var y = widget_y - p.pad_y;
         var result: Hit = .{};
-        if (p.area) |a| {
-            const w = a.as(gtk.Widget);
-            if (p.menu(px(w.getWidth()) - p.pad_x - p.pad_right, px(w.getHeight()) - p.pad_y - p.pad_bottom)) |m| {
-                if (x >= m.x and x < m.x + m.w and y >= m.y and y < m.y + m.h)
-                    result.popup = m.first + @as(usize, @intFromFloat((y - m.y) / p.cell_h));
-            }
+        if (p.shownMenu()) |m| {
+            if (x >= m.x and x < m.x + m.w and y >= m.y and y < m.y + m.h)
+                result.popup = p.model.popup.offset + m.first + @as(usize, @intFromFloat((y - m.y) / p.cell_h));
         }
         if (p.transition) |m| {
             const pos = m.map(.{ x, y }, true);
@@ -601,8 +618,13 @@ pub const Paint = struct {
         }
         var grids = std.mem.reverseIterator(p.model.grids.items);
         while (grids.next()) |g| {
-            if (!g.visible or !g.focusable or g.rows == 0 or g.cols == 0) continue;
+            if (!g.visible or g.rows == 0 or g.cols == 0) continue;
             const b = p.bounds(&g);
+            if (!g.focusable) {
+                // Chrome spans the pane, and nothing of Neovim's is below the command line.
+                if (g.id >= grid.cmdline_id and y >= b.y and (y < b.y + b.h or g.id == grid.cmdline_id)) result.chrome = true;
+                continue;
+            }
             if (g.id != 1 and !b.contains(x, y)) continue;
             if (g.floating and !p.bounds(p.model.grid(1) orelse continue).contains(x, y)) continue;
             const col = (x - b.x) / p.cell_w;
@@ -669,6 +691,9 @@ pub const Paint = struct {
 
     pub fn changed(p: *Paint) void {
         const w = (p.area orelse return).as(gtk.Widget);
+        // An audible bell also reaches the terminal, which flashes by itself.
+        if (p.model.visual_bell) p.term.flash();
+        p.model.visual_bell = false;
         const motion = w.getMapped() != 0 and adw.getEnableAnimations(w) != 0;
         if (p.updateLayers(motion) and p.tick == 0) {
             // A frame clock can still refer to the last paint before a long idle.
@@ -762,6 +787,9 @@ pub const Paint = struct {
         const width = px(widget_w) - p.pad_x - p.pad_right;
         const height = px(widget_h) - p.pad_y - p.pad_bottom;
         if (width <= 0 or height <= 0) return;
+        // The terminal under this view keeps the bell's time but isn't drawn.
+        const flash = px(p.term.flash_until - glib.getMonotonicTime()) / 180_000;
+        defer if (flash > 0) rect(cr, p.model.defaults.fg, 0.14 * flash, 0, 0, px(widget_w), px(widget_h));
         cr.save();
         defer cr.restore();
         cr.translate(p.pad_x, p.pad_y);
@@ -922,7 +950,10 @@ pub const Paint = struct {
                 cr.setAntialias(.default);
             }
             if (hl.underline != .none) p.drawUnderline(cr, hl, x, w);
-            if (hl.strikethrough) rect(cr, hl.fg, 1, x, @floor(p.cell_h * 0.55), w, 1);
+            if (hl.strikethrough) {
+                const t = p.strokeWidth();
+                rect(cr, hl.fg, 1, x, @floor(p.cell_h * 0.55 - (t - 1) / 2), w, t);
+            }
             a = b;
         }
         // Shape single-width ASCII in runs for programming ligatures. A wide
@@ -973,8 +1004,12 @@ pub const Paint = struct {
         }
     }
 
+    fn strokeWidth(p: *const Paint) f64 {
+        return std.math.clamp(@round(p.underline_width * p.stroke_scale), 1, @max(1, @floor(p.cell_h / 3)));
+    }
+
     fn drawUnderline(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, x: f64, w: f64) void {
-        const t = std.math.clamp(@round(p.underline_width * p.stroke_scale), 1, @max(1, @floor(p.cell_h / 3)));
+        const t = p.strokeWidth();
         const y = @max(0, @min(@round(p.baseline) + 2 * t, p.cell_h - 2 * t));
         switch (hl.underline) {
             .none => unreachable,
@@ -1179,7 +1214,8 @@ pub const Paint = struct {
         const below = @floor(height / p.cell_h) - row - 1;
         const above = row;
         const count: usize = @intFromFloat(@min(@floor(height / p.cell_h), px(pop.items.items.len), @max(above, below, 1)));
-        const first = if (pop.selected < 0) 0 else @min(pop.items.items.len - count, @as(usize, @intCast(pop.selected)) -| count / 2);
+        const middle = if (pop.selected < 0) 0 else @as(usize, @intCast(pop.selected)) -| count / 2;
+        const first = @min(pop.items.items.len - count, pop.top orelse middle);
         const word = pop.word_cols;
         const kind = pop.kind_cols;
         const detail = pop.menu_cols;
@@ -1189,7 +1225,8 @@ pub const Paint = struct {
         // Allow one cell for the scrollbar and independently rounded columns.
         const w = @min(width, @ceil(px(@max(cols + 1, 16)) * p.cell_w));
         const h = px(count) * p.cell_h;
-        const pos = [2]f64{ x + @round(px(pop.col) * p.cell_w), row * p.cell_h + dy };
+        const col = if (pop.grid == grid.cmdline_id) pop.cmd_col else pop.col;
+        const pos = [2]f64{ x + @round(px(col) * p.cell_w), row * p.cell_h + dy };
         const drawn = if (p.transition) |m| m.map(pos, false) else pos;
         const y = drawn[1] + (if (below >= px(count) or below >= above) p.cell_h else -h);
         return .{
@@ -1285,9 +1322,9 @@ pub const Paint = struct {
                 x += col + 2 * p.cell_w;
             }
         }
-        if (m.count < pop.items.items.len) {
-            const scale = m.h / px(pop.items.items.len);
-            rect(cr, p.model.highlight(p.model.pmenu).fg, 0.45, m.w - 3, px(m.first) * scale, 3, @max(2, px(m.count) * scale));
+        if (m.count < pop.total) {
+            const scale = m.h / px(pop.total);
+            rect(cr, p.model.highlight(p.model.pmenu).fg, 0.45, m.w - 3, px(pop.offset + m.first) * scale, 3, @max(2, px(m.count) * scale));
         }
     }
 };
@@ -1402,6 +1439,9 @@ test "Neovim grid fitting, hit testing and overlays share one inset" {
     try std.testing.expectEqual(Size{ .cols = 0, .rows = 0 }, p.size(1, 2));
     try std.testing.expectEqual(Hit{}, p.hit(16, 63));
     try std.testing.expectEqual(Hit{ .grid = win.id, .col = 1, .row = 1 }, p.hit(26, 84));
+    win.focusable = false;
+    try std.testing.expect(p.hit(26, 84).chrome and p.hit(120, 400).chrome);
+    try std.testing.expect(!p.hit(26, 63).chrome);
     // A GTK tick may arrive between a resize and the next complete redraw.
     try std.testing.expect(p.layerFor(win) != null);
     win.rows -= 1;
@@ -1645,4 +1685,8 @@ test "Neovim popup keeps a distant selection visible in a tiny allocation" {
     try std.testing.expectEqual(53, m.first);
     try std.testing.expectEqual(2, m.count);
     try std.testing.expect(m.x >= 0 and m.x + m.w <= 42 and m.y >= 0 and m.y + m.h <= 43);
+    pop.top = 10; // moved by the wheel
+    try std.testing.expectEqual(10, p.menu(42, 43).?.first);
+    pop.top = 55;
+    try std.testing.expectEqual(53, p.menu(42, 43).?.first);
 }

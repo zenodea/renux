@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """Experimental Rex revision 64 terminal creator. Run via rex.plugin, not directly."""
+import sys
+
+# Older versions fail on the imports below, or later on asyncio.timeout. Python 3.9 must still parse this file.
+if sys.version_info < (3, 11):
+    sys.exit('renux rex_blocks: Python 3.11 or newer required, found {}.{} at {}'.format(
+        *sys.version_info[:2], sys.executable))
+
 import asyncio
 import base64
+import contextlib
 import errno
 import fcntl
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
-import sys
 import tempfile
 import termios
+import time
+import typing
 
 import browser
+import common
 import lazygit
 import system
 import yazi
@@ -21,14 +32,44 @@ from markdown import assets, document, threads
 from nvim import editor
 from web import actions
 
+
+class App(typing.NamedTuple):
+    module: typing.Any
+    flavor: str
+    title: str
+    description: str
+    programs: tuple = ()
+    concurrent: tuple = ()  # Methods that may overlap any other call. The rest run one at a time.
+    keep_output: bool = False  # Hold all output for the first client, not only the end of it.
+    private_input: bool = False  # Drop input until the program puts its terminal in raw mode.
+
+
+# Kitty images can start before Rex attaches, so their blocks keep all output.
 APPS = {
-    'dev.renux.nvim': (editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',)),
-    'dev.renux.yazi': (yazi, 'browser', 'Yazi', 'Browse and select files in Yazi.', ('yazi', 'ya')),
-    'dev.renux.lazygit': (lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
-    'dev.renux.markdown': (document, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
-    'dev.renux.system': (system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.', ()),
-    'dev.renux.web': (browser, 'browser', 'Browser', 'Open an embedded Chromium window in local Renux.', ()),
+    'dev.renux.nvim': App(editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',),
+                          concurrent=('gui',), keep_output=True),
+    'dev.renux.yazi': App(yazi, 'browser', 'Yazi', 'Browse and select files in Yazi.', ('yazi', 'ya')),
+    'dev.renux.lazygit': App(lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
+    'dev.renux.markdown': App(document, 'document', 'Markdown', 'Preview a live file or Markdown text.',
+                              concurrent=('asset',)),
+    'dev.renux.system': App(system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.'),
+    'dev.renux.web': App(browser, 'browser', 'Browser', 'Open an embedded Chromium window in local Renux.',
+                         keep_output=True, private_input=True),
 }
+
+
+def log(message):
+    # Only say what failed. Control messages can hold tokens, document text and unsaved buffers.
+    with contextlib.suppress(OSError):
+        print('renux rex_blocks:', message, file=sys.stderr, flush=True)
+
+
+def missing(app):
+    """Say what this host lacks to run a block, or return None."""
+    lost = [name for name in app.programs if not shutil.which(name)]
+    if lost:
+        return ' and '.join(lost) + ' not found'
+    return system.missing() if app.module is system else None
 
 
 def properties(module):
@@ -40,9 +81,14 @@ def properties(module):
 
 
 def creators():
-    for name, (module, flavor, title, description, programs) in APPS.items():
-        if not all(shutil.which(program) for program in programs) or (module is system and not system.available()):
+    for name, app in APPS.items():
+        module, flavor, title, description, *_ = app
+        if reason := missing(app):
+            # Not listed, so Renux opens the program in a plain terminal. That shell can have another PATH.
+            log(f"{title} block unavailable: {reason}. PATH={os.environ.get('PATH', '')}")
             continue
+        if module is editor and 'gui' not in editor.METHODS:
+            log(f'Graphical Nvim unavailable: install msgpack for {sys.executable}')
         methods = actions.METHODS if module is browser else module.METHODS
         if module is document:
             methods = dict(methods, **threads.METHODS, asset=document._method(
@@ -63,9 +109,11 @@ def creators():
         }
 
 
-def resize(fd, columns=80, rows=24, cell_width=0, cell_height=0):
-    if not 0 < columns <= 65535 or not 0 < rows <= 65535:
-        raise ValueError('Invalid terminal size')
+def resize(fd, /, columns=80, rows=24, cell_width=0, cell_height=0, **_):
+    # A newer Rex may add fields. Keep the last size if this one is unusable, such as zero columns.
+    if (any(type(n) is not int or n < 0 for n in (columns, rows, cell_width, cell_height))
+            or not 0 < columns <= 65535 or not 0 < rows <= 65535):
+        return
     size = struct.pack('HHHH', rows, columns, min(columns * cell_width, 65535), min(rows * cell_height, 65535))
     fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
 
@@ -74,14 +122,15 @@ async def ready(fd, writing=False):
     loop = asyncio.get_running_loop()
     future = loop.create_future()
     add, remove = (loop.add_writer, loop.remove_writer) if writing else (loop.add_reader, loop.remove_reader)
-    add(fd, future.set_result, None)
+    # The descriptor can be ready again before this coroutine resumes.
+    add(fd, lambda: future.done() or future.set_result(None))
     try:
         await future
     finally:
         remove(fd)
 
 
-async def input_frames(reader, fd, browser_pty=False):
+async def input_frames(reader, fd, private=False):
     # Rex -> plugin: type byte, big-endian payload length, then input or four dimensions.
     try:
         while True:
@@ -89,20 +138,22 @@ async def input_frames(reader, fd, browser_pty=False):
             if length > 16 * 1024 * 1024:
                 raise ValueError('Terminal input frame too large')
             payload = await reader.readexactly(length)
-            if kind == 1:
-                data = memoryview(payload)
-                while data:
-                    # Only the authenticated browser session puts its PTY in raw mode.
-                    if browser_pty and termios.tcgetattr(fd)[3] & termios.ICANON:
-                        break
-                    try:
-                        data = data[os.write(fd, data):]
-                    except BlockingIOError:
-                        await ready(fd, writing=True)
-            elif kind == 2 and length == 16:
-                resize(fd, *struct.unpack('>IIII', payload))
-            else:
-                raise ValueError('Unexpected terminal frame')
+            try:
+                if kind == 1:
+                    data = memoryview(payload)
+                    while data:
+                        # Only the authenticated browser session puts its PTY in raw mode.
+                        if private and termios.tcgetattr(fd)[3] & termios.ICANON:
+                            break
+                        try:
+                            data = data[os.write(fd, data):]
+                        except BlockingIOError:
+                            await ready(fd, writing=True)
+                elif kind == 2 and length == 16:
+                    resize(fd, *struct.unpack('>IIII', payload))
+                # Skip kinds that a newer Rex may add.
+            except (OSError, termios.error):
+                return  # The program closed its terminal: pump() reports that.
     except asyncio.IncompleteReadError:
         return
 
@@ -113,14 +164,18 @@ class Block:
         options = msg.get('options')
         if options is None:
             options = {}
-        module, flavor, _, _, programs = APPS[msg['creator']]
+        self.kind = APPS[msg['creator']]
+        module = self.kind.module
         if not isinstance(options, dict) or options.keys() - properties(module).keys():
             raise ValueError('Invalid block options')
         self.cwd = options.get('cwd', os.path.expanduser('~'))
         if not isinstance(self.cwd, str) or not os.path.isabs(self.cwd) or not os.path.isdir(self.cwd):
             raise ValueError('Expected an absolute directory on the Rex host')
-        if msg['flavor'] != flavor or not all(shutil.which(name) for name in programs):
-            raise ValueError('Block unavailable on this Rex host')
+        if msg['flavor'] != self.kind.flavor:
+            raise ValueError('Unknown block flavor')
+        if reason := missing(self.kind):
+            raise common.BlockError('unavailable', f'Block unavailable on this Rex host: {reason}')
+        # Not Rex's scratch_dir: macOS limits the path of a Unix socket in here to 103 bytes.
         self.tmp = tempfile.TemporaryDirectory(prefix='rex-block-', dir='/tmp')
         try:
             self.app = module.Integration(self.tmp.name, self.cwd)
@@ -133,6 +188,7 @@ class Block:
             raise
         self.proc = self.stream = self.output = None
         self.calls = asyncio.Lock()
+        self.opening = asyncio.Lock()
         self.pending = bytearray()
         self.attached = asyncio.Event()
         self.count = 0
@@ -147,8 +203,9 @@ class Block:
         env.update(self.app.env)
         self.master, slave = os.openpty()
         try:
+            resize(slave)
             resize(slave, **size)
-            if isinstance(self.app, browser.Integration):
+            if self.kind.private_input:
                 attrs = termios.tcgetattr(slave)
                 attrs[3] = termios.ICANON  # Private, without echo, even before exec.
                 termios.tcsetattr(slave, termios.TCSANOW, attrs)
@@ -171,23 +228,12 @@ class Block:
             await asyncio.gather(self.following, return_exceptions=True)
             self.following = None
 
-    async def follow(self, source, blocks):
-        # Pausing on a non-Markdown buffer keeps the last preview without
-        # publishing arbitrary editor contents to the document.
-        while blocks.get(source.bid) is source and source.proc.poll() is None:
-            await asyncio.sleep(.6)
-            try:
-                snapshot = await source.app.preview(self.cwd)
-                self.app.preview(snapshot)
-            except (RuntimeError, ValueError):
-                continue
-
     async def call(self, msg, blocks):
         if isinstance(self.app, browser.Integration):
             # Never start a browser or queue actions across a change of tab or access.
-            return await actions.request(self.bid, msg['method'], msg.get('args', {}))
-        async with self.calls:
-            method = msg['method']
+            return await actions.request(self.bid, msg.get('method'), msg.get('args') or {})
+        method = msg.get('method')
+        async with contextlib.nullcontext() if method in self.kind.concurrent else self.calls:
             self.start({})
             if self.proc.poll() is not None:
                 raise RuntimeError('Application exited')
@@ -195,13 +241,15 @@ class Block:
             if not isinstance(self.app, document.Integration):
                 return await self.app.call(method, args)
             if method == 'asset' or method in threads.METHODS:
+                # An asset overlaps other calls, so there must be no await between here and reading doc.
                 self.app._refresh()
                 doc = self.app.doc
                 if method == 'asset':
                     if not isinstance(args, dict) or args.pop('revision', doc['revision']) != doc['revision']:
                         raise ValueError('Document changed while loading this asset')
                     return await assets.asset(doc['cwd'], doc['path'], args)
-                return self.threads.call(method, args, doc)
+                # Comments wait for a file lock that another plugin process can hold.
+                return await asyncio.to_thread(self.threads.call, method, args, doc)
             if method == 'follow':
                 if not isinstance(args, dict) or set(args) != {'block_id'} or not isinstance(args['block_id'], str):
                     raise ValueError('Expected an Nvim block ID')
@@ -213,7 +261,8 @@ class Block:
                 self.app.preview(snapshot)
                 result = await self.app.call('state', {})
                 await self.stop_following()
-                self.following = asyncio.create_task(self.follow(source, blocks))
+                self.following = asyncio.create_task(self.app.follow(
+                    source.app, lambda: blocks.get(source.bid) is source and source.proc.poll() is None, snapshot))
                 return result
             result = await self.app.call(method, args)
             if method in ('open', 'render'):
@@ -224,7 +273,7 @@ class Block:
         # Rex keeps a single stream across client reconnects. An agent can start
         # the app before its first client: drain the PTY while waiting for it.
         # Don't discard the start of a Kitty transfer before Rex attaches.
-        images = isinstance(self.app, (editor.Integration, browser.Integration))
+        images = self.kind.keep_output
         while True:
             if images and len(self.pending) >= 1024 * 1024:
                 await self.attached.wait()
@@ -253,21 +302,42 @@ class Block:
         self.detach(done=True)
 
     async def attach(self, msg, endpoint, send):
-        size = msg.get('size') or {}
-        self.start(size)
-        if size:
-            resize(self.master, **size)
-        reader, writer = await asyncio.open_unix_connection(endpoint)
-        self.detach()
-        writer.write(b'\x01' + base64.urlsafe_b64decode(msg['token'] + '=='))
-        writer.write(self.pending)
-        self.count = len(self.pending)
-        self.pending.clear()
-        task = asyncio.create_task(input_frames(reader, self.master, isinstance(self.app, browser.Integration)))
-        self.stream = msg['stream_id'], writer, task, send
-        self.attached.set()
-        if self.output.done():
-            self.detach(done=True)
+        try:
+            token = base64.urlsafe_b64decode(msg['token'] + '==')
+        except (KeyError, TypeError, ValueError):
+            token = b''
+        if not token:
+            raise ValueError('Invalid terminal stream token')
+        stream, size = msg['stream_id'], msg.get('size')
+        if not isinstance(size, dict):
+            size = {}
+        async with self.opening:
+            self.start(size)
+            if size:
+                resize(self.master, **size)
+            # While connecting, keep output for the new stream instead of sending it to the old one.
+            self.detach()
+            reader, writer = await asyncio.open_unix_connection(endpoint)
+            # A copy: the transport keeps what the socket can't take yet, and pending is cleared below.
+            writer.write(b'\x01' + token + bytes(self.pending))
+            self.count = len(self.pending)
+            self.pending.clear()
+            task = asyncio.create_task(input_frames(reader, self.master, self.kind.private_input))
+            task.add_done_callback(lambda task: self.input_ended(task, stream))
+            self.stream = stream, writer, task, send
+            self.attached.set()
+            if self.output.done():
+                self.detach(done=True)
+
+    def input_ended(self, task, stream):
+        if not task.cancelled() and (error := task.exception()):
+            # Without input the pane would still draw but ignore every key. Let Rex connect again.
+            log(f'Terminal input failed: {type(error).__name__}')
+            self.detach(stream)
+
+    async def cancel_stream(self, stream):
+        async with self.opening:  # Rex can cancel a stream that is still connecting.
+            self.detach(stream)
 
     def detach(self, stream=None, done=False):
         if self.stream and (stream is None or self.stream[0] == stream):
@@ -279,90 +349,151 @@ class Block:
             send(type='data.closed', block_id=self.bid, stream_id=stream, count=self.count,
                  terminal_result='done' if done else 'failed')
 
+    async def exited(self, seconds):
+        deadline = time.monotonic() + seconds
+        while self.proc.poll() is None:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(.01)
+        return True
+
     async def close(self):
+        # Nothing can reach this block again, so finish every step even if one fails.
         self.detach()
-        if isinstance(self.app, (document.Integration, editor.Integration)):
+        try:
             await self.stop_following()
             await self.app.close()
-        if self.proc is not None:
-            self.output.cancel()
-            await asyncio.gather(self.output, return_exceptions=True)
-            # Hang up the controlling terminal before waiting for its program.
-            os.close(self.master)
-            for _ in range(50):
-                if self.proc.poll() is not None:
-                    break
-                await asyncio.sleep(.01)
-            else:
-                self.proc.kill()
-                self.proc.wait()
-        self.tmp.cleanup()
+        except Exception as error:
+            log(f'{self.kind.title} cleanup failed: {type(error).__name__}')
+        try:
+            if self.proc is not None:
+                self.output.cancel()
+                await asyncio.gather(self.output, return_exceptions=True)
+                # Hang up the controlling terminal before waiting for its program.
+                os.close(self.master)
+                if not await self.exited(.5):
+                    with contextlib.suppress(OSError):
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    if not await self.exited(2):
+                        log(f'{self.kind.title} did not exit')
+        finally:
+            self.tmp.cleanup()
+
+
+async def read_line(src):
+    """Read one control line: b'' at the end, None for a line over the reader's limit."""
+    skipped = False
+    while True:
+        try:
+            line = await src.readuntil()
+            return None if skipped else line
+        except asyncio.IncompleteReadError as end:
+            return b'' if skipped else end.partial
+        except asyncio.LimitOverrunError as error:
+            skipped = True
+            await src.readexactly(error.consumed)
 
 
 async def main():
     read, write = map(int, os.environ['REX_PLUGIN_PIPES'].split(','))
+    loop = asyncio.get_running_loop()
     src = asyncio.StreamReader(limit=4 * 1024 * 1024)
-    await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(src), os.fdopen(read, 'rb'))
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(src), os.fdopen(read, 'rb'))
     dest = os.fdopen(write, 'w')
 
     def send(**msg):
-        print(json.dumps(msg, separators=(',', ':')), file=dest, flush=True)
+        line = json.dumps(msg, separators=(',', ':'))
+        with contextlib.suppress(OSError):  # Rex is gone. Its closed pipe ends receive().
+            print(line, file=dest, flush=True)
 
     hello = json.loads(await src.readline())
     if hello['type'] != 'hello' or hello['api_revision'] < 64:
         raise RuntimeError('Rex revision 64 required')
     send(type='welcome', api_revision=64, version='0.5', creators=list(creators()))
-    blocks, calls = {}, {}
+    blocks, calls, tasks = {}, {}, set()
+
+    def spawn(work):
+        task = asyncio.create_task(work)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    def fail(key, code, message):
+        send(type='reply', id=key, error={'code': code, 'message': message})
 
     async def request(msg):
-        kind, bid = msg['type'], msg.get('block_id')
+        kind, bid, key = msg.get('type'), msg.get('block_id'), msg['id']
         try:
             result = {}
             if kind == 'block.create':
                 blocks[bid] = Block(msg)
+            elif kind not in ('terminal.open', 'block.call', 'block.close'):
+                raise ValueError(f'Unsupported request: {kind}')
+            elif bid not in blocks:
+                raise common.BlockError('not_found', 'Unknown block')
             elif kind == 'terminal.open':
                 await blocks[bid].attach(msg, hello['data_endpoint'], send)
             elif kind == 'block.call':
                 result = await blocks[bid].call(msg, blocks)
-            elif kind == 'block.close':
-                for owner, task in calls.values():
-                    if owner == bid:
-                        task.cancel()
-                await blocks.pop(bid).close()
             else:
-                raise ValueError('Unsupported request: ' + kind)
-            send(type='reply', id=msg['id'], result=result)
-        except (KeyError, OSError, RuntimeError, ValueError) as exc:
-            code = 'invalid_input' if isinstance(exc, ValueError) else 'internal'
-            send(type='reply', id=msg['id'], error={'code': code, 'message': str(exc)})
+                block = blocks.pop(bid)
+                for other, (owner, task) in list(calls.items()):
+                    # Rex still waits for these, unless it cancelled them itself.
+                    if owner == bid and not task.cancelling() and task.cancel():
+                        fail(other, 'unavailable', 'Block closed')
+                await block.close()
+            send(type='reply', id=key, result=result)
+        except (RuntimeError, ValueError) as exc:
+            code = getattr(exc, 'code', None) or ('invalid_input' if isinstance(exc, ValueError) else 'unavailable')
+            fail(key, code, str(exc))
         except Exception as exc:
             # A bad request for one block must not tear down the other live programs.
-            send(type='reply', id=msg['id'], error={'code': 'internal', 'message': f'Block request failed: {type(exc).__name__}'})
+            # Don't send str(exc): it can name files on the host.
+            reason = getattr(exc, 'strerror', None) or type(exc).__name__
+            fail(key, 'internal', f'Block request failed: {reason}')
 
-    try:
-        while line := await src.readline():
-            msg = json.loads(line)
-            kind, bid = msg['type'], msg.get('block_id')
-            if kind == 'shutdown':
-                break
-            if kind == 'block.event':
-                send(type='ack', block_id=bid, seq=msg['seq'])
-            elif kind == 'data.cancel' and bid in blocks:
-                blocks[bid].detach(msg['stream_id'])
-            elif kind == 'cancel':
-                if msg['id'] in calls:
-                    calls[msg['id']][1].cancel()
-            elif kind == 'block.call':
-                task = asyncio.create_task(request(msg))
+    def handle(msg):
+        # Requests run as tasks, so a slow one can't delay other blocks, acks or cancellations.
+        kind, bid = msg.get('type'), msg.get('block_id')
+        if kind == 'block.event':
+            send(type='ack', block_id=bid, seq=msg['seq'])
+        elif kind == 'data.cancel':
+            if bid in blocks:
+                spawn(blocks[bid].cancel_stream(msg['stream_id']))
+        elif kind == 'cancel':
+            if msg['id'] in calls:
+                calls[msg['id']][1].cancel()
+        elif 'id' in msg:
+            task = spawn(request(msg))
+            if kind != 'block.close':  # Even if Rex stops waiting for a close, finish it.
                 calls[msg['id']] = bid, task
                 task.add_done_callback(lambda _, key=msg['id']: calls.pop(key, None))
-            elif 'id' in msg:
-                await request(msg)
+
+    async def receive():
+        while (line := await read_line(src)) != b'':
+            if line is None:
+                log('Ignored a control message over 4 MiB')
+                continue
+            try:
+                msg = json.loads(line)
+                if msg.get('type') == 'shutdown':
+                    return
+                handle(msg)
+            except Exception as exc:
+                log(f'Ignored an invalid control message: {type(exc).__name__}')
+
+    receiving = asyncio.create_task(receive())
+    for name in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(name, receiving.cancel)
+    try:
+        await receiving
+    except asyncio.CancelledError:
+        pass  # Stopped by a signal: clean up as for a shutdown message.
     finally:
-        for _, task in calls.values():
-            task.cancel()
-        await asyncio.gather(*(block.close() for block in blocks.values()))
-    send(type='bye')
+        cancelled = {task for _, task in calls.values() if task.cancel()}
+        await asyncio.gather(*(block.close() for block in blocks.values()), *(tasks - cancelled),
+                             return_exceptions=True)
+        send(type='bye')
 
 
 if __name__ == '__main__':

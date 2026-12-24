@@ -22,8 +22,11 @@ fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callcon
     stopCoast(e);
     const base = ctl.as(gtk.EventController);
     const mods = keys.modsFromGdk(@bitCast(base.getCurrentEventState()));
+    const pixels = ctl.getUnit() == .surface;
     if (mods & keys.ctrl != 0) {
-        if (dy != 0) e.zoom(-dy);
+        // One step for each wheel notch, or for 40 pixels of a trackpad swipe.
+        const amount = steps(&e.zoom_rest, if (pixels) -dy / 40 else -dy);
+        if (amount != 0) e.zoom(@floatFromInt(amount));
         return 1;
     }
     if (mods == 0 and dy != 0 and e.chrome.page_size != 0) {
@@ -32,8 +35,12 @@ fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callcon
         if (e.y >= top and e.pageMessages(if (dy > 0) 3 else -3)) return 1;
     }
     const hit = e.paint.hit(e.x, e.y);
+    if (hit.popup != null) {
+        e.paint.scrollMenu(steps(&e.wheel[1], if (pixels) trackpadSteps(dy, e.paint.cell_h, settings.current.scroll_speed) else 3 * dy));
+        return 1;
+    }
     e.coast_hit = .{ .button = "wheel", .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col };
-    e.trackpad = ctl.getUnit() == .surface;
+    e.trackpad = pixels;
     for ([_]f64{ dx, dy }, 0..) |delta, axis| {
         const cell = if (axis == 0) e.paint.cell_w else e.paint.cell_h;
         sendWheel(e, axis, if (e.trackpad) trackpadSteps(delta, cell, settings.current.scroll_speed) else delta);

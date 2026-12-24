@@ -31,6 +31,7 @@ const peek = @import("../ui/peek.zig");
 pub const ScreenLink = struct { url: [:0]u8, cell: [2]u16 };
 const glide_mod = @import("glide.zig");
 const copyview = @import("copyview.zig");
+const BlockView = @import("../blocks/blocks.zig").View;
 
 const gpa = std.heap.c_allocator;
 
@@ -661,7 +662,7 @@ const PathCache = struct {
     fn lookupEqual() ?Equal {
         const lib = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
         defer _ = std.c.dlclose(lib);
-        return @ptrCast(std.c.dlsym(lib, "gsk_path_equal"));
+        return @ptrCast(@alignCast(std.c.dlsym(lib, "gsk_path_equal")));
     }
 
     // Promote a match and borrow it for this draw. The color and stroke style
@@ -815,12 +816,6 @@ pub fn setKeyMode(name: []const u8) void {
 var chord_keys: [4][40]u8 = undefined;
 var chord_lens: [4]usize = .{ 0, 0, 0, 0 };
 var chord_len: usize = 0;
-
-/// The keys before one that ends a sequence bound to a Lua function, which the next key
-/// press carries to the server as its prefix.
-var forward_keys: [4][40]u8 = undefined;
-var forward_lens: [4]usize = .{ 0, 0, 0, 0 };
-var forward_len: usize = 0;
 
 /// Whether the first keys of a binding have been pressed and the rest are awaited.
 pub fn chordPending() bool {
@@ -1018,6 +1013,10 @@ pub const TermView = struct {
     shader_look: shader.Look = .{},
     last_frame_us: i64 = 0,
     last_total: u64 = 0,
+    /// How many rows up into history the terminal's viewport was when last read.
+    last_up: u64 = 0,
+    /// The pane is being drawn for a picture of it, not for a frame.
+    drawing_apart: bool = false,
     draw_frac: f64 = 0,
     /// Where the pane's top left corner is in its window and how many screen pixels a unit of
     /// its own is, as of the frame being drawn: what `pixelX` and `pixelY` go by.
@@ -1061,6 +1060,8 @@ pub const TermView = struct {
     own_font: ?Font = null,
     im: *gtk.IMMulticontext = undefined,
     title_label: ?*gtk.Label = null,
+    /// The native view over the terminal, if its block has one: at most one of these. Code
+    /// that treats them alike asks `BlockView`.
     document: ?*@import("../blocks/markdown/block.zig").Document = null,
     editor: ?*@import("../blocks/nvim/block.zig").Editor = null,
     browser: ?*@import("../blocks/web/block.zig").Browser = null,
@@ -1071,11 +1072,16 @@ pub const TermView = struct {
     drag_origin: [2]f64 = .{ 0, 0 },
     selecting: bool = false,
     copy_mode: ?copyview.Session = null,
+    /// Whether the drag being made selects a rectangle rather than a run of text.
+    select_block: bool = false,
     /// Whether the press that may start a selection belongs to the program, which takes the mouse.
     drag_to_program: bool = false,
-    /// The button held for a program's drag, and the last cell reported, so moves within a cell
-    /// aren't sent again.
-    held_button: []const u8 = "left",
+    /// Whether the last press went to the program, which then gets its release too, whatever
+    /// keys are held by then.
+    press_to_program: bool = false,
+    /// The button the program was told is down, and the last cell reported, so moves within a
+    /// cell aren't sent again.
+    program_button: ?[]const u8 = null,
     last_motion: [2]u16 = .{ 65535, 65535 },
     /// How fast a selection drag past the top or bottom edge scrolls, in rows a tick.
     edge_scroll: f64 = 0,
@@ -1167,6 +1173,7 @@ pub const TermView = struct {
         click.as(gtk.GestureSingle).setButton(0);
         _ = gtk.GestureClick.signals.pressed.connect(click, *TermView, &onPressed, v, .{});
         _ = gtk.GestureClick.signals.released.connect(click, *TermView, &onReleased, v, .{});
+        _ = gtk.Gesture.signals.cancel.connect(click, *TermView, &onClickCancelled, v, .{});
         w.addController(click.as(gtk.EventController));
 
         const drag = gtk.GestureDrag.new();
@@ -1218,7 +1225,7 @@ pub const TermView = struct {
     }
 
     pub fn focusTarget(v: *TermView) *gtk.Widget {
-        if (v.browser) |b| if (b.visible()) return b.focusTarget();
+        if (BlockView.of(v)) |b| if (b.focusTarget()) |w| return w;
         return v.widget();
     }
 
@@ -1313,8 +1320,7 @@ pub const TermView = struct {
     /// The pane's title, as Rex shows it: a shell as "zsh ~/renux", anything else by the title it
     /// set, then by what runs and where.
     pub fn title(v: *TermView, out: []u8) []const u8 {
-        if (v.browser) |b| if (b.visible()) return copy(out, std.mem.span(b.title()));
-        if (v.editor) |e| if (e.title.len != 0) return copy(out, e.title);
+        if (BlockView.of(v)) |b| if (b.title()) |t| return copy(out, t);
         const info = v.server.blockInfo(v.block_id);
         var folder_buf: [256]u8 = undefined;
         const folder: ?[]const u8 = if (info) |b| if (b.folder) |f| programs.shortFolder(&folder_buf, f) else null else null;
@@ -1338,11 +1344,7 @@ pub const TermView = struct {
         return false;
     }
 
-    fn copy(out: []u8, s: []const u8) []const u8 {
-        const n = @min(s.len, out.len);
-        @memcpy(out[0..n], s[0..n]);
-        return out[0..n];
-    }
+    const copy = term_mod.clip;
 
     /// The terminal stream can deliver a new title after the control connection reported it.
     pub fn updateLiveTitle(v: *TermView) void {
@@ -1356,7 +1358,8 @@ pub const TermView = struct {
     fn syncTitle(v: *TermView) bool {
         // Workspace panes own a label even with headers hidden. Skip unattached views.
         const label = v.title_label orelse return false;
-        var buf: [256]u8 = undefined;
+        // One less than `title_buf`, which ends in a zero: a long title is shortened only once.
+        var buf: [255]u8 = undefined;
         const t = v.title(&buf);
         const n = @min(t.len, v.title_buf.len - 1);
         if (t.len == v.title_len and std.mem.eql(u8, v.title_buf[0..n], t[0..n])) return false;
@@ -1372,12 +1375,26 @@ pub const TermView = struct {
     }
 
     fn onUnrealize(_: *gtk.Widget, v: *TermView) callconv(.c) void {
+        v.releaseMouse(0);
         v.im.as(gtk.IMContext).setClientWidget(null);
     }
 
+    /// Disconnects everything that would call back into this view. The input method and the
+    /// widget's controllers can outlive it, and an input method may answer late, over D-Bus.
+    fn disconnectInput(v: *TermView) void {
+        _ = gobject.signalHandlersDisconnectMatched(v.im.as(gobject.Object), .{ .data = true }, 0, 0, null, null, v);
+        const controllers = v.widget().observeControllers();
+        defer controllers.as(gobject.Object).unref();
+        for (0..controllers.getNItems()) |i| {
+            const ctl = controllers.getObject(@intCast(i)) orelse continue;
+            defer ctl.unref();
+            _ = gobject.signalHandlersDisconnectMatched(ctl, .{ .data = true }, 0, 0, null, null, v);
+        }
+    }
+
     fn onDestroy(_: *gtk.Widget, v: *TermView) callconv(.c) void {
-        if (v.browser) |b| b.destroy();
-        if (v.editor) |e| e.destroy();
+        v.disconnectInput();
+        if (BlockView.of(v)) |b| b.destroy();
         v.im.as(gtk.IMContext).setClientWidget(null);
         if (v.copy_mode) |s| s.term.destroy();
         upload_ui.unwatch(v);
@@ -1465,20 +1482,20 @@ pub const TermView = struct {
 
     /// Makes this pane's text bigger or smaller by `steps`, or back to normal with 0.
     pub fn zoomBy(v: *TermView, steps: f64) void {
-        if (v.browser) |b| if (b.visible()) return b.zoom(steps);
-        if (v.editor) |e| if (e.visible()) return e.zoom(steps);
-        if (steps == 0 and v.magnifier.scale > 1) {
-            v.magnifier = .{};
-            v.widget().queueDraw();
-            return;
-        }
+        if (BlockView.of(v)) |b| if (b.zoom(steps)) return;
+        if (steps == 0) v.magnifier = .{};
         v.setZoom(if (steps == 0) 1 else v.zoom * std.math.pow(f64, 1.1, steps));
-        if (zooms.getPtr(v.block_id)) |z| {
-            z.* = v.zoom;
-        } else if (gpa.dupe(u8, v.block_id)) |key| {
-            zooms.put(gpa, key, v.zoom) catch gpa.free(key);
-        } else |_| {}
+        v.rememberZoom(v.zoom);
         v.fontChanged();
+    }
+
+    /// Keeps the zoom for the next time this block is shown.
+    pub fn rememberZoom(v: *TermView, zoom: f64) void {
+        if (zooms.getPtr(v.block_id)) |z| {
+            z.* = zoom;
+        } else if (gpa.dupe(u8, v.block_id)) |key| {
+            zooms.put(gpa, key, zoom) catch gpa.free(key);
+        } else |_| {}
     }
 
     pub fn fontChanged(v: *TermView) void {
@@ -1593,6 +1610,14 @@ pub const TermView = struct {
     /// Sends a key press to the program, remembering which key on the keyboard it came from
     /// (0 when unknown). A key already held is sent as a repeat.
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
+        // The reader covers the program, which gets no typing meanwhile. A key bound to a Lua
+        // function isn't typing: the server runs it, so `chord` sends it from a reader too.
+        if (v.document) |d| if (d.visible()) return;
+        v.sendPressAfter(key, keycode, &.{});
+    }
+
+    /// As `sendPress`, for a key that ends a sequence: `prefix` is the keys typed before it.
+    fn sendPressAfter(v: *TermView, key: keys.Key, keycode: c_uint, prefix: []const []const u8) void {
         if (v.browser) |b| if (b.visible()) return;
         if (v.editor) |e| e.typing();
         const now = glib.getMonotonicTime();
@@ -1608,13 +1633,7 @@ pub const TermView = struct {
                 v.held_len += 1;
             }
         }
-        if (forward_len > 0) {
-            var prefix: [4][]const u8 = undefined;
-            for (0..forward_len) |i| prefix[i] = forward_keys[i][0..forward_lens[i]];
-            const n = forward_len;
-            forward_len = 0;
-            return v.server.sendSequenceKey(v.session_id, v.block_id, out, prefix[0..n]);
-        }
+        if (prefix.len > 0) return v.server.sendSequenceKey(v.session_id, v.block_id, out, prefix);
         v.server.sendKey(v.session_id, v.block_id, out);
     }
 
@@ -1727,13 +1746,10 @@ pub const TermView = struct {
         // Keys bound in the Rex config, alone or in a sequence such as ctrl+a then -.
         var name_buf: [40]u8 = undefined;
         if (keys.rexName(&name_buf, keyval, gdk.keyvalToUnicode(keyval), mods)) |name| {
-            if (v.chord(name)) return 1;
+            if (v.chord(name, keyval, mods)) return 1;
         }
         // A failed Rex chord must never send web input to the covered PTY.
-        if (v.browser) |b| if (b.visible()) {
-            forward_len = 0;
-            return 1;
-        };
+        if (v.browser) |b| if (b.visible()) return 1;
         if (v.editor) |e| {
             e.wake();
             if (mods == 0 and e.chrome.page_size != 0) {
@@ -1814,9 +1830,8 @@ pub const TermView = struct {
     /// Follows a key through the config's bindings. True when it's taken: a binding ran, or the
     /// key starts or continues a sequence. A sequence that comes to nothing lets its last key
     /// through, as Rex does.
-    fn chord(v: *TermView, name: []const u8) bool {
+    fn chord(v: *TermView, name: []const u8, keyval: c_uint, mods: u4) bool {
         const binds = v.server.keyBindings();
-        forward_len = 0;
         if (chord_len > 0 and keys.sameKey(name, "escape")) {
             chord_len = 0;
             chordChanged();
@@ -1833,11 +1848,15 @@ pub const TermView = struct {
             chord_len = 0;
             if (was > 0) chordChanged();
             // A Lua function binding: the key goes on with client.key, and the server runs it.
+            // It's sent from here, before any of Renux's own keys can take it.
             if (std.mem.eql(u8, b.action, "client.key.forward")) {
-                forward_keys = chord_keys;
-                forward_lens = chord_lens;
-                forward_len = was;
-                return false;
+                const key = keys.fromGdk(keyval, gdk.keyvalToUnicode(keyval), mods) orelse return true;
+                var prefix: [chord_keys.len][]const u8 = undefined;
+                for (0..was) |i| prefix[i] = chord_keys[i][0..chord_lens[i]];
+                v.scrollToBottom();
+                if (v.term()) |t| t.clearSelection();
+                v.sendPressAfter(key, if (v.event_keycode != 0) v.event_keycode else v.pressedKeycode(), prefix[0..was]);
+                return true;
             }
             v.runBinding(b);
             return true;
@@ -1876,7 +1895,7 @@ pub const TermView = struct {
         var buf: [40]u8 = undefined;
         const name = keys.rexName(&buf, keyval, gdk.keyvalToUnicode(keyval), mods) orelse return;
         for (v.server.modeBindings()) |b| {
-            if (!std.mem.eql(u8, b.mode, keyMode()) or !std.mem.eql(u8, b.keys, name)) continue;
+            if (!std.mem.eql(u8, b.mode, keyMode()) or !keys.sameKey(b.keys, name)) continue;
             if (std.mem.eql(u8, b.action, "client.mode.exit")) return setKeyMode("");
             return v.runAction(b.action, b.args, false);
         }
@@ -1923,10 +1942,20 @@ pub const TermView = struct {
         const t = v.term() orelse return;
         t.scrollPrompt(delta);
         _ = t.render(true);
-        // Match the smooth-scroll position to where the jump landed.
-        v.scroll_px = @as(f64, @floatFromInt(t.frame.rowsUp())) * v.cell_h;
-        v.scroll_target = v.scroll_px;
+        v.takeViewport(&t.frame);
         v.widget().queueDraw();
+    }
+
+    /// Matches the smooth-scroll position to where the terminal moved its own view.
+    pub fn takeViewport(v: *TermView, f: *const term_mod.Frame) void {
+        v.noteViewport(f);
+        v.scroll_px = @as(f64, @floatFromInt(f.rowsUp())) * v.cell_h;
+        v.scroll_target = v.scroll_px;
+    }
+
+    fn noteViewport(v: *TermView, f: *const term_mod.Frame) void {
+        v.last_total = f.scroll_total;
+        v.last_up = f.rowsUp();
     }
 
     /// The terminal moved its own view, as a find does to show the match it picked: the smooth
@@ -1935,6 +1964,7 @@ pub const TermView = struct {
     pub fn followViewport(v: *TermView) void {
         const t = v.term() orelse return;
         _ = t.render(true);
+        v.noteViewport(&t.frame);
         v.scroll_target = @as(f64, @floatFromInt(t.frame.rowsUp())) * v.cell_h;
         v.scroll_velocity = 0;
         v.clampScroll();
@@ -1950,6 +1980,7 @@ pub const TermView = struct {
             t.scroll(@intFromFloat(current_up - rows_up));
             _ = t.render(true);
         }
+        v.last_up = t.frame.rowsUp();
         return rows_up;
     }
 
@@ -2000,7 +2031,7 @@ pub const TermView = struct {
             var name_buf: [40]u8 = undefined;
             const keyval = gdk.unicodeToKeyval(cp);
             const name = keys.rexName(&name_buf, keyval, cp, 0) orelse break;
-            if (!v.chord(name)) break;
+            if (!v.chord(name, keyval, 0)) break;
             rest = rest[n..];
         }
         if (rest.len == 0) return;
@@ -2157,6 +2188,7 @@ pub const TermView = struct {
     /// Files and images become paths; ordinary text keeps the usual paste safeguards.
     fn pasteFrom(v: *TermView, clipboard: *gdk.Clipboard) void {
         if (v.browser) |b| if (b.visible()) return;
+        if (v.document) |d| if (d.visible()) return;
         // The view or host could be gone when the clipboard read finishes.
         const ids = gpa.create(PasteTarget) catch return;
         const session_id = gpa.dupe(u8, v.session_id) catch return gpa.destroy(ids);
@@ -2262,29 +2294,68 @@ pub const TermView = struct {
 
     const PendingPaste = struct { server: *Server, session_id: []u8, block_id: []u8, text: []u8 };
 
-    fn confirmPaste(server: *Server, session_id: []const u8, block_id: []const u8, text: []const u8, lines: usize) void {
-        const app = gio.Application.getDefault() orelse return;
-        const win = @as(*gtk.Application, @ptrCast(app)).getActiveWindow() orelse return;
+    /// Whether pasted text would run something by itself: without bracketed paste, a program
+    /// takes every line break as Enter, one at the very end too.
+    fn pasteRuns(text: []const u8, bracketed: bool) bool {
+        return !bracketed and std.mem.indexOfAny(u8, text, "\r\n") != null;
+    }
+
+    /// How many lines a paste has, not counting an empty one after its last line break.
+    fn pasteLines(text: []const u8) usize {
+        const body = std.mem.trimEnd(u8, text, "\r\n");
+        return 1 + std.mem.count(u8, body, "\n") + std.mem.count(u8, body, "\r") - std.mem.count(u8, body, "\r\n");
+    }
+
+    test "a paste that would run by itself asks first" {
+        try std.testing.expect(!pasteRuns("ls -la", false));
+        for ([_][]const u8{ "ls\n", "ls\r", "a\rb", "a\nb" }) |text| {
+            try std.testing.expect(pasteRuns(text, false));
+            try std.testing.expect(!pasteRuns(text, true));
+        }
+        try std.testing.expectEqual(@as(usize, 1), pasteLines("ls\r\n"));
+        try std.testing.expectEqual(@as(usize, 2), pasteLines("a\r\nb\n"));
+    }
+
+    fn confirmPaste(t: *PasteTarget, text: []const u8) !void {
+        const pending = try gpa.create(PendingPaste);
+        errdefer gpa.destroy(pending);
+        const session_id = try gpa.dupe(u8, t.session_id);
+        errdefer gpa.free(session_id);
+        const block_id = try gpa.dupe(u8, t.block_id);
+        errdefer gpa.free(block_id);
+        pending.* = .{ .server = t.server, .session_id = session_id, .block_id = block_id, .text = try gpa.dupe(u8, text) };
+
+        const lines = pasteLines(text);
         var buf: [96]u8 = undefined;
-        const heading = std.fmt.bufPrintSentinel(&buf, "Paste {d} lines?", .{lines}, 0) catch return;
-        const dialog = adw.AlertDialog.new(heading.ptr, "This program doesn't know it's a paste, so each line may run as a command.");
+        const many: [:0]const u8 = std.fmt.bufPrintSentinel(&buf, "Paste {d} lines?", .{lines}, 0) catch "Paste these lines?";
+        const dialog = if (lines > 1)
+            adw.AlertDialog.new(many.ptr, "This program doesn't know it's a paste, so each line may run as a command.")
+        else
+            adw.AlertDialog.new("Paste and run this line?", "The text ends with a line break, and this program doesn't know it's a paste, so it may run at once.");
         dialog.addResponse("cancel", "Cancel");
+        if (lines == 1) dialog.addResponse("trim", "Paste Without Line Break");
         dialog.addResponse("paste", "Paste");
         dialog.setResponseAppearance("paste", .destructive);
         dialog.setDefaultResponse("cancel");
-        const pending = gpa.create(PendingPaste) catch return;
-        pending.* = .{
-            .server = server,
-            .session_id = gpa.dupe(u8, session_id) catch return,
-            .block_id = gpa.dupe(u8, block_id) catch return,
-            .text = gpa.dupe(u8, text) catch return,
-        };
         _ = adw.AlertDialog.signals.response.connect(dialog, *PendingPaste, &pasteAnswered, pending, .{});
-        dialog.as(adw.Dialog).present(win.as(gtk.Widget));
+        // Over the pane, or the app's window if the pane went meanwhile. With neither, the
+        // question gets a window of its own.
+        const pane: ?*gobject.Object = t.widget.get();
+        defer if (pane) |o| o.unref();
+        var parent: ?*gtk.Widget = if (pane) |o| @as(*Canvas, @ptrCast(@alignCast(o))).as(gtk.Widget) else null;
+        if (parent) |w| if (w.getRoot() == null) {
+            parent = null;
+        };
+        if (parent == null) if (gio.Application.getDefault()) |app| if (@as(*gtk.Application, @ptrCast(app)).getActiveWindow()) |win| {
+            parent = win.as(gtk.Widget);
+        };
+        dialog.as(adw.Dialog).present(parent);
     }
 
     fn pasteAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *PendingPaste) callconv(.c) void {
-        if (std.mem.eql(u8, std.mem.span(response), "paste") and p.server.isLive()) p.server.paste(p.session_id, p.block_id, p.text);
+        const r = std.mem.span(response);
+        const text: ?[]const u8 = if (std.mem.eql(u8, r, "paste")) p.text else if (std.mem.eql(u8, r, "trim")) std.mem.trimEnd(u8, p.text, "\r\n") else null;
+        if (text) |body| if (p.server.isLive()) p.server.paste(p.session_id, p.block_id, body);
         gpa.free(p.session_id);
         gpa.free(p.block_id);
         gpa.free(p.text);
@@ -2295,15 +2366,25 @@ pub const TermView = struct {
         const t: *PasteTarget = @ptrCast(@alignCast(data.?));
         defer t.destroy();
         const clipboard: *gdk.Clipboard = @ptrCast(source orelse return);
-        const text = clipboard.readTextFinish(result, null) orelse return;
+        var failure: ?*glib.Error = null;
+        defer if (failure) |err| err.free();
+        const text = clipboard.readTextFinish(result, &failure) orelse {
+            // These two only mean that there is no text to paste: a picture, or nothing at all.
+            const err = failure orelse return;
+            for ([_]gio.IOErrorEnum{ .not_supported, .not_found }) |none| {
+                if (err.matches(gio.ioErrorQuark(), @backingInt(none)) != 0) return;
+            }
+            if (t.server.isLive()) t.server.notifyMessage("Couldn't read the text to paste from the clipboard");
+            return;
+        };
         defer glib.free(text);
         const body = std.mem.span(text);
         // The host may have been removed while the clipboard was being read.
         if (!t.server.isLive()) return;
-        // Without bracketed paste, each pasted line runs as typed, so several lines ask first.
-        const lines = std.mem.count(u8, std.mem.trimEnd(u8, body, "\n"), "\n") + 1;
         const bracketed = if (t.server.streams.get(t.block_id)) |st| if (st.term) |tm| tm.frame.bracketed_paste else false else false;
-        if (lines > 1 and !bracketed and settings.current.paste_warning) return confirmPaste(t.server, t.session_id, t.block_id, body, lines);
+        if (settings.current.paste_warning and pasteRuns(body, bracketed)) {
+            return confirmPaste(t, body) catch t.server.notifyMessage("Couldn't paste: there isn't enough memory");
+        }
         t.server.paste(t.session_id, t.block_id, body);
     }
 
@@ -2369,26 +2450,35 @@ pub const TermView = struct {
         v.glide_wheel_us = 0;
     }
 
-    fn onScroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, v: *TermView) callconv(.c) c_int {
+    /// Whether the wheel goes to the program: it takes the mouse and Shift isn't held, or it
+    /// uses the whole screen, which has no history to scroll.
+    fn programHasWheel(t: *const term_mod.Term, mods: u4) bool {
+        return t.frame.alt_screen or (t.frame.mouse and mods & keys.shift == 0);
+    }
+
+    fn onScroll(ctl: *gtk.EventControllerScroll, dx: f64, wheel_y: f64, v: *TermView) callconv(.c) c_int {
         const st = v.stream() orelse return 0;
         const t = st.term orelse return 0;
         // Ctrl and the wheel size the text.
         const bits: u32 = @bitCast(ctl.as(gtk.EventController).getCurrentEventState());
         const mods = keys.modsFromGdk(bits);
         if (mods & keys.ctrl != 0) {
-            if (dy != 0) v.zoomBy(if (dy < 0) 1 else -1);
+            if (wheel_y != 0) v.zoomBy(if (wheel_y < 0) 1 else -1);
             return 1;
         }
         if (v.magnifier.scale > 1 and ctl.getUnit() == .surface) {
             v.magnifier.offset[0] += dx;
-            v.magnifier.offset[1] += dy;
+            v.magnifier.offset[1] += wheel_y;
             v.updateMagnifier();
             return 1;
         }
+        // A Mac turns the wheel sideways while Shift is held.
+        const dy = if (wheel_y == 0 and mods & keys.shift != 0) dx else wheel_y;
         if (dy == 0) return 0;
         // Programs that take the mouse, or use the whole screen, scroll themselves: by lines,
         // at the cell under the pointer. A touchpad reports pixels, which become lines here.
-        if (t.frame.mouse or t.frame.alt_screen) {
+        // Shift scrolls Renux's own history instead, as Shift+click selects.
+        if (programHasWheel(t, mods)) {
             v.coast_rows_per_second = 0;
             v.wheelToProgram(t, if (ctl.getUnit() == .surface) dy * settings.current.scroll_speed / v.cell_h else dy, mods);
             return 1;
@@ -2413,8 +2503,11 @@ pub const TermView = struct {
         v.pointer = .{ x, y };
         v.pointer_in = true;
         if (v.syncUploadHover()) v.widget().queueDraw();
-        const held = modsNow(motion) & keys.ctrl != 0;
+        const mods = modsNow(motion);
+        const held = mods & keys.ctrl != 0;
         if (held or v.link_armed) v.armLink(held);
+        // The drag gesture follows only the left button; a program may want the others' drags.
+        if (!v.dragging_bar) v.reportDrag(x, y, mods);
     }
 
     fn onLeave(_: *gtk.EventControllerMotion, v: *TermView) callconv(.c) void {
@@ -2428,6 +2521,7 @@ pub const TermView = struct {
     fn armLink(v: *TermView, ctrl: bool) void {
         var armed = ctrl and v.pointer_in;
         var hand = false;
+        var named = false;
         if (armed) {
             if (v.term()) |t| {
                 const cell = v.cellAt(v.pointer[0], v.pointer[1]);
@@ -2435,9 +2529,13 @@ pub const TermView = struct {
                     defer gpa.free(url);
                     armed = !t.frame.mouse or v.linksOpenHere() or isFileLink(url);
                     hand = armed;
+                    // The text of a program's own link can say anything, so its target is shown.
+                    named = armed and cell[0] < t.frame.cols and cell[1] < t.frame.rows and t.frame.cell(cell[0], cell[1]).flags.link;
+                    if (named) v.showTarget(url);
                 }
             } else armed = false;
         }
+        if (!named) v.showTarget(null);
         if (hand != v.link_hand) {
             v.link_hand = hand;
             v.widget().setCursorFromName(if (hand or v.upload_hand) "pointer" else "text");
@@ -2446,8 +2544,18 @@ pub const TermView = struct {
         v.link_armed = armed;
     }
 
+    /// Names the link under the pointer in the pane's tooltip, or takes the tooltip away.
+    fn showTarget(v: *TermView, url: ?[:0]const u8) void {
+        const w = v.widget();
+        const target: ?[:0]const u8 = if (url) |u| (if (std.mem.startsWith(u8, u, paths.prefix)) u[paths.prefix.len..] else u) else null;
+        const shown: ?[]const u8 = if (w.getTooltipText()) |s| std.mem.span(s) else null;
+        // Setting it again on every motion would ask GTK for the same tooltip each time.
+        const same = if (target) |a| shown != null and std.mem.eql(u8, a, shown.?) else shown == null;
+        if (!same) w.setTooltipText(if (target) |s| s.ptr else null);
+    }
+
     /// A touchpad flick carries on, slowing down.
-    fn onDecelerate(_: *gtk.EventControllerScroll, _: f64, vy: f64, v: *TermView) callconv(.c) void {
+    fn onDecelerate(ctl: *gtk.EventControllerScroll, _: f64, vy: f64, v: *TermView) callconv(.c) void {
         if (v.magnifier.scale > 1) return;
         const t = v.term() orelse return;
         if (followsFingers(t)) {
@@ -2455,7 +2563,7 @@ pub const TermView = struct {
             v.startGlideTick();
             return;
         }
-        if (t.frame.mouse or t.frame.alt_screen) return;
+        if (programHasWheel(t, modsNow(ctl))) return;
         v.scroll_velocity = -vy * settings.current.scroll_speed;
         v.startScrollTick();
     }
@@ -2521,13 +2629,11 @@ pub const TermView = struct {
             break :blk whole;
         };
         if (steps != 0) {
-            const cell = v.cellAt(v.pointer[0], v.pointer[1]);
-            const col = @min(cell[0], t.frame.cols -| 1);
-            const row = @min(cell[1], t.frame.rows -| 1);
+            const cell = v.reportCell(t, v.pointer[0], v.pointer[1]);
             if (following) {
                 var left = @abs(steps);
-                while (left >= 1) : (left -= 1) v.server.sendWheel(v.session_id, v.block_id, std.math.sign(steps), col, row, keys.modsString(mods));
-            } else v.server.sendWheel(v.session_id, v.block_id, steps, col, row, keys.modsString(mods));
+                while (left >= 1) : (left -= 1) v.server.sendWheel(v.session_id, v.block_id, std.math.sign(steps), cell[0], cell[1], keys.modsString(mods));
+            } else v.server.sendWheel(v.session_id, v.block_id, steps, cell[0], cell[1], keys.modsString(mods));
         }
         if (!following) return;
         v.glide_mods = mods;
@@ -2542,6 +2648,14 @@ pub const TermView = struct {
     pub fn picture(v: *TermView, scale: f32) ?*gsk.RenderNode {
         const own = gtk.Snapshot.new();
         own.scale(scale, scale);
+        return v.drawApart(own);
+    }
+
+    /// Draws the pane into a snapshot of its own. That isn't a frame to the glide, which would
+    /// otherwise miss in the next one what moved since the last.
+    fn drawApart(v: *TermView, own: *gtk.Snapshot) ?*gsk.RenderNode {
+        v.drawing_apart = true;
+        defer v.drawing_apart = false;
         snapshotTermImpl(v, own);
         return own.freeToNode();
     }
@@ -2608,13 +2722,20 @@ pub const TermView = struct {
     }
 
     /// Output that arrives while looking back through history shouldn't move what's shown.
-    fn followOutput(v: *TermView, total: u64) void {
-        if (total > v.last_total and v.scroll_px > 0 and v.last_total > 0) {
-            const grown = @as(f64, @floatFromInt(total - v.last_total)) * v.cell_h;
-            v.scroll_px += grown;
-            v.scroll_target += grown;
+    fn followOutput(v: *TermView, f: *const term_mod.Frame) void {
+        if (v.scroll_px > 0 and v.last_total > 0) {
+            const up: f64 = @floatFromInt(f.rowsUp());
+            const grown = @as(f64, @floatFromInt(f.scroll_total)) - @as(f64, @floatFromInt(v.last_total));
+            // The terminal keeps its viewport on the same text, so how far up that is now says
+            // how much came in, also when as many old lines went from a full history. At the
+            // bottom the viewport stays there, and only the history's growth tells.
+            const added = if (v.last_up > 0 and up > 0) up - @as(f64, @floatFromInt(v.last_up)) else @max(0, grown);
+            v.scroll_px += added * v.cell_h;
+            v.scroll_target += added * v.cell_h;
+            // The text on screen didn't move, whatever became of the oldest lines.
+            v.copy_anchor += (added - grown) * v.cell_h;
         }
-        v.last_total = total;
+        v.noteViewport(f);
     }
 
     /// Scrolls as a wheel would, by `dy` notches; for the development script.
@@ -2639,13 +2760,49 @@ pub const TermView = struct {
         return .{ @intFromFloat(@min(col, 65535)), @intFromFloat(@min(row, 65535)) };
     }
 
-    fn buttonName(gesture: *gtk.GestureClick) []const u8 {
-        return switch (gesture.as(gtk.GestureSingle).getCurrentButton()) {
+    /// The cell to tell a program the pointer is at: the nearest one in its grid, also from the
+    /// padding or outside the pane.
+    fn reportCell(v: *TermView, t: *const term_mod.Term, x: f64, y: f64) [2]u16 {
+        const cell = v.cellAt(x, y);
+        return .{ @min(cell[0], t.frame.cols -| 1), @min(cell[1], t.frame.rows -| 1) };
+    }
+
+    /// What Rex calls a mouse button, or null for one that no program is told about. GTK
+    /// numbers a mouse's back and forward buttons 8 and 9, as xterm does.
+    fn buttonName(button: c_uint) ?[]const u8 {
+        return switch (button) {
             1 => "left",
             2 => "middle",
             3 => "right",
-            else => "left",
+            8 => "eight",
+            9 => "nine",
+            else => null,
         };
+    }
+
+    /// Tells the program that the button it saw go down moved to another cell.
+    fn reportDrag(v: *TermView, x: f64, y: f64, mods: u4) void {
+        const button = v.program_button orelse return;
+        const t = v.term() orelse return;
+        const cell = v.reportCell(t, x, y);
+        if (cell[0] == v.last_motion[0] and cell[1] == v.last_motion[1]) return;
+        v.last_motion = cell;
+        v.server.sendMouse(v.session_id, v.block_id, "motion", button, cell[0], cell[1], keys.modsString(mods));
+    }
+
+    /// Tells the program that the button it saw go down came up, at the last cell reported.
+    fn releaseMouse(v: *TermView, mods: u4) void {
+        const button = v.program_button orelse return;
+        v.program_button = null;
+        const t = v.term() orelse return;
+        // A program that stopped taking the mouse meanwhile isn't waiting for it.
+        if (!t.frame.mouse) return;
+        v.server.sendMouse(v.session_id, v.block_id, "release", button, v.last_motion[0], v.last_motion[1], keys.modsString(mods));
+    }
+
+    /// The click was cut short, as by another button going down: no release follows.
+    fn onClickCancelled(gesture: *gtk.GestureClick, _: ?*gdk.EventSequence, v: *TermView) callconv(.c) void {
+        v.releaseMouse(modsNow(gesture));
     }
 
     fn modsNow(gesture: anytype) u4 {
@@ -2664,6 +2821,7 @@ pub const TermView = struct {
         _ = v.widget().grabFocus();
         if (v.on_focus) |f| f.f(f.ctx, v.block_id);
         const button = gesture.as(gtk.GestureSingle).getCurrentButton();
+        v.press_to_program = false;
         // An upload's cancel button keeps its click from the program and from selecting.
         v.pointer = .{ x, y };
         v.pointer_in = true;
@@ -2679,9 +2837,12 @@ pub const TermView = struct {
         // The release opens the link here, so the program never hears of the click.
         if (button == 1 and v.keepsLinkClick(t, mods, cell)) return;
         if (v.programHasMouse(mods)) {
-            v.held_button = buttonName(gesture);
-            v.last_motion = cell;
-            v.server.sendMouse(v.session_id, v.block_id, "press", v.held_button, cell[0], cell[1], keys.modsString(mods));
+            const name = buttonName(button) orelse return;
+            v.releaseMouse(mods);
+            v.press_to_program = true;
+            v.program_button = name;
+            v.last_motion = v.reportCell(t, x, y);
+            v.server.sendMouse(v.session_id, v.block_id, "press", name, v.last_motion[0], v.last_motion[1], keys.modsString(mods));
             return;
         }
         if (button == 2) return v.pastePrimary();
@@ -2700,7 +2861,7 @@ pub const TermView = struct {
             v.selectionMade();
             v.widget().queueDraw();
         } else if (n_press == 3) {
-            t.selectRange(0, cell[1], t.frame.cols -| 1, cell[1]);
+            t.selectLine(cell[1]);
             v.selectionMade();
             v.widget().queueDraw();
         }
@@ -2713,6 +2874,10 @@ pub const TermView = struct {
         }
         const t = v.term() orelse return;
         const mods = modsNow(gesture);
+        if (v.press_to_program) {
+            v.last_motion = v.reportCell(t, x, y);
+            return v.releaseMouse(mods);
+        }
         const cell = v.cellAt(x, y);
         if (gesture.as(gtk.GestureSingle).getCurrentButton() == 1 and v.keepsLinkClick(t, mods, cell)) {
             if (n_press != 1 or v.selecting) return;
@@ -2721,10 +2886,6 @@ pub const TermView = struct {
                 v.link_cell = cell;
                 v.openLink(url, .open);
             }
-            return;
-        }
-        if (v.programHasMouse(mods)) {
-            v.server.sendMouse(v.session_id, v.block_id, "release", buttonName(gesture), cell[0], cell[1], keys.modsString(mods));
             return;
         }
         if (gesture.as(gtk.GestureSingle).getCurrentButton() != 1 or n_press != 1 or v.selecting) return;
@@ -2792,7 +2953,7 @@ pub const TermView = struct {
         if (row >= f.rows) return null;
         // The link's last cell: the cells after `col` that point at the same place.
         var x: usize = col;
-        while (x + 1 < f.cols) : (x += 1) {
+        while (x + 1 < f.cols and f.cell(x + 1, row).flags.link) : (x += 1) {
             const next = t.hyperlinkAt(@intCast(x + 1), row) orelse break;
             defer gpa.free(next);
             if (!std.mem.eql(u8, next, uri)) break;
@@ -2809,28 +2970,49 @@ pub const TermView = struct {
         return if (digits == 0 or n == 0) null else n;
     }
 
+    /// The text of some rows on screen, one codepoint per cell, for finding links in.
+    const RowText = struct {
+        cells: []u21,
+        rows: [][]const u21,
+
+        fn init(f: *const term_mod.Frame, first: usize, count: usize) !RowText {
+            const cells = try gpa.alloc(u21, count * f.cols);
+            errdefer gpa.free(cells);
+            const rows = try gpa.alloc([]const u21, count);
+            for (rows, 0..) |*r, i| {
+                const line = cells[i * f.cols ..][0..f.cols];
+                for (line, 0..) |*out, x| {
+                    const cell = f.cell(x, first + i);
+                    out.* = if (cell.flags.spacer) links.spacer else if (cell.cp == 0 or cell.cp > 0x10ffff) ' ' else @intCast(cell.cp);
+                }
+                r.* = line;
+            }
+            return .{ .cells = cells, .rows = rows };
+        }
+
+        fn deinit(r: RowText) void {
+            gpa.free(r.rows);
+            gpa.free(r.cells);
+        }
+    };
+
     /// The web address written in the text at a cell, with the cells it covers.
     fn textLinkAt(t: *term_mod.Term, col: u16, row: u16) ?links.Link {
         const f = &t.frame;
-        var rows: std.ArrayList([]u21) = .empty;
-        defer {
-            for (rows.items) |r| gpa.free(r);
-            rows.deinit(gpa);
-        }
-        for (0..f.rows) |y| {
-            const r = gpa.alloc(u21, f.cols) catch return null;
-            for (0..f.cols) |x| {
-                const cp = f.cell(x, y).cp;
-                r[x] = if (cp == 0 or cp > 0x10ffff) ' ' else @intCast(cp);
-            }
-            rows.append(gpa, r) catch {
-                gpa.free(r);
-                return null;
-            };
-        }
-        const casted: []const []const u21 = @ptrCast(rows.items);
-        if (links.at(gpa, casted, f.wraps.items, col, row) catch null) |link| return link;
-        return paths.at(gpa, casted, f.wraps.items, col, row) catch null;
+        if (col >= f.cols or row >= f.rows) return null;
+        // A link never leaves its line, so only the rows this one wraps over are read.
+        const wraps = f.wraps.items;
+        var first: usize = row;
+        while (first > 0 and wraps[first - 1]) first -= 1;
+        var last: usize = row;
+        while (last + 1 < f.rows and wraps[last]) last += 1;
+        const text = RowText.init(f, first, last + 1 - first) catch return null;
+        defer text.deinit();
+        const line_wraps = wraps[first .. last + 1];
+        const link = (links.at(gpa, text.rows, line_wraps, col, row - first) catch null) orelse
+            (paths.at(gpa, text.rows, line_wraps, col, row - first) catch null) orelse return null;
+        for (link.segments.items) |*seg| seg.row += first;
+        return link;
     }
 
     /// Underlines the web address under the pointer while Ctrl is held. A hyperlink a program
@@ -2861,6 +3043,10 @@ pub const TermView = struct {
         const mods = modsNow(gesture);
         const hit = v.cellAt(x, y);
         v.drag_to_program = v.programHasMouse(mods) and !(if (v.term()) |t| v.keepsLinkClick(t, mods, hit) else false);
+        // The keys Ghostty uses: Option on a Mac, Ctrl+Alt elsewhere, as desktops there move
+        // windows with Alt alone.
+        const block_mods: u4 = if (@import("builtin").os.tag == .macos) keys.alt else keys.ctrl | keys.alt;
+        v.select_block = mods & block_mods == block_mods;
         v.drag_origin = .{ x, y };
         const cell = v.cellAt(x, y);
         v.anchor = .{ cell[0], cell[1] };
@@ -2870,14 +3056,8 @@ pub const TermView = struct {
         const x = v.drag_origin[0] + dx;
         const y = v.drag_origin[1] + dy;
         if (v.dragging_bar) return v.barTo(y);
-        if (v.drag_to_program) {
-            // Programs that take the mouse see the drag, one report per cell.
-            const cell = v.cellAt(x, y);
-            if (cell[0] == v.last_motion[0] and cell[1] == v.last_motion[1]) return;
-            v.last_motion = cell;
-            v.server.sendMouse(v.session_id, v.block_id, "motion", v.held_button, cell[0], cell[1], keys.modsString(modsNow(gesture)));
-            return;
-        }
+        // Programs that take the mouse see the drag, one report per cell.
+        if (v.drag_to_program) return v.reportDrag(x, y, modsNow(gesture));
         if (gesture.as(gtk.GestureSingle).getCurrentButton() != 1) return;
         if (!v.selecting and @abs(dx) < 4 and @abs(dy) < 4) return;
         const t = v.term() orelse return;
@@ -2907,10 +3087,10 @@ pub const TermView = struct {
         const last_row = t.frame.rows -| 1;
         const cx = @min(cell[0], last_col);
         const cy = @min(cell[1], last_row);
-        if (first) {
-            t.selectRange(@min(v.anchor[0], last_col), @min(v.anchor[1], last_row), cx, cy);
-        } else if (!t.extendSelection(cx, cy)) {
-            t.selectRange(@min(v.anchor[0], last_col), @min(v.anchor[1], last_row), cx, cy);
+        if (first or !t.extendSelection(cx, cy)) {
+            const ax = @min(v.anchor[0], last_col);
+            const ay = @min(v.anchor[1], last_row);
+            if (v.select_block) t.selectBlock(ax, ay, cx, cy) else t.selectRange(ax, ay, cx, cy);
         }
         v.widget().queueDraw();
     }
@@ -2922,10 +3102,11 @@ pub const TermView = struct {
             return 0;
         }
         const t = v.term() orelse return 1;
+        _ = t.render(true);
+        v.followOutput(&t.frame);
         // Up into history, or back down; the selection's start stays pinned to its text.
         v.scroll_px = std.math.clamp(v.scroll_px - v.edge_scroll * v.cell_h, 0, v.maxScroll());
         v.scroll_target = v.scroll_px;
-        _ = t.render(true);
         _ = v.syncScroll(t);
         const h: f64 = @floatFromInt(v.widget().getHeight());
         v.extendTo(t, v.edge_point[0], std.math.clamp(v.edge_point[1], 0, h - 1), false);
@@ -3058,23 +3239,23 @@ pub const TermView = struct {
         v.peekFile(target);
     }
 
-    fn peekMarkdown(server: *Server, sid: []const u8, bid: []const u8, path: []const u8, line: ?u32) void {
-        // Discovery is asynchronous. Never keep a pane alive or show a peek
-        // over a different pane if the user moved on in the meantime.
-        const v = (@import("../ui/cursor_layer.zig").current orelse return)() orelse return;
-        if (v.server != server or !std.mem.eql(u8, v.session_id, sid) or !std.mem.eql(u8, v.block_id, bid)) return;
+    fn peekMarkdown(server: *Server, _: []const u8, bid: []const u8, path: []const u8, line: ?u32) void {
+        // Asking the host about its blocks can take a moment, and the clicked pane may have
+        // closed by now. The peek belongs to that pane, whichever one has the keyboard.
+        const v = @import("../ui/workspace.zig").shownView(server, bid) orelse return;
         const target = std.fmt.allocPrint(gpa, "{s}:{d}", .{ path, line orelse return v.peekFile(path) }) catch return;
         defer gpa.free(target);
         v.peekFile(target);
     }
 
     fn peekFile(v: *TermView, target: []const u8) void {
-        const at: gdk.Rectangle = .{
-            .f_x = @intFromFloat(pad_x + @as(f64, @floatFromInt(v.link_cell[0])) * v.cell_w),
-            .f_y = @intFromFloat(pad_y + v.draw_frac + @as(f64, @floatFromInt(v.link_cell[1])) * v.cell_h),
-            .f_width = @intFromFloat(v.cell_w),
-            .f_height = @intFromFloat(v.cell_h),
-        };
+        const cell = v.magnifier.screenRect(.{
+            pad_x + @as(f64, @floatFromInt(v.link_cell[0])) * v.cell_w,
+            pad_y + v.draw_frac + @as(f64, @floatFromInt(v.link_cell[1])) * v.cell_h,
+            v.cell_w,
+            v.cell_h,
+        });
+        const at: gdk.Rectangle = .{ .f_x = @intFromFloat(cell[0]), .f_y = @intFromFloat(cell[1]), .f_width = @intFromFloat(cell[2]), .f_height = @intFromFloat(cell[3]) };
         peek.show(v.widget(), at, v.server, v.session_id, v.block_id, target);
     }
 
@@ -3085,17 +3266,8 @@ pub const TermView = struct {
 
     fn screenLinksIn(t: *term_mod.Term) ![]ScreenLink {
         const f = &t.frame;
-        var rows: std.ArrayList([]const u21) = .empty;
-        defer {
-            for (rows.items) |r| gpa.free(r);
-            rows.deinit(gpa);
-        }
-        for (0..f.rows) |y| {
-            const r = try gpa.alloc(u21, f.cols);
-            errdefer gpa.free(r);
-            for (0..f.cols) |x| r[x] = @intCast(@min(f.cell(x, y).cp, 0x10ffff));
-            try rows.append(gpa, r);
-        }
+        const text = try RowText.init(f, 0, f.rows);
+        defer text.deinit();
         var found: std.ArrayList(ScreenLink) = .empty;
         errdefer {
             for (found.items) |l| gpa.free(l.url);
@@ -3110,8 +3282,8 @@ pub const TermView = struct {
                 if (cell.flags.link) {
                     url = hyperlinkTarget(t, @intCast(x), @intCast(y));
                 } else {
-                    var link = (try links.at(gpa, rows.items, f.wraps.items, x, y)) orelse
-                        (try paths.at(gpa, rows.items, f.wraps.items, x, y)) orelse continue;
+                    var link = (try links.at(gpa, text.rows, f.wraps.items, x, y)) orelse
+                        (try paths.at(gpa, text.rows, f.wraps.items, x, y)) orelse continue;
                     defer link.deinit(gpa);
                     url = try gpa.dupeSentinel(u8, link.url, 0);
                     for (link.segments.items) |seg| if (seg.row == y) {
@@ -3191,15 +3363,17 @@ pub const TermView = struct {
         dialog.addResponse("always", "Always Open");
         dialog.addResponse("open", "Open");
         dialog.setResponseAppearance("open", .suggested);
-        dialog.setDefaultResponse("open");
+        dialog.setDefaultResponse("cancel");
         const keep = gpa.dupeSentinel(u8, url, 0) catch return;
         const Done = struct {
             fn run(d: *adw.AlertDialog, response: [*:0]const u8, link: [*:0]u8) callconv(.c) void {
                 defer gpa.free(std.mem.span(link));
                 const r = std.mem.span(response);
-                if (std.mem.eql(u8, r, "cancel")) return;
+                const always = std.mem.eql(u8, r, "always");
+                // Escape answers "close", which opens nothing either.
+                if (!always and !std.mem.eql(u8, r, "open")) return;
                 const l = std.mem.span(link);
-                if (std.mem.eql(u8, r, "always")) {
+                if (always) {
                     const st = settings;
                     const sch = l[0 .. std.mem.indexOfScalar(u8, l, ':') orelse return];
                     st.current.trusted_schemes.append(gpa, gpa.dupe(u8, sch) catch return) catch return;
@@ -3273,9 +3447,7 @@ pub const TermView = struct {
         // Taking the picture draws the pane, and a draw ends a lift whose text has moved: the
         // text counts as being where it is now, before the picture and again after it.
         v.copy_anchor = v.textAnchor();
-        const own = gtk.Snapshot.new();
-        snapshotTermImpl(v, own);
-        v.copy_node = own.freeToNode() orelse return v.endCopyAnimation();
+        v.copy_node = v.drawApart(gtk.Snapshot.new()) orelse return v.endCopyAnimation();
         v.copy_top = pad_y + v.draw_frac;
         v.copy_anchor = v.textAnchor();
         v.copy_started = glib.getMonotonicTime();
@@ -3441,42 +3613,54 @@ fn imageKey(im: term_mod.Image) u64 {
 /// Turns an image's pixels into a texture: RGBA as it is, the other formats into RGBA first.
 fn makeTexture(px: term_mod.Term.Pixels) ?*gdk.Texture {
     const n: usize = @as(usize, px.width) * px.height;
-    const pixels = gpa.alloc(u8, n * 4) catch return null;
-    defer gpa.free(pixels);
-    switch (px.format) {
-        1, 2 => if (px.data.len >= n * 4) @memcpy(pixels, px.data[0 .. n * 4]) else return null, // RGBA, or a decoded PNG
-        0 => { // RGB
-            if (px.data.len < n * 3) return null;
-            for (0..n) |i| {
-                pixels[i * 4] = px.data[i * 3];
-                pixels[i * 4 + 1] = px.data[i * 3 + 1];
-                pixels[i * 4 + 2] = px.data[i * 3 + 2];
-                pixels[i * 4 + 3] = 255;
-            }
-        },
-        3 => { // gray with alpha
-            if (px.data.len < n * 2) return null;
-            for (0..n) |i| {
-                @memset(pixels[i * 4 .. i * 4 + 3], px.data[i * 2]);
-                pixels[i * 4 + 3] = px.data[i * 2 + 1];
-            }
-        },
-        4 => { // gray
-            if (px.data.len < n) return null;
-            for (0..n) |i| {
-                @memset(pixels[i * 4 .. i * 4 + 3], px.data[i]);
-                pixels[i * 4 + 3] = 255;
-            }
-        },
+    const channels: usize = switch (px.format) {
+        0 => 3, // RGB
+        1, 2 => 4, // RGBA, or a decoded PNG
+        3 => 2, // gray with alpha
+        4 => 1, // gray
         else => return null,
-    }
-    const bytes = glib.Bytes.new(pixels.ptr, pixels.len);
+    };
+    if (n == 0 or px.data.len < n * channels) return null;
+    const bytes = if (channels == 4) glib.Bytes.new(px.data.ptr, n * 4) else converted: {
+        const pixels: [*]u8 = @ptrCast(glib.tryMalloc(n * 4) orelse return null);
+        for (0..n) |i| {
+            const from = px.data[i * channels ..][0..channels];
+            const to = pixels[i * 4 ..][0..4];
+            if (channels == 3) @memcpy(to[0..3], from) else @memset(to[0..3], from[0]);
+            to[3] = if (channels == 2) from[1] else 255;
+        }
+        break :converted glib.Bytes.newTake(pixels, n * 4);
+    };
     defer bytes.unref();
     return gdk.MemoryTexture.new(@intCast(px.width), @intCast(px.height), .r8g8b8a8, bytes, @as(usize, px.width) * 4).as(gdk.Texture);
 }
 
+/// A PNG's width and height, when they are ones the terminal could keep. They come from the
+/// file's first chunk: a small file can say it is enormous, and decoding it would hang the app.
+fn pngSize(data: []const u8) ?[2]u32 {
+    if (data.len < 24 or !std.mem.eql(u8, data[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, data[12..16], "IHDR")) return null;
+    const w = std.mem.readInt(u32, data[16..20], .big);
+    const h = std.mem.readInt(u32, data[20..24], .big);
+    // Ghostty takes no image with a longer side.
+    const longest = 10_000;
+    if (w == 0 or h == 0 or w > longest or h > longest) return null;
+    return if (@as(u64, w) * h * 4 <= term_mod.image_storage_limit) .{ w, h } else null;
+}
+
+test "only PNGs that the terminal could keep are decoded" {
+    const start = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    try std.testing.expectEqual(@as(?[2]u32, .{ 256, 3 }), pngSize(start ++ "\x00\x00\x01\x00\x00\x00\x00\x03"));
+    // No side, a side that is too long, and too many pixels in all.
+    try std.testing.expect(pngSize(start ++ "\x00\x00\x00\x00\x00\x00\x00\x03") == null);
+    try std.testing.expect(pngSize(start ++ "\x00\x01\x00\x00\x00\x00\x00\x03") == null);
+    try std.testing.expect(pngSize(start ++ "\x00\x00\x27\x10\x00\x00\x27\x10") == null);
+    try std.testing.expect(pngSize(start) == null);
+    try std.testing.expect(pngSize("GIF89a" ++ start) == null);
+}
+
 /// A PNG that a program sends, decoded with GDK into the RGBA the terminal stores.
 fn decodePng(_: ?*anyopaque, allocator: [*c]const term_mod.Term.Allocator, data: [*c]const u8, len: usize, out: [*c]term_mod.Term.SysImage) callconv(.c) bool {
+    if (data == null or pngSize(data[0..len]) == null) return false;
     const bytes = glib.Bytes.new(data, len);
     defer bytes.unref();
     const tex = gdk.Texture.newFromBytes(bytes, null) orelse return false;
@@ -4305,7 +4489,7 @@ fn renderFrame(v: *TermView, t: *term_mod.Term) void {
     if (v.copy_mode != null) t.frame.cursor_visible = false;
     // Where the text is now is known only once the terminal is read, so a lift whose text has
     // moved ends here, before its cells are emptied, not a frame late.
-    v.followOutput(t.frame.scroll_total);
+    v.followOutput(&t.frame);
     v.dropMovedCopy();
     // From the copy's picture until the lifted text is back down, there's no cursor: not in
     // the picture, and not jumping about under or beside the text while it moves.
@@ -4434,7 +4618,6 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
     // Smooth scrolling: the view sits a fraction of a row lower than the viewport while partway
     // into history, and the row above the viewport fills the gap at the top.
     const max_up: f64 = @floatFromInt(f.scroll_total -| f.scroll_len);
-    v.followOutput(f.scroll_total);
     v.scroll_px = std.math.clamp(v.scroll_px, 0, max_up * v.cell_h);
     const rows_up = v.syncScroll(t);
     const frac = v.scroll_px - rows_up * v.cell_h;
@@ -4478,11 +4661,13 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
     // Partial rows drawn while scrolling must not displace the main grid's paths.
     const cache = if (v.path_equal != null) &v.backgrounds else null;
     if (settings.current.program_scroll_glide and f.alt_screen) {
-        const observed = v.glide.observe(f, if (glib.getMonotonicTime() < v.glide_armed_until) v.glide_direction else null, v.cell_h);
-        v.glide.trackImages(t.images.items, observed);
-        if (observed) |shift| {
-            v.glide_wheel.answered(shift.rows);
-            if (perf_log) std.log.info("glide: {d} rows in {d}..{d}", .{ shift.rows, shift.band.top, shift.band.bottom });
+        if (!v.drawing_apart) {
+            const observed = v.glide.observe(f, if (glib.getMonotonicTime() < v.glide_armed_until) v.glide_direction else null, v.cell_h);
+            v.glide.trackImages(t.images.items, observed);
+            if (observed) |shift| {
+                v.glide_wheel.answered(shift.rows);
+                if (perf_log) std.log.info("glide: {d} rows in {d}..{d}", .{ shift.rows, shift.band.top, shift.band.bottom });
+            }
         }
         const at: glide_mod.Place = .{ .w = w, .h = h, .pad_x = pad_x, .pad_y = pad_y, .cell_w = v.cell_w, .cell_h = v.cell_h, .px = .{ .origin = v.pixel_origin[1], .scale = v.pixel_scale }, .fill_alpha = term_opacity };
         var grid: glide_mod.Picture = .{};
@@ -4499,7 +4684,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
         drawGridText(v, own, f, f_font, frac, h);
         grid.text = own.freeToNode();
         v.glide.draw(sn, grid, at, .text);
-        v.glide.keep(grid);
+        if (v.drawing_apart) grid.unref() else v.glide.keep(grid);
         if (v.glide.moving()) v.startGlideTick();
     } else {
         v.stopGlide();
@@ -4508,6 +4693,8 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
         drawGridText(v, sn, f, f_font, frac, h);
     }
     drawImages(v, sn, t, true, frac, false);
+    // An image that is gone lets go of its texture.
+    if (v.textures.items.len != 0) v.pruneTextures(t);
     if (v.link_armed) v.drawArmedLink(sn, t, frac);
     if (v.copy_mode) |s| {
         const p = s.mode.cursor;
@@ -4523,9 +4710,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
 
     // Search matches, over the text.
     if (t.finding()) {
-        var found: [128]term_mod.Match = undefined;
-        const n = t.matches(&found);
-        for (found[0..n]) |m| {
+        for (t.matches()) |m| {
             var row = m.y0;
             while (row <= m.y1 and row < f.rows) : (row += 1) {
                 const from: usize = if (m.y0 == row) m.x0 else 0;

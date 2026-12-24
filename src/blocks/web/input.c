@@ -3,6 +3,8 @@
 #include <linux/input-event-codes.h>
 #include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor_shape_v1.h>
+#include <wlr/types/wlr_data_device.h>
 #include <wlr/types/wlr_pointer.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xdg_shell.h>
@@ -15,6 +17,7 @@ struct input {
     double px, py;
     unsigned scrolling;
     GtkEventController *focus, *keys, *move, *buttons, *wheel;
+    struct wl_listener cursor, shape, drag, drag_end;
 };
 
 static void focus_in(GtkEventController *ctl, struct input *in) {
@@ -38,25 +41,46 @@ static void send_key(struct input *in, uint32_t time, uint32_t code, bool down) 
         wlr_seat_keyboard_notify_modifiers(in->seat, &in->keyboard.modifiers);
 }
 
-void renux_zoom(GtkWidget *picture, int direction) {
-    struct input *in = g_object_get_data(G_OBJECT(picture), "renux-input");
-    if (!in || !*in->target)
+static void set_locks(struct input *in, xkb_mod_mask_t locked, xkb_layout_index_t group) {
+    struct wlr_keyboard_modifiers *mods = &in->keyboard.modifiers;
+    if (mods->locked == locked && mods->group == group)
         return;
-    gtk_widget_grab_focus(picture);
-    focus_in(in->focus, in);
-    uint32_t time = (uint32_t)(g_get_monotonic_time() / 1000);
-    bool ctrl = wlr_keyboard_get_modifiers(&in->keyboard) & WLR_MODIFIER_CTRL;
-    uint32_t key = direction > 0 ? KEY_KPPLUS : direction < 0 ? KEY_KPMINUS : KEY_0;
-    if (!ctrl)
-        send_key(in, time, KEY_LEFTCTRL, true);
-    send_key(in, time, key, true);
-    send_key(in, time, key, false);
-    if (!ctrl)
-        send_key(in, time, KEY_LEFTCTRL, false);
+    wlr_keyboard_notify_modifiers(&in->keyboard, mods->depressed, mods->latched, locked, group);
+    wlr_seat_keyboard_notify_modifiers(in->seat, mods);
+}
+
+static xkb_mod_mask_t lock_bit(struct xkb_keymap *map, const char *name) {
+    xkb_mod_index_t index = xkb_keymap_mod_get_index(map, name);
+    return index == XKB_MOD_INVALID ? 0 : (xkb_mod_mask_t)1 << index;
+}
+
+// The keymap, locks and layout can change while another widget has the keyboard.
+static void sync_keyboard(struct input *in, GdkEvent *event) {
+    GdkDevice *device = gdk_event_get_device(event);
+    if (!device)
+        return;
+    struct xkb_keymap *map =
+        GDK_IS_WAYLAND_DEVICE(device) ? gdk_wayland_device_get_xkb_keymap(device) : NULL;
+    if (map && map != in->keyboard.keymap && wlr_keyboard_set_keymap(&in->keyboard, map))
+        wlr_seat_keyboard_notify_modifiers(in->seat, &in->keyboard.modifiers);
+    map = in->keyboard.keymap;
+    xkb_mod_mask_t caps = lock_bit(map, XKB_MOD_NAME_CAPS), num = lock_bit(map, XKB_MOD_NAME_NUM);
+    xkb_mod_mask_t locked = in->keyboard.modifiers.locked & ~(caps | num);
+    if (gdk_event_get_modifier_state(event) & GDK_LOCK_MASK)
+        locked |= caps;
+    if (gdk_device_get_num_lock_state(device))
+        locked |= num;
+    // Keys such as Enter have one layout and always report the first.
+    xkb_layout_index_t group = in->keyboard.modifiers.group;
+    if (xkb_keymap_num_layouts_for_key(map, gdk_key_event_get_keycode(event)) > 1)
+        group = gdk_key_event_get_layout(event);
+    set_locks(in, locked, group);
 }
 
 static void focus_out(GtkEventController *ctl, struct input *in) {
-    clipboard_cancel(gtk_event_controller_get_widget(ctl));
+    // Cancel a drag. Releasing its button below would drop it where the pointer happens to be.
+    if (in->seat->drag)
+        wlr_data_source_destroy(in->seat->drag->source);
     struct wlr_seat_pointer_state *pointer = &in->seat->pointer_state;
     while (pointer->button_count)
         wlr_seat_pointer_notify_button(in->seat, gtk_event_controller_get_current_event_time(ctl),
@@ -83,6 +107,8 @@ static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) 
     // Chromium handles repeat; ignore releases of shortcuts intercepted in capture.
     if (held == (type == GDK_KEY_PRESS))
         return held;
+    // GDK can report a lock before it delivers the key that set it. Let that key toggle it here.
+    if (!gdk_key_event_is_modifier(event)) sync_keyboard(in, event);
     focus_in(ctl, in);
     if (!held) clipboard_key(gtk_event_controller_get_widget(ctl), in->seat, event);
     uint32_t time = gtk_event_controller_get_current_event_time(ctl);
@@ -141,6 +167,47 @@ void sync_input(GtkWidget *widget) {
         motion(in->move, in->px, in->py, in);
 }
 
+static void set_shape(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, shape);
+    struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
+    if (event->device_type == WLR_CURSOR_SHAPE_MANAGER_V1_DEVICE_TYPE_POINTER &&
+        event->seat_client == in->seat->pointer_state.focused_client)
+        gtk_widget_set_cursor_from_name(gtk_event_controller_get_widget(in->move),
+                                        wlr_cursor_shape_v1_name(event->shape));
+}
+
+// Chromium hides the pointer with no surface. A page's own image falls back to the arrow.
+static void set_cursor(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, cursor);
+    struct wlr_seat_pointer_request_set_cursor_event *event = data;
+    if (event->seat_client == in->seat->pointer_state.focused_client)
+        gtk_widget_set_cursor_from_name(gtk_event_controller_get_widget(in->move),
+                                        event->surface ? NULL : "none");
+}
+
+// Drags stay inside this pane's private seat. They never reach the desktop.
+static void start_drag(struct wl_listener *listener, void *data) {
+    struct input *in = wl_container_of(listener, in, drag);
+    struct wlr_seat_request_start_drag_event *event = data;
+    if (!wlr_seat_validate_pointer_grab_serial(in->seat, event->origin, event->serial)) {
+        wlr_data_source_destroy(event->drag->source);
+        return;
+    }
+    wl_signal_add(&event->drag->events.destroy, &in->drag_end);
+    wlr_seat_start_pointer_drag(in->seat, event->drag, event->serial);
+}
+
+// A drag takes the pointer and swallows keys, even a Ctrl released meanwhile. Enter the page
+// again, so that it gets the current ones.
+static void end_drag(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct input *in = wl_container_of(listener, in, drag_end);
+    wl_list_remove(&listener->link);
+    wl_list_init(&listener->link);
+    wlr_seat_keyboard_notify_clear_focus(in->seat);
+    sync_input(gtk_event_controller_get_widget(in->focus));
+}
+
 static void leave(GtkEventController *ctl, struct input *in) {
     (void)ctl;
     wlr_seat_pointer_notify_clear_focus(in->seat);
@@ -155,7 +222,6 @@ static void click(GtkGestureSingle *gesture, double x, double y, struct input *i
         return;
     GtkEventController *ctl = GTK_EVENT_CONTROLLER(gesture);
     if (down) {
-        clipboard_cancel(gtk_event_controller_get_widget(ctl));
         gtk_widget_grab_focus(gtk_event_controller_get_widget(ctl));
         focus_in(ctl, in);
     }
@@ -215,6 +281,8 @@ bool surface_input(GtkWidget *picture, const struct surface_request *r) {
         if (r->op == KITTY_KEY && (r->y > 1 || !kitty_key(code)))
             return false;
         clipboard_cancel(picture);
+        // These are US key positions. The next GTK key restores the local state.
+        set_locks(in, 0, 0);
         focus_in(in->focus, in);
         if (shift) send_key(in, time, KEY_LEFTSHIFT, true);
         send_key(in, time, code, true);
@@ -278,6 +346,9 @@ static void scroll_end(GtkEventController *ctl, struct input *in) {
 bool attach_input(GtkWidget *widget, struct wlr_seat *seat, struct wlr_surface **surface) {
     if (!seat || !surface || g_object_get_data(G_OBJECT(widget), "renux-input"))
         return false;
+    struct wlr_cursor_shape_manager_v1 *shapes = wlr_cursor_shape_manager_v1_create(seat->display, 1);
+    if (!shapes)
+        return false;
     GdkSeat *host = gdk_display_get_default_seat(gtk_widget_get_display(widget));
     GdkDevice *device = host ? gdk_seat_get_keyboard(host) : NULL;
     struct xkb_keymap *map =
@@ -308,6 +379,14 @@ bool attach_input(GtkWidget *widget, struct wlr_seat *seat, struct wlr_surface *
     wlr_keyboard_set_repeat_info(&in->keyboard, 25, 500);
     wlr_seat_set_keyboard(seat, &in->keyboard);
     wlr_seat_set_capabilities(seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+    in->shape.notify = set_shape;
+    wl_signal_add(&shapes->events.request_set_shape, &in->shape);
+    in->cursor.notify = set_cursor;
+    wl_signal_add(&seat->events.request_set_cursor, &in->cursor);
+    in->drag.notify = start_drag;
+    wl_signal_add(&seat->events.request_start_drag, &in->drag);
+    in->drag_end.notify = end_drag;
+    wl_list_init(&in->drag_end.link);
 
     g_object_set_data(G_OBJECT(widget), "renux-input", in);
     in->focus = gtk_event_controller_focus_new();
@@ -339,6 +418,7 @@ void detach_input(GtkWidget *widget) {
     struct input *in = g_object_steal_data(G_OBJECT(widget), "renux-input");
     if (!in)
         return;
+    clipboard_cancel(widget);
     focus_out(in->focus, in);
     scroll_end(in->wheel, in);
     leave(in->move, in);
@@ -347,6 +427,10 @@ void detach_input(GtkWidget *widget) {
         g_signal_handlers_disconnect_by_data(controllers[i], in);
         gtk_widget_remove_controller(widget, controllers[i]);
     }
+    wl_list_remove(&in->shape.link);
+    wl_list_remove(&in->cursor.link);
+    wl_list_remove(&in->drag.link);
+    wl_list_remove(&in->drag_end.link);
     wlr_seat_set_keyboard(in->seat, NULL);
     wlr_keyboard_finish(&in->keyboard);
     g_free(in);

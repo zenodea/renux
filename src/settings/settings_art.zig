@@ -367,21 +367,45 @@ pub fn sample(kind: Sample) *gtk.Widget {
     area.as(gtk.Widget).setHexpand(1);
     area.as(gtk.Widget).addCssClass("settings-sample");
     area.setDrawFunc(&drawSample, @ptrFromInt(@backingInt(kind) + 1), null);
-    // The cursor's sample blinks as the terminal's does.
-    if (kind == .cursor) _ = area.as(gtk.Widget).addTickCallback(&blinkTick, null, null);
+    // The cursor's sample blinks as the terminal's does, while it is on screen.
+    if (kind == .cursor) {
+        _ = gtk.Widget.signals.map.connect(area, ?*anyopaque, &blinkStart, null, .{});
+        _ = gtk.Widget.signals.unmap.connect(area, ?*anyopaque, &blinkStop, null, .{});
+    }
     return area.as(gtk.Widget);
 }
 
 var blink_shown: bool = true;
+var blink_timer: c_uint = 0;
+/// The sample on screen, which the timer is for.
+var blink_area: ?*gtk.DrawingArea = null;
 
-fn blinkTick(widget: *gtk.Widget, _: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int {
-    const period: i64 = @intFromFloat(@max(100, settings.current.cursor_blink_ms) * 1000);
-    const on = !settings.current.cursor_blink or @mod(@divTrunc(glib.getMonotonicTime(), period), 2) == 0;
+fn blinkStart(area: *gtk.DrawingArea, _: ?*anyopaque) callconv(.c) void {
+    if (blink_timer != 0) _ = glib.Source.remove(blink_timer);
+    blink_area = area;
+    blinkAgain();
+}
+
+fn blinkStop(area: *gtk.DrawingArea, _: ?*anyopaque) callconv(.c) void {
+    if (blink_area != area) return;
+    if (blink_timer != 0) _ = glib.Source.remove(blink_timer);
+    blink_timer = 0;
+    blink_area = null;
+}
+
+/// Set again each time, since the interval may have changed.
+fn blinkAgain() void {
+    blink_timer = glib.timeoutAdd(@intFromFloat(@max(100, settings.current.cursor_blink_ms)), &blinkTick, null);
+}
+
+fn blinkTick(_: ?*anyopaque) callconv(.c) c_int {
+    const on = !settings.current.cursor_blink or !blink_shown;
     if (on != blink_shown) {
         blink_shown = on;
-        widget.queueDraw();
+        if (blink_area) |area| area.as(gtk.Widget).queueDraw();
     }
-    return 1;
+    blinkAgain();
+    return 0;
 }
 
 const Run = struct { text: [:0]const u8, color: u32, face: enum { regular, bold, italic } = .regular, alpha: f64 = 1 };

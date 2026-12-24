@@ -5,8 +5,26 @@ const glib = @import("glib");
 
 const gpa = std.heap.c_allocator;
 const longest_hold_us = 1_000_000;
+/// How much memory a terminal's images may take, as decoded pixels.
+pub const image_storage_limit = 256 * 1024 * 1024;
 // Placement generations are local to a render state, which reconnect replaces.
 var next_revision: u64 = 0;
+
+/// Copies `text` into `out`. A text that doesn't fit is cut between two characters and ends
+/// in an ellipsis.
+pub fn clip(out: []u8, text: []const u8) []const u8 {
+    if (text.len <= out.len) {
+        @memcpy(out[0..text.len], text);
+        return out[0..text.len];
+    }
+    const dots = "…";
+    if (out.len < dots.len) return out[0..0];
+    var n = out.len - dots.len;
+    while (n > 0 and text[n] & 0xc0 == 0x80) n -= 1;
+    @memcpy(out[0..n], text[0..n]);
+    @memcpy(out[n..][0..dots.len], dots);
+    return out[0 .. n + dots.len];
+}
 
 /// How an underline is drawn, matching SGR 4:n and GhosttySgrUnderline. Non-exhaustive,
 /// so a style a newer libghostty knows about decodes instead of tripping an assert; the
@@ -117,6 +135,12 @@ pub const Match = struct { x0: u16, y0: u32, x1: u16, y1: u32, selected: bool };
 pub const Term = struct {
     term: c.GhosttyTerminal,
     search: c.GhosttySearch = null,
+    /// Copy mode's own search, whose matches aren't highlighted.
+    copy_search: c.GhosttySearch = null,
+    /// The matches on screen, as of the last `matches`.
+    found: std.ArrayList(Match) = .empty,
+    /// Goes up whenever the contents may have changed.
+    changes: u64 = 0,
     rs: c.GhosttyRenderState = null,
     rows: c.GhosttyRenderStateRowIterator = null,
     cells: c.GhosttyRenderStateRowCells = null,
@@ -131,10 +155,6 @@ pub const Term = struct {
     image_cell: [2]f64 = .{ 1, 1 },
     placements_generation: u64 = 0,
     image_revision: u64 = 0,
-
-    /// The palette last given to `setColors`, kept because a style's color can be an
-    /// index into it and the render state hands those over unresolved.
-    palette: ?[256]u32 = null,
 
     pub fn create(cols: u16, rows: u16) ?*Term {
         var t: c.GhosttyTerminal = null;
@@ -163,12 +183,17 @@ pub const Term = struct {
             return null;
         };
         self.* = .{ .term = t };
-        _ = c.ghostty_render_state_new(null, &self.rs);
-        _ = c.ghostty_render_state_row_iterator_new(null, &self.rows);
-        _ = c.ghostty_render_state_row_cells_new(null, &self.cells);
-        _ = c.ghostty_render_state_image_iterator_new(null, &self.image_iter);
+        // Without any of these the pane would stay blank for good.
+        if (c.ghostty_render_state_new(null, &self.rs) != c.GHOSTTY_SUCCESS or
+            c.ghostty_render_state_row_iterator_new(null, &self.rows) != c.GHOSTTY_SUCCESS or
+            c.ghostty_render_state_row_cells_new(null, &self.cells) != c.GHOSTTY_SUCCESS or
+            c.ghostty_render_state_image_iterator_new(null, &self.image_iter) != c.GHOSTTY_SUCCESS)
+        {
+            self.destroy();
+            return null;
+        }
         // Kitty graphics stay off until there's room to keep the images.
-        var limit: u64 = 256 * 1024 * 1024;
+        var limit: u64 = image_storage_limit;
         _ = c.ghostty_terminal_set(t, c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit);
         _ = c.ghostty_terminal_set(t, c.GHOSTTY_TERMINAL_OPT_USERDATA, self);
         _ = c.ghostty_terminal_set(t, c.GHOSTTY_TERMINAL_OPT_RENDER_HOLD, @ptrCast(&renderHold));
@@ -238,8 +263,11 @@ pub const Term = struct {
     // The graphical editor needs Kitty placements, not a second copy of all text.
     pub fn refreshImages(self: *Term) void {
         if (!self.images_dirty or !self.hasGraphics()) return;
-        if (c.ghostty_render_state_update(self.rs, self.term) != c.GHOSTTY_SUCCESS) return;
-        self.images_dirty = false;
+        // While a program holds its output (mode 2026) the render state keeps the last whole
+        // frame, saved by `renderHold`. Read that one, and look again once the hold ends.
+        const held = self.held and glib.getMonotonicTime() - self.hold_started_us < longest_hold_us;
+        if (!held and c.ghostty_render_state_update(self.rs, self.term) != c.GHOSTTY_SUCCESS) return;
+        self.images_dirty = held;
         var generation: u64 = 0;
         if (c.ghostty_render_state_get(self.rs, c.GHOSTTY_RENDER_STATE_DATA_IMAGE_PLACEMENTS_GENERATION, &generation) == c.GHOSTTY_SUCCESS and generation != 0 and self.placements_generation == generation) return;
         self.placements_generation = generation;
@@ -293,6 +321,8 @@ pub const Term = struct {
 
     pub fn destroy(self: *Term) void {
         if (self.search != null) c.ghostty_search_free(self.search);
+        if (self.copy_search != null) c.ghostty_search_free(self.copy_search);
+        self.found.deinit(gpa);
         if (self.image_iter != null) c.ghostty_render_state_image_iterator_free(self.image_iter);
         self.images.deinit(gpa);
         c.ghostty_render_state_row_cells_free(self.cells);
@@ -308,11 +338,13 @@ pub const Term = struct {
     pub fn write(self: *Term, data: []const u8) void {
         if (data.len == 0) return;
         self.images_dirty = true;
+        self.changes +%= 1;
         c.ghostty_terminal_vt_write(self.term, data.ptr, data.len);
     }
 
     pub fn resize(self: *Term, cols: u16, rows: u16, cell_w: u32, cell_h: u32) void {
         self.images_dirty = true;
+        self.changes +%= 1;
         _ = c.ghostty_terminal_resize(self.term, cols, rows, cell_w, cell_h);
     }
 
@@ -337,7 +369,6 @@ pub const Term = struct {
         _ = c.ghostty_terminal_set(self.term, c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, if (fg == 0) null else &f);
         _ = c.ghostty_terminal_set(self.term, c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, if (bg == 0) null else &b);
         _ = c.ghostty_terminal_set(self.term, c.GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, if (cursor == 0) null else &k);
-        self.palette = if (palette) |p| p.* else null;
         if (palette) |p| {
             var pal: [256]c.GhosttyColorRgb = undefined;
             for (p, 0..) |v, i| pal[i] = rgbOf(v);
@@ -351,9 +382,7 @@ pub const Term = struct {
     pub fn title(self: *Term, buf: []u8) ?[]const u8 {
         var str: c.GhosttyString = std.mem.zeroes(c.GhosttyString);
         if (c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_TITLE, &str) != c.GHOSTTY_SUCCESS or str.len == 0) return null;
-        const n = @min(str.len, buf.len);
-        @memcpy(buf[0..n], str.ptr[0..n]);
-        return buf[0..n];
+        return clip(buf, str.ptr[0..str.len]);
     }
 
     /// Copy mode reads a private snapshot, so incoming output and history eviction cannot move
@@ -369,7 +398,48 @@ pub const Term = struct {
     }
 
     pub fn copyGrid(self: *Term) @import("copymode.zig").Grid {
-        return .{ .ctx = self, .cols = self.frame.cols, .rows = @intCast(self.frame.scroll_total), .read = copyCell, .wrapped = copyWrapped };
+        return .{ .ctx = self, .cols = self.frame.cols, .rows = @intCast(self.frame.scroll_total), .read = copyCell, .wrapped = copyWrapped, .find = copyFind };
+    }
+
+    /// Copy mode's search, done by libghostty as the find bar's is: reading a long history a
+    /// cell at a time takes seconds. Its matches come newest first.
+    fn copyFind(ctx: *anyopaque, query: []const u32, from: @import("copymode.zig").Point, backward: bool, n: usize) ?@import("copymode.zig").Point {
+        const self: *Term = @ptrCast(@alignCast(ctx));
+        var needle: std.ArrayList(u8) = .empty;
+        defer needle.deinit(gpa);
+        for (query) |cp| {
+            var utf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(std.math.cast(u21, cp) orelse return null, &utf) catch return null;
+            needle.appendSlice(gpa, utf[0..len]) catch return null;
+        }
+        if (self.copy_search == null and c.ghostty_search_new(null, &self.copy_search, self.term) != c.GHOSTTY_SUCCESS) return null;
+        var text: c.GhosttyString = .{ .ptr = needle.items.ptr, .len = needle.items.len };
+        if (c.ghostty_search_set(self.copy_search, c.GHOSTTY_SEARCH_OPT_NEEDLE, &text) != c.GHOSTTY_SUCCESS) return null;
+        if (c.ghostty_search_run(self.copy_search) != c.GHOSTTY_SUCCESS) return null;
+        var total: usize = 0;
+        _ = c.ghostty_search_get(self.copy_search, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+        if (total == 0) return null;
+        const list = gpa.alloc(c.GhosttySelection, total) catch return null;
+        defer gpa.free(list);
+        var buffer: c.GhosttySelectionBuffer = .{ .ptr = list.ptr, .cap = list.len, .len = 0 };
+        if (c.ghostty_search_get(self.copy_search, c.GHOSTTY_SEARCH_DATA_MATCHES, &buffer) != c.GHOSTTY_SUCCESS) return null;
+        // How many matches start after `from`, and whether one starts right there.
+        var after: usize = 0;
+        var end = total;
+        while (after < end) {
+            const mid = after + (end - after) / 2;
+            const p = self.screenPoint(&list[mid].start) orelse return null;
+            if (p.y > from.y or (p.y == from.y and p.x > from.x)) after = mid + 1 else end = mid;
+        }
+        const here = after < total and std.meta.eql(self.screenPoint(&list[after].start), from);
+        const index = if (backward) (after + @intFromBool(here) + (n - 1)) % total else (after + total - n % total) % total;
+        return self.screenPoint(&list[index].start);
+    }
+
+    fn screenPoint(self: *Term, ref: *const c.GhosttyGridRef) ?@import("copymode.zig").Point {
+        var at: c.GhosttyPointCoordinate = undefined;
+        if (c.ghostty_terminal_point_from_grid_ref(self.term, ref, c.GHOSTTY_POINT_TAG_SCREEN, &at) != c.GHOSTTY_SUCCESS) return null;
+        return .{ .x = at.x, .y = at.y };
     }
 
     fn screenRef(self: *Term, p: @import("copymode.zig").Point, ref: *c.GhosttyGridRef) bool {
@@ -403,13 +473,14 @@ pub const Term = struct {
 
     /// The last `want` lines with text on them of the live screen, which is `cols` by `rows`,
     /// oldest first: what a glance at the pane would read. Nothing that is drawn is touched.
-    /// The lines are allocated with `al`.
+    /// The caller frees each line and the list with `al`.
     pub fn tailLines(self: *Term, al: std.mem.Allocator, want: usize, cols: u16, rows: u16) [][]u8 {
         var found: std.ArrayList([]u8) = .empty;
         var y: usize = rows;
         while (y > 0 and found.items.len < want) {
             y -= 1;
             var line: std.ArrayList(u8) = .empty;
+            defer line.deinit(al);
             for (0..cols) |x| {
                 var point = std.mem.zeroes(c.GhosttyPoint);
                 point.tag = c.GHOSTTY_POINT_TAG_ACTIVE;
@@ -428,10 +499,19 @@ pub const Term = struct {
                 line.appendSlice(al, utf[0..n]) catch break;
             }
             const text = std.mem.trimEnd(u8, line.items, " ");
-            if (text.len > 0) found.append(al, al.dupe(u8, text) catch break) catch break;
+            if (text.len == 0) continue;
+            const kept = al.dupe(u8, text) catch break;
+            found.append(al, kept) catch {
+                al.free(kept);
+                break;
+            };
         }
         std.mem.reverse([]u8, found.items);
-        return found.items;
+        return found.toOwnedSlice(al) catch {
+            for (found.items) |line| al.free(line);
+            found.deinit(al);
+            return &.{};
+        };
     }
 
     pub fn selectGrid(self: *Term, range: @import("copymode.zig").Selection) void {
@@ -461,6 +541,24 @@ pub const Term = struct {
         var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
         if (!self.viewportRef(x1, y1, &sel.start) or !self.viewportRef(x2, y2, &sel.end)) return;
         _ = c.ghostty_terminal_set(self.term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    }
+
+    /// As `selectRange`, but the rectangle with these two cells at opposite corners.
+    pub fn selectBlock(self: *Term, x1: u16, y1: u32, x2: u16, y2: u32) void {
+        var sel: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
+        if (!self.viewportRef(x1, y1, &sel.start) or !self.viewportRef(x2, y2, &sel.end)) return;
+        sel.rectangle = true;
+        _ = c.ghostty_terminal_set(self.term, c.GHOSTTY_TERMINAL_OPT_SELECTION, &sel);
+    }
+
+    /// Selects the whole line at a row of the view, over every row it wraps onto, as copy
+    /// mode's line selection does.
+    pub fn selectLine(self: *Term, y: u16) void {
+        const g = self.copyGrid();
+        if (y >= self.frame.rows or g.rows == 0 or g.cols == 0) return;
+        var line = @import("copymode.zig").Mode.init(g, .{ .y = @as(usize, @intCast(self.frame.scroll_offset)) + y }, 0, self.frame.rows);
+        line.select(.line);
+        if (line.selection(g)) |range| self.selectGrid(range);
     }
 
     /// Selects everything: the scrollback and the screen.
@@ -545,14 +643,31 @@ pub const Term = struct {
 
     // Search.
 
-    /// Starts or changes a search; returns how many matches it found.
-    pub fn find(self: *Term, needle: []const u8) usize {
-        if (self.search == null and c.ghostty_search_new(null, &self.search, self.term) != c.GHOSTTY_SUCCESS) return 0;
+    /// Starts or changes a search, which `findMore` then does. False if it can't be done.
+    pub fn find(self: *Term, needle: []const u8) bool {
+        if (self.search == null and c.ghostty_search_new(null, &self.search, self.term) != c.GHOSTTY_SUCCESS) return false;
         var text: c.GhosttyString = .{ .ptr = needle.ptr, .len = needle.len };
-        if (c.ghostty_search_set(self.search, c.GHOSTTY_SEARCH_OPT_NEEDLE, &text) != c.GHOSTTY_SUCCESS) return 0;
-        if (c.ghostty_search_run(self.search) != c.GHOSTTY_SUCCESS) return 0;
+        return c.ghostty_search_set(self.search, c.GHOSTTY_SEARCH_OPT_NEEDLE, &text) == c.GHOSTTY_SUCCESS;
+    }
+
+    /// Searches on for about `budget_us`, beginning with what the terminal printed since the
+    /// last time. True once everything there is has been searched.
+    pub fn findMore(self: *Term, budget_us: i64) bool {
+        if (self.search == null or c.ghostty_search_feed(self.search) != c.GHOSTTY_SUCCESS) return true;
+        const until = glib.getMonotonicTime() + budget_us;
+        while (true) {
+            var status: c.GhosttySearchStatus = c.GHOSTTY_SEARCH_STATUS_COMPLETE;
+            _ = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_STATUS, &status);
+            if (status == c.GHOSTTY_SEARCH_STATUS_COMPLETE) return true;
+            if (glib.getMonotonicTime() >= until) return false;
+            _ = if (status == c.GHOSTTY_SEARCH_STATUS_RUNNING) c.ghostty_search_tick(self.search, null) else c.ghostty_search_feed(self.search);
+        }
+    }
+
+    /// How many matches the search has found so far.
+    pub fn findTotal(self: *Term) usize {
         var total: usize = 0;
-        _ = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+        if (self.search != null) _ = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
         return total;
     }
 
@@ -560,6 +675,12 @@ pub const Term = struct {
     pub fn findStep(self: *Term, older: bool) ?usize {
         if (self.search == null) return null;
         if (c.ghostty_search_set(self.search, if (older) c.GHOSTTY_SEARCH_OPT_SELECT_NEXT else c.GHOSTTY_SEARCH_OPT_SELECT_PREV, null) != c.GHOSTTY_SUCCESS) return null;
+        return self.findIndex();
+    }
+
+    /// Which match the search is on, counted from the newest, or null when it's on none.
+    pub fn findIndex(self: *Term) ?usize {
+        if (self.search == null) return null;
         var index: usize = 0;
         if (c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &index) != c.GHOSTTY_SUCCESS) return null;
         return index;
@@ -579,29 +700,34 @@ pub const Term = struct {
             c.ghostty_terminal_point_from_grid_ref(self.term, &m.end, c.GHOSTTY_POINT_TAG_VIEWPORT, b) == c.GHOSTTY_SUCCESS;
     }
 
-    /// Fills `out` with the matches on screen and returns how many.
-    pub fn matches(self: *Term, out: []Match) usize {
-        if (self.search == null or c.ghostty_search_feed(self.search) != c.GHOSTTY_SUCCESS) return 0;
+    /// The matches on screen, good until the next call.
+    pub fn matches(self: *Term) []const Match {
+        self.found.clearRetainingCapacity();
+        if (self.search == null or c.ghostty_search_feed(self.search) != c.GHOSTTY_SUCCESS) return &.{};
         var storage: [128]c.GhosttySelection = undefined;
         var buffer: c.GhosttySelectionBuffer = .{ .ptr = &storage, .cap = storage.len, .len = 0 };
-        const r = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
-        if (r != c.GHOSTTY_SUCCESS and r != c.GHOSTTY_OUT_OF_SPACE) return 0;
-        const found = @min(buffer.len, storage.len);
+        var r = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
+        // When there are more than fit, only their number is given and none of them.
+        var many: []c.GhosttySelection = &.{};
+        defer gpa.free(many);
+        if (r == c.GHOSTTY_OUT_OF_SPACE) {
+            many = gpa.alloc(c.GhosttySelection, buffer.len) catch return &.{};
+            buffer = .{ .ptr = many.ptr, .cap = many.len, .len = 0 };
+            r = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buffer);
+        }
+        if (r != c.GHOSTTY_SUCCESS) return &.{};
         var sa: c.GhosttyPointCoordinate = undefined;
         var sb: c.GhosttyPointCoordinate = undefined;
         var selected: c.GhosttySelection = std.mem.zeroes(c.GhosttySelection);
         const has_selected = c.ghostty_search_get(self.search, c.GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &selected) == c.GHOSTTY_SUCCESS and
             self.matchPoints(&selected, &sa, &sb);
-        var n: usize = 0;
-        for (storage[0..found]) |*m| {
-            if (n == out.len) break;
+        for (buffer.ptr[0..buffer.len]) |*m| {
             var a: c.GhosttyPointCoordinate = undefined;
             var b: c.GhosttyPointCoordinate = undefined;
             if (!self.matchPoints(m, &a, &b)) continue;
-            out[n] = .{ .x0 = a.x, .y0 = a.y, .x1 = b.x, .y1 = b.y, .selected = has_selected and a.x == sa.x and a.y == sa.y and b.x == sb.x and b.y == sb.y };
-            n += 1;
+            self.found.append(gpa, .{ .x0 = a.x, .y0 = a.y, .x1 = b.x, .y1 = b.y, .selected = has_selected and a.x == sa.x and a.y == sa.y and b.x == sb.x and b.y == sb.y }) catch break;
         }
-        return n;
+        return self.found.items;
     }
 
     /// Mouse routing and the multi-line paste warning must not wait for a paint.
@@ -725,7 +851,7 @@ pub const Term = struct {
                     out.flags.strike = s & (1 << 6) != 0;
                     out.flags.overline = s & (1 << 7) != 0;
                     out.flags.underline = @fromBackingInt(@intCast(@as(u3, @truncate(s >> 8))));
-                    out.ul = styleColor(self, style.underline_color);
+                    out.ul = styleColor(&colors.palette, style.underline_color);
                 }
                 var raw: c.GhosttyCell = 0;
                 if (c.ghostty_render_state_row_cells_get(self.cells, c.GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw) == c.GHOSTTY_SUCCESS) {
@@ -735,6 +861,8 @@ pub const Term = struct {
                     var link = false;
                     _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_HAS_HYPERLINK, &link);
                     out.flags.link = link;
+                    // More marks than fit above: the character is drawn without them.
+                    if (glen > 32) _ = c.ghostty_cell_get(raw, c.GHOSTTY_CELL_DATA_CODEPOINT, &out.cp);
                 }
                 if (has_sel and x >= sel.start_x and x <= sel.end_x) out.flags.selected = true;
             }
@@ -745,13 +873,10 @@ pub const Term = struct {
 };
 
 /// A style's color as 0xRRGGBB, or 0 when the style chooses none and the caller should
-/// fall back to the cell's foreground. A palette index needs the palette the client last
-/// set; with none recorded, it falls back too.
-fn styleColor(self: *Term, sc: c.GhosttyStyleColor) u32 {
+/// fall back to the cell's foreground.
+fn styleColor(palette: *const [256]c.GhosttyColorRgb, sc: c.GhosttyStyleColor) u32 {
     if (sc.tag == c.GHOSTTY_STYLE_COLOR_RGB) return rgb(sc.value.rgb);
-    if (sc.tag == c.GHOSTTY_STYLE_COLOR_PALETTE) {
-        if (self.palette) |p| return p[sc.value.palette];
-    }
+    if (sc.tag == c.GHOSTTY_STYLE_COLOR_PALETTE) return rgb(palette[sc.value.palette]);
     return 0;
 }
 
@@ -822,6 +947,12 @@ test "copy mode preserves complete graphemes, wide cells and wrapped lines" {
     const wrapped = t.selectionText() orelse return error.NoSelection;
     defer gpa.free(wrapped);
     try std.testing.expectEqualStrings("a界e\xcc\x81xyz123", wrapped);
+    // A triple-click on its second row takes the same line.
+    t.clearSelection();
+    t.selectLine(1);
+    const clicked = t.selectionText() orelse return error.NoSelection;
+    defer gpa.free(clicked);
+    try std.testing.expectEqualStrings(wrapped, clicked);
 }
 
 test "a terminal takes output and renders it" {
@@ -907,10 +1038,72 @@ test "select a word, copy it, and find text" {
     try std.testing.expectEqualStrings("brave", text);
     t.clearSelection();
     try std.testing.expect(t.selectionText() == null);
-    try std.testing.expectEqual(@as(usize, 2), t.find("world"));
-    _ = t.findStep(true);
-    var out: [8]Match = undefined;
-    try std.testing.expectEqual(@as(usize, 2), t.matches(&out));
+    try std.testing.expect(t.find("world"));
+    while (!t.findMore(100_000)) {}
+    try std.testing.expectEqual(@as(usize, 2), t.findTotal());
+    try std.testing.expectEqual(@as(?usize, 0), t.findStep(true));
+    try std.testing.expectEqual(@as(usize, 2), t.matches().len);
+    // What is printed after the search is found too, and the match picked stays picked.
+    t.write("\r\nWORLD");
+    while (!t.findMore(100_000)) {}
+    try std.testing.expectEqual(@as(usize, 3), t.findTotal());
+    try std.testing.expectEqual(@as(?usize, 1), t.findIndex());
     try std.testing.expect(t.hyperlinkAt(0, 0) == null);
     t.endFind();
+}
+
+test "more matches on screen than the usual buffer holds are all given" {
+    const t = Term.create(100, 4) orelse return error.NoTerminal;
+    defer t.destroy();
+    const line: [100]u8 = @splat('a');
+    t.write(&line);
+    t.write(&line);
+    try std.testing.expect(t.find("a"));
+    while (!t.findMore(100_000)) {}
+    try std.testing.expectEqual(@as(usize, 200), t.matches().len);
+}
+
+test "copy mode's search ignores ASCII case and goes around both ends" {
+    const cm = @import("copymode.zig");
+    const t = Term.create(20, 2) orelse return error.NoTerminal;
+    defer t.destroy();
+    t.write("Error one\r\nfine\r\nan ERROR\r\nerror last");
+    _ = t.render(true);
+    const g = t.copyGrid();
+    const error_cps = [_]u32{ 'e', 'r', 'r', 'o', 'r' };
+    const middle: cm.Point = .{ .x = 3, .y = 2 };
+    try std.testing.expectEqual(@as(?cm.Point, middle), g.find.?(g.ctx, &error_cps, .{}, false, 1));
+    try std.testing.expectEqual(@as(?cm.Point, .{ .y = 3 }), g.find.?(g.ctx, &error_cps, middle, false, 1));
+    try std.testing.expectEqual(@as(?cm.Point, .{}), g.find.?(g.ctx, &error_cps, middle, false, 2));
+    try std.testing.expectEqual(@as(?cm.Point, .{}), g.find.?(g.ctx, &error_cps, middle, true, 1));
+    try std.testing.expectEqual(@as(?cm.Point, .{ .y = 3 }), g.find.?(g.ctx, &error_cps, middle, true, 2));
+    try std.testing.expectEqual(@as(?cm.Point, null), g.find.?(g.ctx, &[_]u32{'z'}, middle, true, 1));
+}
+
+test "long titles end between characters, and piled-up marks and indexed underlines are kept" {
+    const t = Term.create(20, 3) orelse return error.NoTerminal;
+    defer t.destroy();
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("abéd", clip(&buf, "abéd"));
+    try std.testing.expectEqualStrings("abcd…", clip(&buf, "abcdéfgh"));
+    try std.testing.expectEqualStrings("", clip(buf[0..2], "abc"));
+    t.write("e");
+    for (0..40) |_| t.write("\xcc\x81");
+    t.write("\r\n\x1b[4;58;5;1mu");
+    try std.testing.expect(t.render(true));
+    try std.testing.expectEqual(@as(u32, 'e'), t.frame.cell(0, 0).cp);
+    try std.testing.expect(t.frame.cell(0, 1).ul != 0);
+}
+
+test "the last lines belong to the caller" {
+    const t = Term.create(10, 3) orelse return error.NoTerminal;
+    defer t.destroy();
+    t.write("one\r\ntwo\r\n");
+    const lines = t.tailLines(std.testing.allocator, 2, 10, 3);
+    defer {
+        for (lines) |line| std.testing.allocator.free(line);
+        std.testing.allocator.free(lines);
+    }
+    try std.testing.expectEqual(@as(usize, 2), lines.len);
+    try std.testing.expectEqualStrings("one", lines[0]);
 }

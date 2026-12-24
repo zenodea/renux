@@ -1,6 +1,7 @@
 //! Looking after Rex itself, like the Rex app: this computer's Rex server, setting agents up to
 //! use Rex, a diagnostics page, and a short welcome for new people.
 const std = @import("std");
+const builtin = @import("builtin");
 const gtk = @import("gtk");
 const adw = @import("adw");
 const glib = @import("glib");
@@ -12,6 +13,10 @@ const proc = @import("../util/proc.zig");
 
 const gpa = std.heap.c_allocator;
 const App = app_mod.App;
+
+const os_name = if (builtin.os.tag == .macos) "macOS" else "Linux";
+/// What Renux calls itself where someone may paste it into a report.
+pub const about = "Renux for " ++ os_name ++ " " ++ @import("build_options").version;
 
 /// Writes the first line a rex command prints as a row's subtitle, when it answers. The row is
 /// kept until then, so it is safe if Settings has closed meanwhile.
@@ -31,8 +36,9 @@ fn showOutput(row: *adw.ActionRow, argv: []const [:0]const u8, comptime fallback
     if (!proc.run(argv, row, &H.answered)) H.answered(row, null);
 }
 
-fn rexInstalled() bool {
-    const path = glib.findProgramInPath("rex") orelse return false;
+/// Whether a program is installed here.
+pub fn have(program: [:0]const u8) bool {
+    const path = glib.findProgramInPath(program.ptr) orelse return false;
     glib.free(path);
     return true;
 }
@@ -40,7 +46,7 @@ fn rexInstalled() bool {
 /// The address of the Rex server on this computer: its socket, where the rex command looks for
 /// it. Null when Rex isn't installed here.
 pub fn localServerUrl() ?[]u8 {
-    if (!rexInstalled()) return null;
+    if (!have("rex")) return null;
     if (std.c.getenv("REX_RUNTIME_DIR")) |dir| if (dir[0] != 0) {
         return std.fmt.allocPrint(gpa, "unix://{s}/server.sock", .{std.mem.span(dir)}) catch null;
     };
@@ -52,7 +58,7 @@ pub fn agentsGroup(p: *adw.PreferencesPage, a: *App) *adw.PreferencesGroup {
     const g = adw.PreferencesGroup.new();
     g.setTitle("Agents");
     p.add(g);
-    if (!rexInstalled()) return g;
+    if (!have("rex")) return g;
     const agents = adw.ActionRow.new();
     agents.as(adw.PreferencesRow).setTitle("Coding agents");
     showOutput(agents, &.{ "rex", "--autostart=false", "skill", "status" }, "Let coding agents such as Claude Code use Rex");
@@ -80,7 +86,7 @@ pub fn setupAgents(a: *App) void {
 pub fn openDiagnostics(a: *App) void {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
-    text.appendSlice(gpa, "Renux for Linux " ++ @import("build_options").version ++ "\n") catch return;
+    text.appendSlice(gpa, about ++ " (" ++ @tagName(builtin.cpu.arch) ++ ")\n") catch return;
     text.print(gpa, "GTK {d}.{d}.{d}, libadwaita {d}.{d}.{d}\n", .{ gtk.getMajorVersion(), gtk.getMinorVersion(), gtk.getMicroVersion(), adw.getMajorVersion(), adw.getMinorVersion(), adw.getMicroVersion() }) catch return;
     for (a.hosts.items) |h| {
         const s = h.server;
@@ -137,7 +143,7 @@ pub fn openDiagnostics(a: *App) void {
 const Tip = struct { title: [:0]const u8, text: [:0]const u8, icon: icons.Kind };
 
 const tips = [_]Tip{
-    .{ .title = "Welcome to Renux", .text = "A Rex client for Linux. Your sessions, tabs and panes live on the Rex server, so they're the same here, in the Rex app and on your phone.", .icon = .terminal },
+    .{ .title = "Welcome to Renux", .text = "A Rex client for " ++ os_name ++ ". Your sessions, tabs and panes live on the Rex server, so they're the same here, in the Rex app and on your phone.", .icon = .terminal },
     .{ .title = "Your keys come from Rex", .text = "Bindings in your Rex config work here, prefixes included. After a prefix such as ctrl+a, Renux lists the keys that can follow.", .icon = .keyboard },
     .{ .title = "Find anything", .text = "Go to Anything searches every session, tab, pane and recent folder. The activity panel shows what each program is doing, with the ones that need you first.", .icon = .search },
     .{ .title = "Make it yours", .text = "Settings has themes, fonts, transparency, tab styles and more. A shortcut you record there takes the place of your config's keys for that action.", .icon = .palette },

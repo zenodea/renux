@@ -536,7 +536,8 @@ pub const Board = struct {
 
     /// A key while the board is open, which the window hears first: h and l change column, j and k move within one, Ctrl+D
     /// and Ctrl+U jump, g and G go to a column's ends, Enter goes to the card's pane, z
-    /// folds a group, p opens its PR, Shift+P links a copied PR, and Escape goes back to the panes.
+    /// folds a group, s changes how the cards are grouped, p opens a card's PR, Shift+P links a
+    /// copied PR, and Escape goes back to the panes.
     pub fn handleKey(b: *Board, keyval: c_uint, mods: u4) bool {
         if (!b.shown()) return false;
         var buf: [256]*Card = undefined;
@@ -577,6 +578,13 @@ pub const Board = struct {
                 if (root.members.items.len == 0) return false;
                 toggleGroup(root, true);
             },
+            // None, by session, by host, by project, and round again.
+            's' => b.setGrouping(switch (settings.boardGrouping()) {
+                .none => .session,
+                .session => .host,
+                .host => if (settings.current.board_projects) .project else .none,
+                .project => .none,
+            }),
             'p' => {
                 const c = at orelse return false;
                 if (c.pr.as(gtk.Widget).getVisible() == 0) {
@@ -638,6 +646,8 @@ pub const Board = struct {
         if (want == settings.boardGrouping()) return;
         settings.current.board_grouping = want;
         settings.save();
+        // The buttons at the foot show it, pressed by `s` as much as by a click.
+        if (b.app.group_foot) |f| f.sync();
         b.refresh();
     }
 
@@ -996,7 +1006,19 @@ pub const Board = struct {
             if (!std.mem.eql(u8, c.session_id, session_id)) replace(&c.session_id, session_id);
             return c;
         };
-        const c = gpa.create(Card) catch return null;
+        return b.newCard(h, session_id, window_id, block_id) catch null;
+    }
+
+    /// All that can fail comes before the widgets.
+    fn newCard(b: *Board, h: *app_mod.Host, session_id: []const u8, window_id: []const u8, block_id: []const u8) !*Card {
+        try b.cards.ensureUnusedCapacity(gpa, 1);
+        const c = try gpa.create(Card);
+        errdefer gpa.destroy(c);
+        const own_session = try gpa.dupeSentinel(u8, session_id, 0);
+        errdefer gpa.free(own_session);
+        const own_window = try gpa.dupeSentinel(u8, window_id, 0);
+        errdefer gpa.free(own_window);
+        const own_block = try gpa.dupeSentinel(u8, block_id, 0);
         // A button captures clicks on all its children. Keep the pane button and PR link
         // beside one another so following a link doesn't also leave the board.
         const card = gtk.Box.new(.vertical, 4);
@@ -1073,9 +1095,9 @@ pub const Board = struct {
         c.* = .{
             .board = b,
             .host = h,
-            .session_id = gpa.dupeSentinel(u8, session_id, 0) catch return null,
-            .window_id = gpa.dupeSentinel(u8, window_id, 0) catch return null,
-            .block_id = gpa.dupeSentinel(u8, block_id, 0) catch return null,
+            .session_id = own_session,
+            .window_id = own_window,
+            .block_id = own_block,
             .widget = card.as(gtk.Widget),
             .button = button,
             .source = source,
@@ -1098,7 +1120,7 @@ pub const Board = struct {
         const click = gtk.GestureClick.new();
         _ = gtk.GestureClick.signals.released.connect(click, *Card, &backgroundClicked, c, .{});
         c.widget.addController(click.as(gtk.EventController));
-        b.cards.append(gpa, c) catch return null;
+        b.cards.appendAssumeCapacity(c);
         return c;
     }
 
@@ -1145,7 +1167,7 @@ pub const Board = struct {
         const local = !c.host.remote() and b.shown();
         const tracked = if (local and settings.trackAgentPulls()) b.app.agent_tracker.match(c.host.serial, c.block_id) else null;
         var decoded: [4096]u8 = undefined;
-        const path = if (tracked) |m| m.path else rex.Server.folderPath(&decoded, info.folder orelse "");
+        const path = if (tracked) |m| m.path else c.host.server.ownFolder(&decoded, info.folder orelse "");
         c.folder = if (local and path != null) b.git.lookup(b, path.?) else null;
         const where = if (tracked) |m| m.path orelse github.parseUrl(m.pull.url).?.repo else info.folder;
         fillLocation(c, session_label, where, if (tracked) |m| m.pull else null);

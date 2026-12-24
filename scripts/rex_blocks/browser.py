@@ -10,6 +10,9 @@ class Integration:
         self.argv = [sys.executable, '-IB', __file__]
         self.env = {}
 
+    async def close(self):
+        pass
+
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))

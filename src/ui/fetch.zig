@@ -1,6 +1,6 @@
 //! A file or a folder on its way from a pane's machine to this computer's Downloads folder.
-//! A message at the foot of the window says how far it has got and can stop it; another says
-//! where it went, and shows it there.
+//! A line at the foot of the window, one for each download, says how far it has got and can stop
+//! it; a message says where it went, and shows it there.
 const std = @import("std");
 const gtk = @import("gtk");
 const adw = @import("adw");
@@ -15,6 +15,8 @@ const gpa = std.heap.c_allocator;
 /// Brings `path`, as the pane names it, to the Downloads folder.
 pub fn start(widget: *gtk.Widget, server: *Server, session_id: []const u8, block_id: []const u8, path: []const u8) void {
     const ancestor = widget.getAncestor(adw.ToastOverlay.getGObjectType()) orelse return server.notifyMessage("Couldn't show the download's progress");
+    const toasts: *adw.ToastOverlay = @ptrCast(@alignCast(ancestor));
+    const lines = linesIn(toasts) orelse return server.notifyMessage("Couldn't show the download's progress");
     const into = downloads() orelse return server.notifyMessage("Couldn't find this computer's Downloads folder");
     defer gpa.free(into);
     const name = gpa.dupe(u8, std.fs.path.basename(std.mem.trimEnd(u8, path, "/"))) catch return server.notifyMessage("Couldn't start the download");
@@ -22,9 +24,8 @@ pub fn start(widget: *gtk.Widget, server: *Server, session_id: []const u8, block
         gpa.free(name);
         return server.notifyMessage("Couldn't start the download");
     };
-    p.* = .{ .overlay = @ptrCast(ancestor), .toast = adw.Toast.new(""), .name = name };
+    p.* = .{ .overlay = toasts, .name = name };
     p.transfer = fetch.Fetch.start(server, session_id, block_id, path, into, .{ .ctx = p, .progress = Progress.changed, .finished = Progress.finished }) catch |err| {
-        p.toast.unref();
         gpa.free(p.name);
         gpa.destroy(p);
         return server.notifyMessage(switch (err) {
@@ -33,15 +34,37 @@ pub fn start(widget: *gtk.Widget, server: *Server, session_id: []const u8, block
         });
     };
     _ = p.overlay.as(gobject.Object).ref();
-    p.toast.setUseMarkup(0);
-    // It stays for as long as the download takes.
-    p.toast.setTimeout(0);
-    p.toast.setButtonLabel("Cancel");
-    p.clicked = adw.Toast.signals.button_clicked.connect(p.toast, *Progress, &Progress.cancelled, p, .{});
+    p.line = gtk.Box.new(.horizontal, 10);
+    // Kept until the download ends, even if the window goes first.
+    _ = p.line.as(gobject.Object).refSink();
+    p.line.as(gtk.Widget).addCssClass("download-line");
+    p.line.as(gtk.Widget).setHalign(.center);
+    p.label = gtk.Label.new("");
+    p.label.setEllipsize(.middle);
+    p.label.setMaxWidthChars(70);
+    p.line.append(p.label.as(gtk.Widget));
+    const cancel = gtk.Button.newWithLabel("Cancel");
+    cancel.as(gtk.Widget).addCssClass("pill");
+    // A click leaves the keyboard in the pane.
+    cancel.as(gtk.Widget).setFocusOnClick(0);
+    _ = gtk.Button.signals.clicked.connect(cancel, *Progress, &Progress.cancelled, p, .{});
+    p.line.append(cancel.as(gtk.Widget));
     p.say(0, 0);
-    // The overlay keeps the one it is given.
-    _ = p.toast.as(gobject.Object).ref();
-    p.overlay.addToast(p.toast);
+    lines.append(p.line.as(gtk.Widget));
+}
+
+/// Where a window lists its downloads under way: over its panes, above where messages show, so
+/// neither one hides the other. Made the first time it is asked for.
+fn linesIn(toasts: *adw.ToastOverlay) ?*gtk.Box {
+    const over = gobject.ext.cast(gtk.Overlay, toasts.getChild() orelse return null) orelse return null;
+    if (over.as(gobject.Object).getData("renux-downloads")) |lines| return @ptrCast(@alignCast(lines));
+    const lines = gtk.Box.new(.vertical, 6);
+    lines.as(gtk.Widget).setHalign(.center);
+    lines.as(gtk.Widget).setValign(.end);
+    lines.as(gtk.Widget).setMarginBottom(80);
+    over.addOverlay(lines.as(gtk.Widget));
+    over.as(gobject.Object).setData("renux-downloads", lines);
+    return lines;
 }
 
 /// This computer's Downloads folder, made if it isn't there.
@@ -59,11 +82,12 @@ fn downloads() ?[]u8 {
 
 const Progress = struct {
     overlay: *adw.ToastOverlay,
-    toast: *adw.Toast,
+    /// What the window shows of it while it is under way, with a Cancel of its own.
+    line: *gtk.Box = undefined,
+    label: *gtk.Label = undefined,
     transfer: *fetch.Fetch = undefined,
     /// What was asked for, by the last part of its path.
     name: []u8,
-    clicked: c_ulong = 0,
 
     fn changed(ctx: *anyopaque, files: u32, bytes: u64) void {
         const p: *Progress = @ptrCast(@alignCast(ctx));
@@ -81,22 +105,21 @@ const Progress = struct {
             std.fmt.bufPrintSentinel(&buf, "Downloading {s} · {s} of {s}", .{ p.name, sizeText(&amount, bytes), sizeText(&whole, t.total) }, 0)
         else
             std.fmt.bufPrintSentinel(&buf, "Downloading {s} · {s}", .{ p.name, amountText(&amount, t.folder, files, bytes) }, 0)) catch "Downloading…";
-        p.toast.setTitle(text.ptr);
+        p.label.setText(text.ptr);
     }
 
-    fn cancelled(_: *adw.Toast, p: *Progress) callconv(.c) void {
+    fn cancelled(_: *gtk.Button, p: *Progress) callconv(.c) void {
         p.transfer.cancel();
     }
 
     fn finished(ctx: *anyopaque, outcome: fetch.Outcome, message: []const u8) void {
         const p: *Progress = @ptrCast(@alignCast(ctx));
         const t = p.transfer;
-        // Nothing more is heard from it, and its button has nothing left to stop.
-        gobject.signalHandlerDisconnect(p.toast.as(gobject.Object), p.clicked);
-        p.toast.dismiss();
-        p.toast.unref();
+        // Its button has nothing left to stop. A window that is gone has let go of the line.
+        if (p.line.as(gtk.Widget).getParent()) |lines| @as(*gtk.Box, @ptrCast(@alignCast(lines))).remove(p.line.as(gtk.Widget));
+        p.line.as(gobject.Object).unref();
 
-        var buf: [900]u8 = undefined;
+        var buf: MessageBuf = undefined;
         var amount: [96]u8 = undefined;
         var left: [48]u8 = undefined;
         const left_out = if (t.skipped == 0) "" else std.fmt.bufPrint(&left, " · {d} left out", .{t.skipped}) catch "";
@@ -109,8 +132,12 @@ const Progress = struct {
                 std.fmt.bufPrintSentinel(&buf, "Download cancelled · {s} of {s} kept", .{ amountText(&amount, true, t.count, t.bytes), made }, 0)
             else
                 std.fmt.bufPrintSentinel(&buf, "Download of {s} cancelled", .{p.name}, 0),
-            .failed => std.fmt.bufPrintSentinel(&buf, "{s}: {s}", .{ p.name, message }, 0),
-        } catch "Download finished";
+            .failed => resultText(&buf, p.name, "", message),
+        } catch switch (outcome) {
+            .done => "Download finished",
+            .cancelled => "Download cancelled",
+            .failed => "Download failed",
+        };
         const toast = adw.Toast.new(text.ptr);
         toast.setUseMarkup(0);
         toast.setTimeout(8);
@@ -132,10 +159,58 @@ const Progress = struct {
         defer file.unref();
         const launcher = gtk.FileLauncher.new(file);
         defer launcher.unref();
-        const window: ?*gtk.Window = if (overlay.as(gtk.Widget).getRoot()) |root| @ptrCast(@alignCast(root)) else null;
-        launcher.openContainingFolder(window, null, null, null);
+        _ = overlay.as(gobject.Object).ref();
+        launcher.openContainingFolder(windowOf(overlay), null, &shown, overlay);
+    }
+
+    fn shown(source: ?*gobject.Object, result: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const overlay: *adw.ToastOverlay = @ptrCast(@alignCast(data.?));
+        defer overlay.as(gobject.Object).unref();
+        const launcher: *gtk.FileLauncher = @ptrCast(source.?);
+        if (launcher.openContainingFolderFinish(result, null) != 0) return;
+        // No file manager here can pick a file out, as on a Mac: open the folder by itself.
+        const file = launcher.getFile() orelse return;
+        const folder = file.getParent() orelse return;
+        defer folder.unref();
+        const plain = gtk.FileLauncher.new(folder);
+        defer plain.unref();
+        _ = overlay.as(gobject.Object).ref();
+        plain.launch(windowOf(overlay), null, &folderShown, overlay);
+    }
+
+    fn folderShown(source: ?*gobject.Object, result: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const overlay: *adw.ToastOverlay = @ptrCast(@alignCast(data.?));
+        defer overlay.as(gobject.Object).unref();
+        const launcher: *gtk.FileLauncher = @ptrCast(source.?);
+        if (launcher.launchFinish(result, null) != 0 or windowOf(overlay) == null) return;
+        overlay.addToast(adw.Toast.new("Couldn't open the Downloads folder"));
+    }
+
+    fn windowOf(overlay: *adw.ToastOverlay) ?*gtk.Window {
+        return if (overlay.as(gtk.Widget).getRoot()) |root| @ptrCast(@alignCast(root)) else null;
     }
 };
+
+/// Room for a message about a transfer.
+pub const MessageBuf = [900]u8;
+
+/// `name: message` for how a transfer ended, with `more` after the name. Both are cut where they
+/// are too long, and only a message's first line shows.
+pub fn resultText(buf: *MessageBuf, name: []const u8, more: []const u8, message: []const u8) error{NoSpaceLeft}![:0]const u8 {
+    const whole = std.mem.trim(u8, message, " \r\n\t");
+    const line = whole[0 .. std.mem.indexOfAny(u8, whole, "\r\n") orelse whole.len];
+    const n = clip(name, 255);
+    const m = clip(line, 500);
+    return std.fmt.bufPrintSentinel(buf, "{s}{s}{s}: {s}{s}", .{ n, if (n.len < name.len) "…" else "", more, m, if (m.len < whole.len) "…" else "" }, 0);
+}
+
+/// At most `max` bytes of `text`, cut between characters.
+fn clip(text: []const u8, max: usize) []const u8 {
+    if (text.len <= max) return text;
+    var end = max;
+    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
+    return text[0..end];
+}
 
 /// How much has come: `12 files · 3.4 MB` for a folder, the size alone for a file.
 fn amountText(buf: []u8, folder: bool, files: u32, bytes: u64) []const u8 {
@@ -162,4 +237,15 @@ test "how much of a download has come" {
     try std.testing.expectEqualStrings("1 file · 12 B", amountText(&buf, true, 1, 12));
     try std.testing.expectEqualStrings("42 files · 3.0 MB", amountText(&buf, true, 42, 3 * 1024 * 1024));
     try std.testing.expectEqualStrings("1.50 GB", amountText(&buf, false, 1, 3 * 512 * 1024 * 1024));
+}
+
+test "a failure says so however long its reason is" {
+    var buf: MessageBuf = undefined;
+    try std.testing.expectEqualStrings("a.txt and 2 more: disk full", try resultText(&buf, "a.txt", " and 2 more", "disk full\n"));
+    try std.testing.expectEqualStrings("a.txt: panic…", try resultText(&buf, "a.txt", "", "panic\n  at line 1"));
+    const letters: [2000][2]u8 = @splat("é".*);
+    const long = std.mem.asBytes(&letters);
+    const text = try resultText(&buf, long, "", long);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.indexOf(u8, text, "…: é") != null);
 }

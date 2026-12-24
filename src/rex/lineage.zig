@@ -218,18 +218,44 @@ pub fn viewChanged(v: *const view.SessionView) bool {
     return changed;
 }
 
+/// Some sessions: one, or all but those listed.
+const Sessions = union(enum) {
+    one: []const u8,
+    all_but: []const []const u8,
+
+    fn has(s: Sessions, id: []const u8) bool {
+        switch (s) {
+            .one => |only| return std.mem.eql(u8, only, id),
+            .all_but => |others| {
+                for (others) |other| if (std.mem.eql(u8, other, id)) return false;
+                return true;
+            },
+        }
+    }
+};
+
 /// A session was deleted: its windows' links go with it.
 pub fn sessionGone(session_id: []const u8) void {
+    forgetSessions(.{ .one = session_id });
+}
+
+/// Forgets the sessions that aren't among `live`, such as those that ended while Renux wasn't
+/// running to hear of it.
+pub fn keepSessions(live: []const []const u8) void {
+    forgetSessions(.{ .all_but = live });
+}
+
+fn forgetSessions(which: Sessions) void {
     load();
     var gone: std.ArrayList([]const u8) = .empty;
     defer gone.deinit(gpa);
     var it = parents.iterator();
-    while (it.next()) |e| if (std.mem.eql(u8, e.value_ptr.session, session_id)) gone.append(gpa, e.key_ptr.*) catch {};
+    while (it.next()) |e| if (which.has(e.value_ptr.session)) gone.append(gpa, e.key_ptr.*) catch {};
     for (gone.items) |id| unlink(id);
     const links = gone.items.len;
     gone.clearRetainingCapacity();
     var fit = folds.iterator();
-    while (fit.next()) |e| if (std.mem.eql(u8, e.value_ptr.session, session_id)) gone.append(gpa, e.key_ptr.*) catch {};
+    while (fit.next()) |e| if (which.has(e.value_ptr.session)) gone.append(gpa, e.key_ptr.*) catch {};
     for (gone.items) |id| forgetFolds(id);
     if (links + gone.items.len > 0) save();
 }
@@ -339,7 +365,7 @@ fn forgetFolds(window_id: []const u8) void {
 
 /// One variable's value in a process's environment, as /proc gives it: NAME=value entries,
 /// each ended by a zero byte.
-fn envValue(environ: []const u8, name: []const u8) ?[]const u8 {
+pub fn envValue(environ: []const u8, name: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, environ, 0);
     while (it.next()) |entry| {
         if (entry.len > name.len and entry[name.len] == '=' and std.mem.startsWith(u8, entry, name)) {
@@ -499,6 +525,10 @@ test "manual folds override the default independently across new children and re
     try std.testing.expect(!isFolded("window:a", .sidebar) and isFolded("window:a", .board));
     try std.testing.expect(isFolded("window:b", .sidebar) and !isFolded("window:b", .board));
     try std.testing.expect(parentOf("window:a") == null);
+    parse("p window:z window:y session:old\nf window:y session:old\n");
+    keepSessions(&.{ "session:0", "session:1" });
+    try std.testing.expect(parentOf("window:z") == null and folds.get("window:y") == null);
+    try std.testing.expectEqualStrings("window:a", parentOf("window:b").?);
     sessionGone("session:1");
     try std.testing.expect(folds.count() == 0 and parents.count() == 0);
 }

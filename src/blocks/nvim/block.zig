@@ -38,6 +38,12 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
 }
 
 const Size = struct { cols: usize, rows: usize };
+// After this many failures in a row, say why the terminal is showing.
+const max_failures = 3;
+const max_timeouts = 4;
+// Another window can turn the graphical view back on. Focus checks at once.
+const terminal_poll_ms = 5000;
+
 pub const Editor = struct {
     term: *TermView,
     root: *gtk.Widget,
@@ -55,13 +61,13 @@ pub const Editor = struct {
     requested: bool = false,
     copying: bool = false,
     stale: bool = false,
-    disabled: bool = false,
     retired: bool = false,
     dead: bool = false,
     timer: c_uint = 0,
     poll_ms: c_uint = 1,
     urgent: bool = false,
     failures: u8 = 0,
+    timeouts: u8 = 0,
     events: [64]Event = undefined,
     count: usize = 0,
     button: ?[]const u8 = null,
@@ -69,6 +75,7 @@ pub const Editor = struct {
     x: f64 = 0,
     y: f64 = 0,
     wheel: [2]f64 = .{ 0, 0 },
+    zoom_rest: f64 = 0,
     coast_tick: c_uint = 0,
     coast_us: i64 = 0,
     coast_speed: f64 = 0,
@@ -99,7 +106,7 @@ pub const Editor = struct {
     }
 
     pub fn zoom(e: *Editor, delta: f64) void {
-        if (e.paint.zoom(if (delta == 0) 0 else if (delta > 0) 1 else -1)) {
+        if (e.paint.zoom(delta)) {
             e.refit();
             e.wake();
         }
@@ -107,7 +114,8 @@ pub const Editor = struct {
 
     pub fn focusChanged(e: *Editor, active: bool) void {
         e.root.queueDraw();
-        if (active) e.wake() else scrolling.stopCoast(e);
+        if (!active) return scrolling.stopCoast(e);
+        if (e.terminal_only or e.failures >= max_failures) e.schedule(1) else e.wake();
     }
 
     fn mapped(_: *gtk.Widget, e: *Editor) callconv(.c) void {
@@ -121,8 +129,7 @@ pub const Editor = struct {
     }
 
     pub fn toggle(e: *Editor) void {
-        if (e.disabled or e.terminal_only) {
-            e.disabled = false;
+        if (e.failures >= max_failures or e.terminal_only) {
             e.terminal_only = false;
             e.enable = true;
             e.failures = 0;
@@ -131,7 +138,7 @@ pub const Editor = struct {
             e.terminal_only = true;
             e.enable = false;
             e.stop(true);
-            e.schedule(1000);
+            e.schedule(terminal_poll_ms);
         }
     }
 
@@ -197,13 +204,13 @@ pub const Editor = struct {
     }
 
     fn schedule(e: *Editor, delay: c_uint) void {
-        if (e.disabled or e.retired or e.pending or e.term.widget().getMapped() == 0) return;
+        if (e.retired or e.pending or e.term.widget().getMapped() == 0) return;
         if (e.timer != 0) _ = glib.Source.remove(e.timer);
         e.timer = glib.timeoutAdd(delay, &poll, e);
     }
 
     pub fn wake(e: *Editor) void {
-        if (e.retired or e.disabled or e.terminal_only or e.failures != 0 or e.urgent) return;
+        if (e.retired or e.terminal_only or e.failures != 0 or e.urgent) return;
         e.poll_ms = 1;
         e.urgent = true;
         e.schedule(1);
@@ -220,6 +227,7 @@ pub const Editor = struct {
         e.urgent = false;
         const c = e.term.server.control orelse {
             if (e.seq == 0 and e.visible()) e.stop(false);
+            e.failures = 0;
             return e.schedule(500);
         };
         const w = e.term.widget();
@@ -243,13 +251,38 @@ pub const Editor = struct {
         e.count -|= events.len;
     }
 
+    /// Only this view falls back to the terminal, and it keeps trying. Other windows showing
+    /// the same editor are not affected.
     fn failed(e: *Editor, reason: []const u8) void {
+        std.log.warn("graphical Nvim view: {s}", .{reason});
         e.failures +|= 1;
-        e.stop(e.failures >= 3);
-        if (e.failures >= 3) {
-            e.disabled = true;
-            e.term.server.notifyMessage(reason);
-        } else e.schedule(500);
+        // Give an established view one quick reconnect before showing the TUI.
+        if (e.failures == 1 and e.visible()) {
+            e.suspendView(false);
+            return e.schedule(50);
+        }
+        if (e.failures == max_failures) {
+            var buf: [512]u8 = undefined;
+            e.term.server.notifyMessage(std.fmt.bufPrint(&buf, "{s}. Using the terminal view. Renux will keep trying the graphical one.", .{std.mem.trimEnd(u8, reason, ". ")}) catch
+                "Couldn't show the graphical Nvim view. Using the terminal view. Renux will keep trying.");
+        }
+        e.stop(false);
+        e.schedule(retryDelay(e.failures));
+    }
+
+    fn invalid(e: *Editor, event: []const u8, err: anyerror) void {
+        var buf: [128]u8 = undefined;
+        e.failed(std.fmt.bufPrint(&buf, "Nvim sent a redraw Renux can't use ({s}: {s})", .{ event, @errorName(err) }) catch "Nvim sent a redraw Renux can't use");
+    }
+
+    fn retryDelay(failures: u8) c_uint {
+        return @min(30_000, @as(c_uint, 500) << @min(failures -| 2, 6));
+    }
+
+    test "failed views retry less and less often" {
+        for ([_]c_uint{ 500, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000 }, 1..) |expected, failures|
+            try std.testing.expectEqual(expected, retryDelay(@intCast(failures)));
+        try std.testing.expectEqual(30000, retryDelay(255));
     }
 
     // Keys, pointer input, PTY output and focus wake us even during a long idle interval.
@@ -283,27 +316,33 @@ pub const Editor = struct {
             return e.schedule(1);
         }
         if (result == .err) {
-            // Give an established view one quick reconnect before showing the TUI.
-            if (e.visible() and e.failures == 0) {
-                e.failures = 1;
-                e.suspendView(false);
-                return e.schedule(50);
+            if (e.terminal_only) return e.schedule(terminal_poll_ms);
+            // A busy host is not a broken view. Keep the last frame and ask again, from the
+            // start: the late reply is lost, and it may have held part of a redraw.
+            if (e.visible() and e.timeouts < max_timeouts and std.mem.eql(u8, result.err.code, "timeout")) {
+                e.timeouts += 1;
+                e.seq = 0;
+                return e.schedule(500);
             }
-            return e.failed("Could not connect to the graphical Nvim view. Using the terminal. Toggle the graphical view to retry.");
+            return e.failed(result.err.message);
         }
+        e.timeouts = 0;
         if (json.boolean(result.ok, "terminal") orelse false) {
+            if (!e.terminal_only and e.visible()) e.term.server.notifyMessage("Another window switched this Nvim to the terminal view");
             e.requested = false;
             e.terminal_only = true;
+            e.failures = 0;
             e.stop(false);
-            return e.schedule(1000);
+            // The toggle may have been used while this reply was on its way.
+            return e.schedule(if (e.enable) 1 else terminal_poll_ms);
         }
         e.terminal_only = false;
         if (e.term.copy_mode != null) {
             e.stop(false);
             return e.schedule(200);
         }
-        const invalid = "Nvim returned an invalid redraw. Switched to the terminal.";
-        const seq = json.int(result.ok, "seq") orelse return e.failed(invalid);
+        const malformed = "The Rex host sent an invalid Nvim reply";
+        const seq = json.int(result.ok, "seq") orelse return e.failed(malformed);
         if (seq == 1) {
             // A fresh attachment's initial grid can span several replies. Don't
             // replace the displayed model until we have its first complete frame.
@@ -316,21 +355,21 @@ pub const Editor = struct {
             // With a composed grid Neovim already drew tabs, messages and the
             // command line. Don't overlay them or reserve a second footer.
             if (json.boolean(result.ok, "composed") orelse false) e.chrome.bottom_rows = 0;
-        } else if (seq <= 1 or seq - 1 != e.seq) return e.failed(invalid);
+        } else if (seq <= 1 or seq - 1 != e.seq) return e.failed(malformed);
         e.seq = seq;
         e.paint.popup_info = json.boolean(result.ok, "popup_info") orelse true;
         if (e.paint.configure(json.get(result.ok, "prefs")) and e.replacement == null) {
             e.paint.fontChanged();
             e.refit();
         }
-        const redraw = json.get(result.ok, "redraw") orelse return e.failed(invalid);
-        if (redraw != .array) return e.failed(invalid);
+        const redraw = json.get(result.ok, "redraw") orelse return e.failed(malformed);
+        if (redraw != .array) return e.failed(malformed);
         const changed = redraw.array.items.len != 0;
         var partial = false;
         if (changed) {
             const model = if (e.replacement) |*fresh| fresh else &e.model;
-            const flush = model.apply(redraw) catch return e.failed(invalid);
-            if (e.chrome.bottom_rows != 0) e.chrome.apply(redraw, model, flush) catch return e.failed(invalid);
+            const flush = model.apply(redraw) catch |err| return e.invalid(@tagName(model.event), err);
+            if (e.chrome.bottom_rows != 0) e.chrome.apply(redraw, model, flush) catch |err| return e.invalid("messages", err);
             if (flush and model.grid(1) != null) {
                 if (e.replacement) |fresh| {
                     e.model.deinit();

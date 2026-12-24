@@ -127,7 +127,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-v5/tabs.py') for arg in args):
+            if any(arg.endswith(b'/browser-v6/tabs.py') for arg in args):
                 return pid
         except FileNotFoundError:
             continue

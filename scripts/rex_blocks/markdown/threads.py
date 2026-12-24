@@ -1,7 +1,8 @@
 """Shared Markdown comments. The preview supplies the document, never the caller."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import hashlib
+from itertools import islice
 import json
 import os
 import re
@@ -17,29 +18,41 @@ _NOTE = {
     'text': {'type': 'string', 'minLength': 1, 'maxLength': 4096},
     'context': {'type': 'string', 'maxLength': 1024},
 }
+# Which match of a repeated quote is meant, counting from 1 under its heading, and how many
+# there were. Once that number changes, only a quote that has become unique is found again.
+_PLACE = {name: {'type': 'integer', 'minimum': 1, 'maximum': 10000} for name in ('occurrence', 'occurrences')}
+_ANCHORED = dict(_NOTE, **_PLACE)
 _ID = {'type': 'string', 'minLength': 32, 'maxLength': 32}
 _BOOL = {'type': 'boolean'}
 METHODS = {
-    'comments': document._method('List shared comments. Matching version omits unchanged comments.',
+    'comments': document._method('List shared comments. Matching version omits unchanged comments. '
+                                 'detached is a hint: the host only estimates the displayed text.',
                                  version={'type': 'string', 'maxLength': 128}),
-    'comment': document._method('Share a note on a rendered quote. Use context for its nearest heading.',
-                                ('quote', 'text'), **_NOTE),
+    'comment': document._method('Share a note on a rendered quote. Use context for its nearest heading, '
+                                'and occurrence (from 1) when the quote appears there more than once.',
+                                ('quote', 'text'), **_ANCHORED),
     'reply': document._method('Reply to a shared comment.', ('id', 'text'), id=_ID, text=_NOTE['text']),
     'resolve': document._method('Resolve a shared comment, or reopen with resolved=false.',
                                 ('id',), id=_ID, resolved=_BOOL),
     'publish': document._method('Share a batch of notes together. Exact duplicates are ignored.', ('notes',),
                                 notes={'type': 'array', 'minItems': 1, 'maxItems': 64,
-                                       'items': {'type': 'object', 'properties': _NOTE,
+                                       'items': {'type': 'object', 'properties': _ANCHORED,
                                                  'required': ['quote', 'text'], 'additionalProperties': False}}),
 }
-for method in METHODS.values():
+_BY_ID = ('reply', 'resolve')
+for name, method in METHODS.items():
     method['input_schema']['properties']['revision'] = {
-        'type': 'string', 'maxLength': 128, 'description': 'Reject the request if the preview revision changed.'}
+        'type': 'string', 'maxLength': 128, 'description': 'Ignored: a thread is found by its id.' if name in _BY_ID
+        else 'Reject the request if the preview revision changed.'}
 
-_REPLY = {'type': 'object', 'properties': {'text': _NOTE['text']}, 'required': ['text']}
+# Unix seconds. Comments stored by older versions have none.
+_CREATED = {'type': 'integer', 'minimum': 0, 'maximum': 1 << 53}
+_REPLY = {'type': 'object', 'properties': {'text': _NOTE['text'], 'created': _CREATED}, 'required': ['text']}
 _FIELDS = dict(_NOTE, id=_ID, resolved=_BOOL, replies={'type': 'array', 'maxItems': 64, 'items': _REPLY})
 _STORED = {'type': 'array', 'maxItems': 128,
-           'items': {'type': 'object', 'properties': _FIELDS, 'required': list(_FIELDS)}}
+           'items': {'type': 'object', 'properties': dict(_FIELDS, **_PLACE, created=_CREATED),
+                     'required': list(_FIELDS)}}
+_RETRY = 10  # Seconds in which the same reply again is a repeated request, not a new reply.
 _LIMIT = 220 * 1024  # Leave room for detached flags and the response envelope.
 
 
@@ -54,6 +67,8 @@ def _valid(value, schema):
                 and all(_valid(v, schema['items']) for v in value))
     if kind == 'boolean':
         return isinstance(value, bool)
+    if kind == 'integer':
+        return type(value) is int and schema['minimum'] <= value <= schema['maximum']
     return (isinstance(value, str) and len(value) <= schema['maxLength']
             and len(value.strip()) >= schema.get('minLength', 0)
             and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]', value))
@@ -68,6 +83,7 @@ def _visible(text):
         if level is not None:
             if not level:
                 line = re.sub(r'^ *(?:> *)*(?:(?:[-+*]|\d{1,9}[.)]) +(?:\[[ xX]\] +)?)?', '', line)
+                line = re.sub(r'(?<!\\)((?:\\\\)*)\\$', r'\1', line)  # A hard line break.
             line = document._title(line)
         yield level, line
 
@@ -105,18 +121,33 @@ def _matches(sections, context, quote):
 
 def _anchor(note, sections):
     # Prefer literal selections (especially code); agents may instead quote the Markdown source.
+    # Otherwise keep the exact words: Renux may find what this approximate text can't.
     context = _flat(note.get('context', ''))
-    if context and context not in sections[1]:
-        context = _flat(' '.join(line for _, line in _visible(context))) or context
+    if context not in sections[1]:
+        plain = _flat(' '.join(line for _, line in _visible(context)))
+        if plain and plain in sections[1]:
+            context = plain
     quote = _flat(note['quote'])
     if next(_matches(sections, context, quote), None) is None:
-        quote = _flat(' '.join(line for _, line in _visible(note['quote']))) or quote
-    return dict(quote=quote, context=context, text=note['text'])
+        plain = _flat(' '.join(line for _, line in _visible(note['quote'])))
+        if plain and next(_matches(sections, context, plain), None) is not None:
+            quote = plain
+    anchor = dict(quote=quote, context=context, text=note['text'])
+    at = note.get('occurrence', 1)
+    total = note.get('occurrences')
+    if total is None and 'occurrence' in note:
+        total = sum(1 for _ in islice(_matches(sections, context, quote), _PLACE['occurrences']['maximum']))
+    if at > (total or 1):
+        raise ValueError('The quote does not appear that many times')
+    if (total or 1) > 1:
+        anchor.update(occurrence=at, occurrences=total)
+    return anchor
 
 
 def _detached(comment, sections):
-    hits = _matches(sections, comment['context'], comment['quote'])
-    return next(hits, None) is None or next(hits, None) is not None
+    expected = comment.get('occurrences', 1)
+    hits = sum(1 for _ in islice(_matches(sections, comment['context'], comment['quote']), expected + 1))
+    return hits not in (1, expected)
 
 
 @contextmanager
@@ -131,7 +162,8 @@ def _store(block, write):
     try:
         if not block:
             os.makedirs(base, mode=0o700, exist_ok=True)
-        fd = os.open(base, flags)
+        # The user's own state folder may be a symlink. The folders made here may not.
+        fd = os.open(base, flags if block else flags & ~os.O_NOFOLLOW)
         try:
             for name in (('markdown',) if block else ('renux', 'markdown')):
                 try:
@@ -188,24 +220,42 @@ def _save(fd, name, data):
         raise
 
 
+def _parse(data):
+    try:
+        comments = json.loads(data)
+        if not _valid(comments, _STORED) or len({c['id'] for c in comments}) != len(comments):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise RuntimeError('Invalid Markdown comment file') from None
+    return comments
+
+
 def _update(comments, method, args, sections):
+    now = int(time.time())
     if method in ('comment', 'publish'):
+        room = _STORED['maxItems'] - len(comments)
         for note in [args] if method == 'comment' else args['notes']:
             anchor = _anchor(note, sections)
-            if not any(anchor.items() <= c.items() for c in comments):
-                comments.append(dict(anchor, id=secrets.token_hex(16), resolved=False, replies=[]))
+            if not any(not c['resolved'] and anchor == {k: c[k] for k in _ANCHORED if k in c} for c in comments):
+                comments.append(dict(anchor, id=secrets.token_hex(16), resolved=False, replies=[], created=now))
+        if len(comments) > _STORED['maxItems']:
+            raise ValueError(f'Too many comments. This document has room for {room} more.')
     else:
         comment = next((c for c in comments if c['id'] == args['id']), None)
         if comment is None:
             raise ValueError('Comment not found in this document')
         if method == 'resolve':
             comment['resolved'] = args.get('resolved', True)
-        elif {'text': args['text']} not in comment['replies']:
-            comment['replies'].append({'text': args['text']})
+        elif not any(r['text'] == args['text'] and now - r.get('created', 0) < _RETRY for r in comment['replies']):
+            comment['replies'].append({'text': args['text'], 'created': now})
     data = json.dumps(comments, separators=(',', ':')).encode()
     if len(data) > _LIMIT or not _valid(comments, _STORED):
         raise ValueError('Comment or reply limit exceeded')
     return data
+
+
+def _file(identity):
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest() + '.json'
 
 
 class Threads:
@@ -217,34 +267,36 @@ class Threads:
         if (not isinstance(method, str) or method not in METHODS
                 or not _valid(args, METHODS[method]['input_schema'])):
             raise ValueError('Invalid Markdown comment arguments')
-        if 'revision' in args and args['revision'] != doc['revision']:
+        if method not in _BY_ID and args.get('revision', doc['revision']) != doc['revision']:
             raise ValueError('Markdown preview changed. Read the current document and retry.')
         path = doc['path']
         if (doc['cwd'] != self.cwd or (path is not None and
                 (not os.path.isabs(path) or os.path.commonpath([self.cwd, os.path.abspath(path)]) != self.cwd))):
             raise ValueError('Expected a document in the current project')
-        identity = [self.cwd, path]
-        if path is None:
-            identity.append(doc.get('inline_id'))
-        name = hashlib.sha256(json.dumps(identity).encode()).hexdigest() + '.json'
+        # Everyone who opens a file sees the same threads, whatever directory they started in.
+        # Older versions kept them per directory: take those along.
+        name = _file([self.cwd, path, doc.get('inline_id')] if path is None else [path])
+        old_name = None if path is None else _file([self.cwd, path])
         sections = _sections(doc['markdown']) if method in ('comment', 'publish') else None
         with _store(self.directory if path is None else None, method != 'comments') as fd:
+            # The old file goes only after the new one is written, so this order misses nothing.
+            old = _read(fd, old_name) if old_name else b'[]'
             data = _read(fd, name)
-            revision = name.encode() + doc['revision'].encode()
+            revision = name.encode() + doc['revision'].encode() + old
             version = hashlib.sha256(revision + data).hexdigest()
             if args.get('version') == version:
                 return {'version': version}
-            try:
-                comments = json.loads(data)
-                if not _valid(comments, _STORED) or len({c['id'] for c in comments}) != len(comments):
-                    raise ValueError
-            except (ValueError, RecursionError):
-                raise RuntimeError('Invalid Markdown comment file') from None
+            comments = _parse(data)
+            known = {c['id'] for c in comments}
+            comments = [c for c in _parse(old) if c['id'] not in known] + comments
             if method != 'comments':
                 new = _update(comments, method, args, sections)
                 if new != data:
                     _save(fd, name, new)
-                    version = hashlib.sha256(revision + new).hexdigest()
+                    if old_name:
+                        with suppress(OSError):
+                            os.unlink(old_name, dir_fd=fd)
+                    version = hashlib.sha256(name.encode() + doc['revision'].encode() + b'[]' + new).hexdigest()
         if comments and sections is None:
             sections = _sections(doc['markdown'])
         for comment in comments:

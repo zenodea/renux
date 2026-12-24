@@ -3,6 +3,7 @@
 //! file can be imported too.
 const std = @import("std");
 const glib = @import("glib");
+const gdk = @import("gdk");
 const stream = @import("../rex/stream.zig");
 const Colors = stream.Colors;
 const Rgb = @import("theme.zig").Rgb;
@@ -81,20 +82,54 @@ pub fn loadGhostty(path: []const u8) ?Colors {
     return parseGhostty(contents[0..len]);
 }
 
+/// What a line of a Ghostty theme file sets: one of the colors Renux reads, and its value.
+pub const Line = struct {
+    key: enum { background, foreground, cursor, palette },
+    /// Which color of the palette.
+    index: u8 = 0,
+    value: []const u8,
+
+    /// Null for a comment, an empty line and anything else a theme can set.
+    pub fn of(raw: []const u8) ?Line {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') return null;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return null;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        const value = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (std.mem.eql(u8, key, "background")) return .{ .key = .background, .value = value };
+        if (std.mem.eql(u8, key, "foreground")) return .{ .key = .foreground, .value = value };
+        if (std.mem.eql(u8, key, "cursor-color")) return .{ .key = .cursor, .value = value };
+        if (!std.mem.eql(u8, key, "palette")) return null;
+        const at = std.mem.indexOfScalar(u8, value, '=') orelse return null;
+        const index = std.fmt.parseInt(u8, std.mem.trim(u8, value[0..at], " "), 10) catch return null;
+        return .{ .key = .palette, .index = index, .value = std.mem.trim(u8, value[at + 1 ..], " ") };
+    }
+};
+
+/// A color as Ghostty takes it: `#rrggbb`, `rrggbb` or a name such as black. 0 when it's neither.
+fn colorValue(value: []const u8) u32 {
+    const c = stream.hex(value);
+    if (c != 0) return c;
+    const z = gpa.dupeSentinel(u8, value, 0) catch return 0;
+    defer gpa.free(z);
+    var named: gdk.RGBA = undefined;
+    if (gdk.RGBA.parse(&named, z.ptr) == 0 or named.f_alpha == 0) return 0;
+    return Rgb.fromRgba(&named).pack() | 0xFF000000;
+}
+
 pub fn parseGhostty(text: []const u8) ?Colors {
     var c: Colors = .{ .palette = stream.builtin_palette };
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
-        const key = std.mem.trim(u8, line[0..eq], " ");
-        const value = std.mem.trim(u8, line[eq + 1 ..], " ");
-        if (std.mem.eql(u8, key, "background")) c.bg = stream.hex(value) else if (std.mem.eql(u8, key, "foreground")) c.fg = stream.hex(value) else if (std.mem.eql(u8, key, "cursor-color")) c.cursor = stream.hex(value) else if (std.mem.eql(u8, key, "palette")) {
-            const at = std.mem.indexOfScalar(u8, value, '=') orelse continue;
-            const index = std.fmt.parseInt(u8, std.mem.trim(u8, value[0..at], " "), 10) catch continue;
-            const color = stream.hex(std.mem.trim(u8, value[at + 1 ..], " "));
-            if (color != 0) c.palette.?[index] = color;
+        const line = Line.of(raw) orelse continue;
+        const color = colorValue(line.value);
+        switch (line.key) {
+            .background => c.bg = color,
+            .foreground => c.fg = color,
+            .cursor => c.cursor = color,
+            .palette => if (color != 0) {
+                c.palette.?[line.index] = color;
+            },
         }
     }
     if (c.bg == 0 or c.fg == 0) return null;
@@ -107,6 +142,7 @@ test "ghostty theme files" {
     try std.testing.expectEqual(@as(u32, 0xFFFF0000), c.palette.?[1]);
     try std.testing.expectEqual(@as(u32, 0xFF00FF00), c.cursor);
     try std.testing.expect(parseGhostty("nothing = here") == null);
+    try std.testing.expectEqual(@as(u32, 0xFF000000), parseGhostty("background = black\nforeground = #fff\n").?.bg);
     try std.testing.expect(resolve("Nord") != null);
 }
 

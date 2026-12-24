@@ -52,27 +52,51 @@ fn resizeMath(w: *gtk.Widget) void {
 
 pub fn key(root: *gtk.Widget, k: c_uint, mods: u4) bool {
     if (mods & ~@as(u4, keys.shift) != keys.ctrl) return false;
-    const action: enum { increase, decrease, reset } = switch (k) {
-        '+', '=', gdk.KEY_KP_Add => .increase,
-        '-', gdk.KEY_KP_Subtract => .decrease,
-        '0', gdk.KEY_KP_0 => .reset,
+    by(root, switch (k) {
+        '+', '=', gdk.KEY_KP_Add => 1,
+        '-', gdk.KEY_KP_Subtract => -1,
+        '0', gdk.KEY_KP_0 => 0,
         else => return false,
-    };
-    const old = level(root);
-    const next = switch (action) {
-        .increase => @min(old + 1, levels.names.len - 1),
-        .decrease => old -| 1,
-        .reset => normal,
-    };
+    });
     // Even at a limit, don't let the terminal handle the key.
-    if (old == next) return true;
+    return true;
+}
+
+/// Makes the text one step bigger or smaller, or back to normal with 0.
+pub fn by(root: *gtk.Widget, steps: f64) void {
+    const old = level(root);
+    set(root, if (steps > 0) @min(old + 1, levels.names.len - 1) else if (steps < 0) old -| 1 else normal);
+}
+
+/// The text's size, 1 for normal: what a pane is given back when it is shown again.
+pub fn size(root: *gtk.Widget) f64 {
+    return 0.8 + @as(f64, @floatFromInt(level(root))) * 0.1;
+}
+
+pub fn restore(root: *gtk.Widget, saved: f64) void {
+    set(root, nearest(saved));
+}
+
+fn nearest(saved: f64) usize {
+    return @intFromFloat(@round((std.math.clamp(saved, 0.8, 2) - 0.8) * 10));
+}
+
+fn set(root: *gtk.Widget, next: usize) void {
+    const old = level(root);
+    if (old == next) return;
     if (old != normal) root.removeCssClass(levels.names[old]);
     if (next != normal) {
         installCss(root.getDisplay());
         root.addCssClass(levels.names[next]);
     }
     resizeMath(root);
-    return true;
+}
+
+test "a remembered zoom goes back to the nearest reader size" {
+    for (0..levels.names.len) |i| try std.testing.expectEqual(i, nearest(0.8 + @as(f64, @floatFromInt(i)) * 0.1));
+    try std.testing.expectEqual(normal, nearest(1));
+    try std.testing.expectEqual(0, nearest(0.4));
+    try std.testing.expectEqual(levels.names.len - 1, nearest(4));
 }
 
 test "Markdown zoom consumes keys at the limits and resets to the theme" {

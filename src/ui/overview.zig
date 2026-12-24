@@ -9,6 +9,9 @@
 //! at its final size. The zoom in moves pictures too: text drawn at a
 //! new size every frame has every glyph made again each time, which is slow.
 //!
+//! Every live pane is a connection to its server, so there is a limit to them. The tabs nearest
+//! the ring get them; the others stay pictures until the ring comes to them.
+//!
 //! The zoom runs on a spring, so it settles a touch past the grid and comes back, and a key
 //! pressed part-way turns it around from where it is. The tabs around the one zoomed out of
 //! land after it, the farthest last. The ring slides from tab to tab on a quicker spring of
@@ -69,8 +72,12 @@ const land_from: f64 = 0.88;
 const name_rise: f64 = 6;
 /// How far the ring stands off the tab it is around.
 const ring_gap: f64 = 4;
-/// The most pictures of tabs kept between one opening of the overview and the next.
+/// The most pictures of tabs kept between one opening of the overview and the next, unless
+/// there are more tabs than that.
 const max_thumbs = 24;
+/// The most panes shown live at once, over every tab. Not many more than a server keeps ready
+/// after they leave the screen, so opening the overview again finds most of them connected.
+const max_live_panes = 32;
 /// How much finer than its size in the grid a tab's picture is taken, up to the screen's own
 /// sharpness: the zoom enlarges the tabs beside the one it goes into.
 const picture_detail: f64 = 1.7;
@@ -293,6 +300,7 @@ pub const Overview = struct {
         o.ring_vel = .{ 0, 0 };
         o.ring_moved = false;
         o.markChosen();
+        o.announceChosen();
         if (sharp) |p| {
             if (here) |i| {
                 o.tiles.items[i].sharp = p;
@@ -462,6 +470,11 @@ pub const Overview = struct {
         t.host.server.closeWindow(t.session_id, t.window_id);
     }
 
+    /// The server a new tab would open on.
+    pub fn chosenServer(o: *Overview) ?*@import("../rex/server.zig").Server {
+        return if (o.selected < o.tiles.items.len) o.tiles.items[o.selected].host.server else null;
+    }
+
     /// Opens a new tab in the session of the tab the ring is on, and goes to it once the
     /// server has made it.
     pub fn newTab(o: *Overview, block: @import("../rex/server.zig").Server.SplitBlock) void {
@@ -614,6 +627,7 @@ pub const Overview = struct {
         const home = o.ringHome();
         o.ring_off = .{ o.ring_at[0] - home[0], o.ring_at[1] - home[1] };
         o.markChosen();
+        o.announceChosen();
         o.startTick();
         o.widget().queueAllocate();
     }
@@ -632,6 +646,12 @@ pub const Overview = struct {
             const name = t.label.as(gtk.Widget);
             if (i == o.selected) name.addCssClass("chosen") else name.removeCssClass("chosen");
         }
+    }
+
+    /// Tells a screen reader which tab the ring is on: the grid is drawn, so nothing else does.
+    fn announceChosen(o: *Overview) void {
+        if (o.selected >= o.tiles.items.len) return;
+        o.widget().as(gtk.Accessible).announce(o.tiles.items[o.selected].label.getText(), .medium);
     }
 
     /// Puts the host's icon and name in a tab's chip, again only when either changed.
@@ -1140,6 +1160,7 @@ pub const Overview = struct {
         // zoom out left in its place has done its work.
         var waiting = false;
         for (o.tiles.items) |*t| {
+            if (t.ws == null) continue;
             if (!t.placed or t.live < 1) waiting = true else if (t.sharp) |p| {
                 p.unref();
                 t.sharp = null;
@@ -1148,21 +1169,55 @@ pub const Overview = struct {
         return waiting or busy;
     }
 
-    /// Prepare at most one preview per frame, the focused tab first.
+    /// Prepare at most one preview per frame: the focused tab and the one the ring is on, for
+    /// which others make room, then the nearest to the ring while there is room.
     fn preparePreview(o: *Overview) bool {
-        const order = [_]?usize{ if (o.focus < o.tiles.items.len) o.focus else null, null };
-        for (order) |first| {
-            if (first) |i| {
-                if (o.tiles.items[i].ws == null) {
-                    o.makePreview(&o.tiles.items[i]);
-                    return true;
-                }
-            } else for (o.tiles.items) |*t| if (t.ws == null) {
-                o.makePreview(t);
-                return true;
-            };
+        const tiles = o.tiles.items;
+        for ([_]usize{ o.focus, o.selected }) |i| {
+            if (i >= tiles.len or tiles[i].ws != null) continue;
+            o.makeRoom(panesIn(&tiles[i]));
+            o.makePreview(&tiles[i]);
+            return true;
         }
-        return false;
+        const room = max_live_panes -| o.livePanes();
+        var nearest: ?*Tile = null;
+        for (tiles) |*t| {
+            if (t.ws != null or panesIn(t) > room) continue;
+            if (nearest == null or o.fromRing(t) < o.fromRing(nearest.?)) nearest = t;
+        }
+        o.makePreview(nearest orelse return false);
+        return true;
+    }
+
+    /// Lets the previews farthest from the ring go, each leaving its picture, until there is
+    /// room for `panes` more.
+    fn makeRoom(o: *Overview, panes: usize) void {
+        while (o.livePanes() + panes > max_live_panes) {
+            var farthest: ?*Tile = null;
+            for (o.tiles.items, 0..) |*t, i| {
+                if (t.ws == null or i == o.focus or i == o.selected) continue;
+                if (farthest == null or o.fromRing(t) > o.fromRing(farthest.?)) farthest = t;
+            }
+            const t = farthest orelse return;
+            o.takePicture(t, o.screenScale());
+            freePreview(t);
+        }
+    }
+
+    fn livePanes(o: *Overview) usize {
+        var n: usize = 0;
+        for (o.tiles.items) |*t| if (t.ws != null) {
+            n += panesIn(t);
+        };
+        return n;
+    }
+
+    /// How far a tab is in the grid from the one the ring is on.
+    fn fromRing(o: *Overview, t: *const Tile) f64 {
+        if (o.selected >= o.tiles.items.len) return 0;
+        const ring = center(o.tiles.items[o.selected].rect);
+        const at = center(t.rect);
+        return std.math.hypot(at[0] - ring[0], at[1] - ring[1]);
     }
 
     /// Moves the ring a step toward the tab it is on. False once it is there and still.
@@ -1234,21 +1289,26 @@ pub const Overview = struct {
     fn takePictures(o: *Overview, sharp_too: bool) void {
         const screen = o.screenScale();
         for (o.tiles.items, 0..) |*t, i| {
-            const root = t.root orelse continue;
-            const shot = t.shot orelse continue;
-            if (!t.placed) continue;
-            const small = t.rect[2] / @max(1, o.size[0]);
-            // Larger than the tab is in the grid, so it stays readable as the zoom enlarges it.
-            if (o.shoot(shot, root, @min(screen, @max(0.2, small * screen * picture_detail)))) |picture| {
-                if (t.picture) |old| old.unref();
-                t.picture = picture;
-                o.keep(t, picture);
-            }
-            if (sharp_too and i == o.focus) if (o.shoot(shot, root, screen)) |sharp| {
+            o.takePicture(t, screen);
+            if (!sharp_too or i != o.focus or !t.placed) continue;
+            if (o.shoot(t.shot orelse continue, t.root orelse continue, screen)) |sharp| {
                 if (t.sharp) |old| old.unref();
                 t.sharp = sharp;
-            };
+            }
         }
+    }
+
+    /// Takes a picture of one tab's preview, if it has one that has been drawn.
+    fn takePicture(o: *Overview, t: *Tile, screen: f64) void {
+        const root = t.root orelse return;
+        const shot = t.shot orelse return;
+        if (!t.placed) return;
+        const small = t.rect[2] / @max(1, o.size[0]);
+        // Larger than the tab is in the grid, so it stays readable as the zoom enlarges it.
+        const picture = o.shoot(shot, root, @min(screen, @max(0.2, small * screen * picture_detail))) orelse return;
+        if (t.picture) |old| old.unref();
+        t.picture = picture;
+        o.keep(t, picture);
     }
 
     /// Remembers a tab's picture for the next time the overview opens.
@@ -1261,17 +1321,25 @@ pub const Overview = struct {
             slot.* = picture;
             return;
         }
-        // Pictures of tabs long closed would otherwise pile up: past the limit all go, and
-        // the tabs there are now are kept again as they are next pictured.
-        if (o.thumbs.count() >= max_thumbs) {
+        // Pictures of tabs long closed would otherwise pile up: past the limit all go but those
+        // of the tabs there are now.
+        if (o.thumbs.count() >= @max(max_thumbs, o.tiles.items.len)) {
             var it = o.thumbs.iterator();
             while (it.next()) |e| {
                 e.value_ptr.*.unref();
                 gpa.free(e.key_ptr.*);
             }
             o.thumbs.clearRetainingCapacity();
+            for (o.tiles.items) |*other| if (other != t) if (other.picture) |p| {
+                var other_buf: [320]u8 = undefined;
+                o.file(thumbKey(&other_buf, other.host, other.session_id, other.window_id), p);
+            };
         }
-        const key_copy = gpa.dupe(u8, window_id) catch return;
+        o.file(window_id, picture);
+    }
+
+    fn file(o: *Overview, key_text: []const u8, picture: *gdk.Texture) void {
+        const key_copy = gpa.dupe(u8, key_text) catch return;
         picture.ref();
         o.thumbs.put(gpa, key_copy, picture) catch {
             picture.unref();
@@ -1579,6 +1647,17 @@ fn scaleAbout(sn: *gtk.Snapshot, about: [2]f64, by: f64) void {
 /// host and session are part of it.
 fn thumbKey(buf: []u8, h: *app_mod.Host, session_id: []const u8, window_id: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{x}/{s}/{s}", .{ @intFromPtr(h), session_id, window_id }) catch window_id;
+}
+
+/// How many panes a tab's preview shows.
+fn panesIn(t: *const Tile) usize {
+    const v = t.host.server.sessionView(t.session_id) orelse return 1;
+    const w = v.window(t.window_id) orelse return 1;
+    var n: usize = 0;
+    for (w.layers) |l| {
+        if (!l.minimized) n += l.blocks.len;
+    }
+    return @max(1, n);
 }
 
 /// A widget's own size.

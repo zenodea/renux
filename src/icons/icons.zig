@@ -35,6 +35,8 @@ pub fn button(kind: Kind, tooltip: [:0]const u8, action: ?[:0]const u8) *gtk.But
     const b = gtk.Button.new();
     b.setChild(image(kind, 16));
     b.as(gtk.Widget).setTooltipText(tooltip.ptr);
+    // A screen reader has only the drawing to go by otherwise.
+    b.as(gtk.Accessible).updateProperty(.label, tooltip.ptr, @as(c_int, -1));
     b.as(gtk.Widget).addCssClass("icon-button");
     b.as(gtk.Widget).addCssClass("flat");
     b.as(gtk.Widget).setValign(.center);

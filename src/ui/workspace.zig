@@ -12,6 +12,7 @@ const glib = @import("glib");
 const gio = @import("gio");
 const gobject = @import("gobject");
 const gtk = @import("gtk");
+const adw = @import("adw");
 const graphene = @import("graphene");
 const gdk = @import("gdk");
 const cairo = @import("cairo");
@@ -22,6 +23,7 @@ const TermView = @import("../terminal/termview.zig").TermView;
 const icons = @import("../icons/icons.zig");
 const blockicon = @import("../icons/blockicon.zig");
 const block_picker = @import("block_picker.zig");
+const blocks = @import("../blocks/blocks.zig");
 const draw = @import("../util/draw.zig");
 const programs = @import("../icons/programs.zig");
 const settings = @import("../settings/settings.zig");
@@ -40,7 +42,21 @@ pub var tight = false;
 /// Whether a pane shader is on: each card then draws its border in its own picture, for the
 /// shader to bend with the glass, and its own border and shadow make way.
 pub var shaded = false;
+/// The rules for frames that match their programs, shared by every workspace and preview, and
+/// the text last loaded into them.
+var bg_css: ?*gtk.CssProvider = null;
+var bg_css_text: std.ArrayList(u8) = .empty;
 var every: std.ArrayList(*Workspace) = .empty;
+
+/// The pane on screen showing a block, for work that ends after the pane may have gone.
+pub fn shownView(server: *Server, block_id: []const u8) ?*TermView {
+    for (every.items) |ws| {
+        if (ws.preview_of != null or ws.server != server) continue;
+        const p = ws.paneOf(block_id) orelse continue;
+        if (p.term.widget().getMapped() != 0) return p.term;
+    }
+    return null;
+}
 
 /// A pane shader came or went: every card follows.
 pub fn setShaded(on: bool) void {
@@ -199,9 +215,6 @@ pub const Workspace = struct {
     /// A preview takes no keyboard, tells the server no sizes, and leaves alone the terminals
     /// of panes the window still shows.
     preview_of: ?*Workspace = null,
-    /// The colors of frames that match their programs, and the text last loaded into it.
-    bg_css: ?*gtk.CssProvider = null,
-    bg_css_text: std.ArrayList(u8) = .empty,
     root: *gtk.Widget,
     /// While a tiled pane is carried: a small card under the pointer, and where it would land.
     ghost: *gtk.Widget,
@@ -374,6 +387,9 @@ pub const Workspace = struct {
         if (window == null) ws.presentEmpty("No windows in this session", "New Window", "app.new-window");
         ws.empty.setVisible(@intFromBool(window == null));
         const w = window orelse return ws.clear();
+        // The dividers are made again; one being dragged is found among them by its two sides.
+        const held: ?Divider = if (ws.resizing) |r| (if (r < ws.dividers.items.len) ws.dividers.orderedRemove(r) else null) else null;
+        defer if (held) |d| freeDivider(d);
         ws.clearDividers();
         if (ws.window_id) |old| {
             if (!std.mem.eql(u8, old, w.id)) ws.snap = true;
@@ -390,8 +406,10 @@ pub const Workspace = struct {
         if (w.focused_block_id) |f| replace(&ws.focused, f);
 
         for (ws.panes.items) |*p| p.seen = false;
-        // A drag in progress follows its pane by block, since the list can change under it.
+        // A drag in progress follows its pane, and the one it would land on, by block, since the
+        // list can change under it.
         const dragged: ?[*]const u8 = if (ws.moving) |m| (if (m < ws.panes.items.len) ws.panes.items[m].block_id.ptr else null) else null;
+        const aimed: ?[*]const u8 = if (ws.zone_pane) |z| (if (z < ws.panes.items.len) ws.panes.items[z].block_id.ptr else null) else null;
         if (w.zoomed_block_id) |z| {
             ws.place(session_id, z, "", .{}, null);
         } else if (w.tiled()) |layer| {
@@ -408,17 +426,14 @@ pub const Workspace = struct {
         while (i < ws.panes.items.len) {
             if (!ws.panes.items[i].seen) {
                 const p = ws.panes.orderedRemove(i);
-                if (ws.picker) |pick| if (pick.anchor.ptr == p.block_id.ptr) ws.dropPicker();
+                if (ws.picker) |pick| if (pick.anchor.ptr == p.block_id.ptr) ws.dismissPicker();
                 if (ws.snap) ws.drop(p) else ws.leave(p);
             } else i += 1;
         }
         // Another window's cards must not fade out over this one.
         if (ws.snap) ws.flushLeaving();
         if (ws.moving != null) {
-            ws.moving = null;
-            if (dragged) |d| for (ws.panes.items, 0..) |p, k| if (p.block_id.ptr == d) {
-                ws.moving = k;
-            };
+            ws.moving = ws.indexOfOwned(dragged);
             if (ws.moving == null) {
                 // The pane under the pointer is gone, and its carried card with it.
                 ws.float_resizing = false;
@@ -428,12 +443,28 @@ pub const Workspace = struct {
                 ws.showCarry();
             }
         }
-        if (ws.zone_pane) |z| if (z >= ws.panes.items.len) {
-            ws.zone_pane = null;
-            ws.zone = .none;
-        };
+        if (ws.zone_pane != null) {
+            ws.zone_pane = ws.indexOfOwned(aimed);
+            // Gone, or no longer a tile: the pane drops nowhere until the pointer moves again.
+            if (ws.zone_pane == null or ws.panes.items[ws.zone_pane.?].floating) {
+                ws.zone_pane = null;
+                ws.zone = .none;
+                ws.showCarry();
+            }
+        }
         ws.restack(w);
-        if (ws.resizing != null) ws.followDivider();
+        if (ws.resizing != null) {
+            ws.resizing = if (held) |d| ws.dividerLike(d) else null;
+            if (ws.resizing) |r| {
+                ws.line_at = r;
+                for (ws.panes.items) |*p| p.drag_start = p.rect;
+                ws.followDivider();
+            } else {
+                // The split is gone, or another window is shown: the drag is over.
+                ws.showLine(null);
+                ws.root.setCursorFromName(null);
+            }
+        }
         ws.joinLayers();
         if (requested_split and ws.picker == null) {
             if (ws.paneOf(ws.focused orelse "")) |p| {
@@ -560,11 +591,6 @@ pub const Workspace = struct {
             ws.root.removeTickCallback(ws.tick);
             ticking -|= 1;
         }
-        if (ws.bg_css) |pr| {
-            if (gdk.Display.getDefault()) |d| gtk.StyleContext.removeProviderForDisplay(d, pr.as(gtk.StyleProvider));
-            pr.unref();
-        }
-        ws.bg_css_text.deinit(gpa);
         // The layout and the gestures on `root` find the workspace through this.
         gobject.Object.setData(ws.root.as(gobject.Object), "renux-workspace", null);
         ws.empty.unparent();
@@ -592,12 +618,29 @@ pub const Workspace = struct {
     }
 
     fn clearDividers(ws: *Workspace) void {
-        if (ws.resizing != null) return; // keep them while one is being dragged
-        for (ws.dividers.items) |d| {
-            gpa.free(d.before_id);
-            gpa.free(d.after_id);
-        }
+        for (ws.dividers.items) |d| freeDivider(d);
         ws.dividers.clearRetainingCapacity();
+    }
+
+    fn freeDivider(d: Divider) void {
+        gpa.free(d.before_id);
+        gpa.free(d.after_id);
+    }
+
+    fn addDivider(ws: *Workspace, s: anytype) !void {
+        const before = try gpa.dupe(u8, firstLeaf(s.before));
+        errdefer gpa.free(before);
+        const after = try gpa.dupe(u8, firstLeaf(s.after));
+        errdefer gpa.free(after);
+        try ws.dividers.append(gpa, .{ .horizontal = s.horizontal, .rect = s.rect, .ratio = s.ratio, .before_id = before, .after_id = after });
+    }
+
+    /// The divider between the same two sides as one from before the layout changed.
+    fn dividerLike(ws: *Workspace, old: Divider) ?usize {
+        for (ws.dividers.items, 0..) |d, i| {
+            if (d.horizontal == old.horizontal and std.mem.eql(u8, d.before_id, old.before_id) and std.mem.eql(u8, d.after_id, old.after_id)) return i;
+        }
+        return null;
     }
 
     fn clearTray(ws: *Workspace) void {
@@ -636,7 +679,7 @@ pub const Workspace = struct {
         };
         ws.clearTray();
         if (w.zoomed_block_id == null) for (w.layers) |layer| {
-            if (layer.floating and layer.minimized and layer.blocks.len > 0) ws.addToTray(layer.id, layer.blocks[0].id);
+            if (layer.floating and layer.minimized and layer.blocks.len > 0) ws.addToTray(layer.id, layer.blocks[0].id) catch {};
         };
         for (ws.minimized.items) |*m| {
             const layer = std.hash.Wyhash.hash(0, m.layer_id);
@@ -1031,9 +1074,7 @@ pub const Workspace = struct {
 
     /// Lets a card fade out where it was before it goes.
     fn leave(ws: *Workspace, p: Pane) void {
-        if (p.term.browser) |b| b.retire();
-        if (p.term.editor) |e| e.retire();
-        if (p.term.document) |doc| doc.retire();
+        if (blocks.View.of(p.term)) |b| b.retire();
         p.frame.setCanTarget(0);
         defer gpa.free(p.layer_id);
         // The terminal stays until the card has faded, so it fades with its text.
@@ -1086,9 +1127,7 @@ pub const Workspace = struct {
     }
 
     fn drop(ws: *Workspace, p: Pane) void {
-        if (p.term.browser) |b| b.retire();
-        if (p.term.editor) |e| e.retire();
-        if (p.term.document) |doc| doc.retire();
+        if (blocks.View.of(p.term)) |b| b.retire();
         p.frame.unparent();
         if (!ws.stillShown(p.block_id)) ws.server.parkTerminal(p.block_id);
         gpa.free(p.block_id);
@@ -1101,13 +1140,7 @@ pub const Workspace = struct {
             // Leaf rectangles are already in window fractions, floating layers included.
             .leaf => |l| ws.place(session_id, l.block_id, layer_id, l.rect, bounds),
             .split => |s| {
-                if (bounds == null and ws.resizing == null) ws.dividers.append(gpa, .{
-                    .horizontal = s.horizontal,
-                    .rect = s.rect,
-                    .ratio = s.ratio,
-                    .before_id = gpa.dupe(u8, firstLeaf(s.before)) catch return,
-                    .after_id = gpa.dupe(u8, firstLeaf(s.after)) catch return,
-                }) catch {};
+                if (bounds == null) ws.addDivider(s) catch {};
                 ws.placeNode(session_id, s.before, layer_id, bounds);
                 ws.placeNode(session_id, s.after, layer_id, bounds);
             },
@@ -1135,13 +1168,25 @@ pub const Workspace = struct {
             }
             return;
         };
-        const tv = TermView.create(ws.server, session_id, block_id) catch return;
+        ws.addPane(session_id, block_id, layer_id, rect, bounds) catch {};
+    }
+
+    /// Makes the card for a pane that has none. All that can fail comes before the widgets.
+    fn addPane(ws: *Workspace, session_id: []const u8, block_id: []const u8, layer_id: []const u8, rect: view.Rect, bounds: ?view.Rect) !void {
+        const floating = bounds != null;
+        try ws.panes.ensureUnusedCapacity(gpa, 1);
+        const target = try gpa.dupeSentinel(u8, block_id, 0);
+        defer gpa.free(target);
+        const owned = try gpa.dupe(u8, block_id);
+        errdefer gpa.free(owned);
+        const own_layer = try gpa.dupe(u8, layer_id);
+        errdefer gpa.free(own_layer);
+        const tv = try TermView.create(ws.server, session_id, block_id);
         // A preview is drawn small; its size is no size for the program to hear about.
         if (ws.preview_of != null) tv.freeze();
         tv.floating = floating;
         tv.on_bg = .{ .ctx = ws, .f = programBg };
         tv.on_focus = .{ .ctx = ws, .f = clicked };
-        const owned = gpa.dupe(u8, block_id) catch return;
 
         // The title row: the program's logo and title, then this pane's buttons.
         const row = gtk.Box.new(.horizontal, 2);
@@ -1160,8 +1205,6 @@ pub const Workspace = struct {
         tools.as(gtk.Widget).addCssClass("pane-tools");
         var float_button: ?*gtk.Widget = null;
         var minimize_button: ?*gtk.Widget = null;
-        const target = gpa.dupeSentinel(u8, block_id, 0) catch return;
-        defer gpa.free(target);
         inline for (.{
             .{ icons.Kind.split_right, "Split right", "app.pane-split-right" },
             .{ icons.Kind.split_down, "Split down", "app.pane-split-down" },
@@ -1208,7 +1251,7 @@ pub const Workspace = struct {
         // The pane's own find bar floats over its terminal's top right corner.
         const body = gtk.Overlay.new();
         body.setChild(tv.widget());
-        if (ws.preview_of == null) @import("../blocks/blocks.zig").attach(body, tv);
+        if (ws.preview_of == null) blocks.attach(body, tv);
         // A terminal search would target the hidden screen, and even the
         // closed revealer would intercept clicks on the document's path.
         const find = if (tv.document == null and tv.browser == null) @import("findbar.zig").FindBar.create(tv) else null;
@@ -1272,9 +1315,9 @@ pub const Workspace = struct {
         if (shaded) frame.addCssClass("shaded");
         frame.setOpacity(0);
         frame.setParent(ws.root);
-        ws.panes.append(gpa, .{
+        ws.panes.appendAssumeCapacity(.{
             .block_id = owned,
-            .layer_id = gpa.dupe(u8, layer_id) catch return,
+            .layer_id = own_layer,
             .frame = frame,
             .tile = tile,
             .term = tv,
@@ -1287,10 +1330,14 @@ pub const Workspace = struct {
             .floating = floating,
             .bounds = bounds orelse .{},
             .seen = true,
-        }) catch {};
+        });
     }
 
-    fn addToTray(ws: *Workspace, layer_id: []const u8, block_id: []const u8) void {
+    fn addToTray(ws: *Workspace, layer_id: []const u8, block_id: []const u8) !void {
+        try ws.minimized.ensureUnusedCapacity(gpa, 1);
+        const own_layer = try gpa.dupe(u8, layer_id);
+        errdefer gpa.free(own_layer);
+        const own_block = try gpa.dupe(u8, block_id);
         const button = gtk.Button.new();
         const line = gtk.Box.new(.horizontal, 6);
         line.append(blockicon.create(ws.server, block_id, 14));
@@ -1319,20 +1366,20 @@ pub const Workspace = struct {
         button.as(gtk.Widget).setParent(ws.root);
         // It goes back where it was put the last time, if it was put anywhere.
         const dock: Dock = (ws.preview_of orelse ws).docks.get(layer_id) orelse .{ .edge = .bottom, .rank = unranked, .along = 0 };
-        ws.minimized.append(gpa, .{
-            .layer_id = gpa.dupe(u8, layer_id) catch return,
-            .block_id = gpa.dupe(u8, block_id) catch return,
+        ws.minimized.appendAssumeCapacity(.{
+            .layer_id = own_layer,
+            .block_id = own_block,
             .button = button.as(gtk.Widget),
             .label = label,
             .edge = dock.edge,
             .rank = dock.rank,
             .along = dock.along,
-        }) catch {};
+        });
     }
 
     fn clicked(ctx: *anyopaque, block_id: []const u8) void {
         const ws: *Workspace = @ptrCast(@alignCast(ctx));
-        ws.dropPicker();
+        ws.dismissPicker();
         ws.server.clearAttention(block_id);
         replace(&ws.focused, block_id);
         ws.markFocus();
@@ -1348,8 +1395,7 @@ pub const Workspace = struct {
             if (on) p.frame.addCssClass("focused") else p.frame.removeCssClass("focused");
             if (p.term.active_pane != on) {
                 p.term.active_pane = on;
-                if (p.term.document) |doc| doc.syncCaret();
-                if (p.term.editor) |e| e.focusChanged(on);
+                if (blocks.View.of(p.term)) |b| b.focusChanged(on);
                 p.term.widget().queueDraw();
             }
         }
@@ -1476,8 +1522,8 @@ pub const Workspace = struct {
     /// Reserve space locally. Rex gets one creation request only after a choice.
     pub fn pickSplit(ws: *Workspace, horizontal: bool, before: bool) void {
         const p = ws.paneOf(ws.focused orelse return) orelse return;
-        ws.dropPicker();
-        const widget = block_picker.create(ws, chosen);
+        ws.dismissPicker();
+        const widget = block_picker.create(ws, chosen, ws.server);
         ws.picker = .{ .widget = widget, .anchor = p.block_id, .horizontal = horizontal, .before = before };
         widget.setParent(ws.root);
         ws.markFocus();
@@ -1497,15 +1543,30 @@ pub const Workspace = struct {
         ws.root.queueAllocate();
     }
 
+    /// The person turned away from the picker, so a split already chosen in it must not appear.
+    fn dismissPicker(ws: *Workspace) void {
+        const pick = ws.picker orelse return;
+        if (pick.pending) |id| dismissed.append(gpa, id) catch {};
+        ws.dropPicker();
+    }
+
     pub fn cancelPicker(ws: *Workspace) bool {
         if (ws.picker == null) return false;
-        ws.dropPicker();
+        ws.dismissPicker();
         ws.markFocus();
         ws.grabFocus();
         return true;
     }
 
     var next_request: usize = 0;
+    /// Splits chosen in pickers dismissed before Rex answered.
+    var dismissed: std.ArrayList(usize) = .empty;
+
+    fn wasDismissed(id: usize) bool {
+        const i = std.mem.indexOfScalar(usize, dismissed.items, id) orelse return false;
+        _ = dismissed.swapRemove(i);
+        return true;
+    }
 
     fn chosen(ctx: *anyopaque, block: ?Server.SplitBlock) void {
         const ws: *Workspace = @ptrCast(@alignCast(ctx));
@@ -1518,11 +1579,12 @@ pub const Workspace = struct {
         const sid = ws.session_id orelse return;
         next_request +%= 1;
         pick.pending = next_request;
-        ws.server.newBlockSplit(sid, pick.anchor, pick.horizontal, pick.before, block.?, .{ .id = next_request, .failed = splitFailed });
+        ws.server.newBlockSplit(sid, pick.anchor, pick.horizontal, pick.before, block.?, .{ .id = next_request, .failed = splitFailed, .cancelled = wasDismissed });
     }
 
     // The workspace may have closed or started another split before Rex replies.
     fn splitFailed(id: usize) void {
+        if (wasDismissed(id)) return;
         for (every.items) |ws| if (ws.picker) |*pick| {
             if (pick.pending == id) pick.pending = null;
         };
@@ -1934,12 +1996,33 @@ pub const Workspace = struct {
     fn pointerEntered(ctl: *gtk.EventControllerMotion, _: f64, _: f64, ws: *Workspace) callconv(.c) void {
         if (!settings.current.focus_follows_mouse) return;
         if (ws.moving != null or ws.resizing != null) return;
+        // Only a click calls off a split that is being made, not the pointer passing by.
+        if (ws.picker) |pick| if (pick.pending != null) return;
         const w = ctl.as(gtk.EventController).getWidget() orelse return;
         const i = ws.paneOfWidget(w) orelse return;
         const p = ws.panes.items[i];
         if (ws.focused) |f| if (std.mem.eql(u8, f, p.block_id)) return;
+        if (!ws.keyboardFree()) return;
         ws.focus(p.block_id);
         _ = p.term.focusTarget().grabFocus();
+    }
+
+    /// Whether pointing at a pane may bring the keyboard there: a text field, menu or dialog
+    /// that has the keyboard keeps it, as in `syncKeyboard`.
+    fn keyboardFree(ws: *Workspace) bool {
+        if (ws.picker != null) return false;
+        const root = ws.root.getRoot() orelse return false;
+        const holder = root.getFocus() orelse return true;
+        inline for (.{ gtk.Popover, adw.Dialog, gtk.TextView }) |T| {
+            if (holder.getAncestor(T.getGObjectType()) != null) return false;
+        }
+        if (holder.getAncestor(gtk.Text.getGObjectType()) == null) return true;
+        // A new browser pane puts the keyboard in its empty address field, which has nothing
+        // to lose. Without this the pointer could never leave such a pane.
+        for (ws.panes.items) |p| if (p.term.browser) |b| {
+            if (holder.isAncestor(b.address.as(gtk.Widget)) != 0) return b.address.as(gtk.Editable).getText()[0] == 0;
+        };
+        return false;
     }
 
     /// A program changed its background; with frames matching programs, the card follows it.
@@ -1970,37 +2053,40 @@ pub const Workspace = struct {
     }
 
     /// Gives each card the style class of its program's background, named after the color, and
-    /// loads the rules for the colors in use. Nothing is touched when nothing changed.
+    /// loads the rules for the colors in use anywhere. Nothing is touched when nothing changed.
     pub fn refreshProgramBgs(ws: *Workspace) void {
+        for (ws.panes.items) |*p| {
+            const want = wantedBg(p);
+            if (std.meta.eql(p.bg_applied, want)) continue;
+            var buf: [16]u8 = undefined;
+            if (p.bg_applied) |old| p.frame.removeCssClass(bgClass(&buf, old).ptr);
+            if (want) |c| p.frame.addCssClass(bgClass(&buf, c).ptr);
+            p.bg_applied = want;
+        }
+        // One rule per color, however many panes share it, in an order of their own.
+        var colors: std.ArrayList(u32) = .empty;
+        defer colors.deinit(gpa);
+        for (every.items) |other| for (other.panes.items) |p| {
+            const c = p.bg_applied orelse continue;
+            if (std.mem.indexOfScalar(u32, colors.items, c) == null) colors.append(gpa, c) catch {};
+        };
+        std.mem.sort(u32, colors.items, {}, std.sort.asc(u32));
         var css: std.ArrayList(u8) = .empty;
         defer css.deinit(gpa);
-        for (ws.panes.items, 0..) |*p, i| {
-            const want = wantedBg(p);
-            if (!std.meta.eql(p.bg_applied, want)) {
-                var old_buf: [16]u8 = undefined;
-                if (p.bg_applied) |old| p.frame.removeCssClass(bgClass(&old_buf, old).ptr);
-                if (want) |c| p.frame.addCssClass(bgClass(&old_buf, c).ptr);
-                p.bg_applied = want;
-            }
-            const c = want orelse continue;
-            // One rule per color, however many panes share it.
-            const listed = for (ws.panes.items[0..i]) |q| {
-                if (q.bg_applied) |qc| if (qc == c) break true;
-            } else false;
-            if (listed) continue;
+        for (colors.items) |c| {
             var name_buf: [16]u8 = undefined;
             const name = bgClass(&name_buf, c);
             css.print(gpa, ".pane-card.{s}, .pane-card.{s} .pane-title {{ background-color: #{x:0>6}; }}\n", .{ name, name, c }) catch {};
         }
-        if (std.mem.eql(u8, css.items, ws.bg_css_text.items)) return;
-        ws.bg_css_text.clearRetainingCapacity();
-        ws.bg_css_text.appendSlice(gpa, css.items) catch {};
+        if (std.mem.eql(u8, css.items, bg_css_text.items)) return;
+        bg_css_text.clearRetainingCapacity();
+        bg_css_text.appendSlice(gpa, css.items) catch {};
         css.append(gpa, 0) catch return;
-        const provider = ws.bg_css orelse blk: {
+        const provider = bg_css orelse blk: {
             const display = gdk.Display.getDefault() orelse return;
             const pr = gtk.CssProvider.new();
             gtk.StyleContext.addProviderForDisplay(display, pr.as(gtk.StyleProvider), gtk.STYLE_PROVIDER_PRIORITY_USER + 2);
-            ws.bg_css = pr;
+            bg_css = pr;
             break :blk pr;
         };
         provider.loadFromString(@ptrCast(css.items.ptr));
@@ -2008,6 +2094,13 @@ pub const Workspace = struct {
 
     fn bgClass(buf: *[16]u8, color: u32) [:0]const u8 {
         return std.fmt.bufPrintSentinel(buf, "pbg-{x:0>6}", .{color & 0xffffff}, 0) catch "pbg";
+    }
+
+    /// Where the pane holding this very block ID is in the list now, if it is still there.
+    fn indexOfOwned(ws: *Workspace, id: ?[*]const u8) ?usize {
+        const ptr = id orelse return null;
+        for (ws.panes.items, 0..) |p, i| if (p.block_id.ptr == ptr) return i;
+        return null;
     }
 
     fn paneOfWidget(ws: *Workspace, w: *gtk.Widget) ?usize {
@@ -2151,7 +2244,7 @@ pub const Workspace = struct {
         const p = ws.panes.items[i];
         if (p.floating) return ws.server.resizeLayer(sid, p.layer_id, p.bounds);
         const t = ws.zone_pane orelse return;
-        if (t >= ws.panes.items.len) return;
+        if (t >= ws.panes.items.len or t == i) return;
         switch (ws.zone) {
             .none => {},
             .swap => ws.server.swapBlocks(sid, p.block_id, ws.panes.items[t].block_id),

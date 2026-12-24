@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Exercise Markdown comment methods without a live Rex server or user state."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
+if sys.version_info < (3, 11):
+    sys.exit('This suite needs Python 3.11 or newer.')
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/rex_blocks'))
 from markdown import document, threads
 
 
 class CommentTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()  # /var is a symlink on macOS.
         self.enterContext(patch.dict(os.environ, HOME=str(root), XDG_STATE_HOME=str(root / 'state')))
         self.state = root / 'state/renux/markdown'
         self.project = root / 'project'
@@ -38,15 +42,18 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(list(self.state.iterdir()), [])
         result = self.call('comment', **self.note, revision='one')
         cid = result['comments'][0]['id']
-        self.assertEqual(result['comments'], [dict(self.note, id=cid, detached=False, resolved=False, replies=[])])
+        self.assertEqual(result['comments'], [dict(self.note, id=cid, detached=False, resolved=False, replies=[],
+                                                   created=result['comments'][0]['created'])])
         self.assertEqual(self.call(version=result['version']), {'version': result['version']})
         self.assertEqual(self.call('comment', **self.note), result)
         self.assertEqual(self.call('publish', notes=[self.note, self.note]), result)
         self.api = threads.Threads(self.other, self.project)
         self.assertEqual(self.call(), result)
-        for _ in range(2):
-            reply = self.call('reply', id=cid, text='Added.')
-            self.assertEqual(reply['comments'][0]['replies'], [{'text': 'Added.'}])
+        now = int(time.time())
+        for later, count in ((0, 1), (1, 1), (60, 2)):
+            with patch('time.time', return_value=now + later):
+                reply = self.call('reply', id=cid, text='Added.')
+            self.assertEqual([r['text'] for r in reply['comments'][0]['replies']], ['Added.'] * count)
         self.assertEqual(self.call(version=result['version']), reply)
         self.assertTrue(self.call('resolve', id=cid)['comments'][0]['resolved'])
         self.assertEqual(self.call('resolve', id=cid, resolved=False), reply)
@@ -61,7 +68,8 @@ class CommentTests(unittest.TestCase):
         result = self.call('comment', **self.note)
         cid = result['comments'][0]['id']
         outer = threads.Threads(self.other, self.project.parent)
-        self.assertEqual(outer.call('comments', {}, dict(self.doc, cwd=str(self.project.parent)))['comments'], [])
+        self.assertEqual(outer.call('comments', {}, dict(self.doc, cwd=str(self.project.parent)))['comments'],
+                         result['comments'])
         for path in (str(self.project / 'other.md'), None):
             self.doc['path'] = path
             self.assertEqual(self.call()['comments'], [])
@@ -162,10 +170,10 @@ class CommentTests(unittest.TestCase):
     def test_stale_invalid_and_oversized_writes_are_atomic(self):
         result = self.call('comment', **self.note)
         cid = result['comments'][0]['id']
-        for method, args in [('comment', self.note), ('publish', {'notes': [self.note]}), ('comments', {}),
-                             ('reply', dict(id=cid, text='reply')), ('resolve', dict(id=cid))]:
+        for method, args in [('comment', self.note), ('publish', {'notes': [self.note]}), ('comments', {})]:
             with self.assertRaises(ValueError):
                 self.call(method, **args, revision='old')
+        self.assertEqual(self.call('resolve', id=cid, resolved=False, revision='old'), result)
         for method, args in [('unknown', {}), ('comments', {'path': 'other.md'}), ('comment', None),
                              ('comment', dict(self.note, quote=' ')), ('comment', dict(self.note, text='\udfff')),
                              ('comment', dict(self.note, text='\x1b[2J')), ('reply', dict(id=cid, text='x' * 4097)),
@@ -185,7 +193,46 @@ class CommentTests(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(reply, list(range(8)) * 2))
-        self.assertCountEqual(self.call()['comments'][0]['replies'], [{'text': str(i)} for i in range(8)])
+        self.assertCountEqual([r['text'] for r in self.call()['comments'][0]['replies']], map(str, range(8)))
+
+    def test_repeated_quotes_keep_their_place(self):
+        self.doc['markdown'] = '# A\nTODO one\n# B\nx\n# A\nTODO two\n'
+        note = dict(quote='TODO', context='A', text='Which?')
+        self.assertTrue(self.call('comment', **note)['comments'][0]['detached'])
+        result = self.call('publish', notes=[dict(note, occurrence=2), dict(note, occurrence=1, occurrences=2)])
+        self.assertEqual([(c.get('occurrence'), c.get('occurrences'), c['detached']) for c in result['comments']],
+                         [(None, None, True), (2, 2, False), (1, 2, False)])
+        with self.assertRaises(ValueError):
+            self.call('comment', **note, occurrence=3)
+        self.doc.update(revision='two', markdown='# A\nTODO one, TODO, TODO')
+        self.assertTrue(all(c['detached'] for c in self.call()['comments']))
+        self.doc.update(revision='three', markdown='# A\nTODO one')
+        self.assertFalse(any(c['detached'] for c in self.call()['comments']))
+
+    def test_displayed_text_of_links_code_and_breaks(self):
+        self.doc['markdown'] = ('# Get [it][Site]\nSee [the docs][site] now.\nVisit <https://example.com> today\n\n'
+                                'A **bold `code` here** end\\\nnext\n\n> ## Quoted\n> ```\n> # code\n> ```\n\n'
+                                '- ## Item\n\n[site]: https://example.com\n')
+        self.assertEqual([(h['heading'], h['line']) for h in document._headings(self.doc['markdown'])],
+                         [('Get it', 1), ('Quoted', 8), ('Item', 13)])
+        notes = [dict(quote=q, context='Get it', text='Note') for q in (
+            'See the docs now.', 'Visit https://example.com today', 'A bold code here end next')]
+        self.assertFalse(any(c['detached'] for c in self.call('publish', notes=notes)['comments']))
+
+    def test_threads_of_older_versions_and_a_symlinked_state_folder(self):
+        root = self.project.parent
+        (root / 'dotfiles').mkdir()
+        (root / 'state').symlink_to(root / 'dotfiles')
+        result = self.call('comment', **self.note)
+        [saved] = self.state.iterdir()
+        old = dict(self.note, id='0' * 32, resolved=False, replies=[{'text': 'Old'}])
+        legacy = self.state / threads._file([str(self.project), str(self.file)])
+        legacy.write_text(json.dumps([old]))
+        legacy.chmod(0o600)
+        self.assertEqual(self.call()['comments'], [dict(old, detached=False), *result['comments']])
+        self.call('reply', id='0' * 32, text='New')
+        self.assertEqual(list(self.state.iterdir()), [saved])
+        self.assertEqual([len(c['replies']) for c in self.call()['comments']], [2, 0])
 
     def test_failed_replace_and_unsafe_state(self):
         result = self.call('comment', **self.note)

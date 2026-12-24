@@ -125,11 +125,7 @@ const Preview = struct {
         const bytes = p.data.?;
         const raw = bytes.getData(null) orelse "";
         const data = raw[0..bytes.getSize()];
-        if (imageSize(data)) |size| {
-            if (size[0] > 0 and size[1] > 0 and size[0] <= 16384 and size[1] <= 16384 and @as(u64, size[0]) * size[1] <= 32 * 1024 * 1024) {
-                p.texture = gdk.Texture.newFromBytes(bytes, null);
-            }
-        }
+        if (canShow(data)) p.texture = gdk.Texture.newFromBytes(bytes, null);
         task.returnBoolean(1);
     }
     fn prepared(_: ?*gobject.Object, result: *gio.AsyncResult, ctx: ?*anyopaque) callconv(.c) void {
@@ -156,11 +152,12 @@ const Preview = struct {
             text.setEditable(0);
             text.setCursorVisible(0);
             text.setMonospace(1);
-            const own = gpa.dupeSentinel(u8, data, 0) catch return;
-            defer gpa.free(own);
-            text.getBuffer().setText(own.ptr, @intCast(data.len));
+            // A text buffer takes only valid UTF-8: other bytes show as a mark.
+            const own = glib.utf8MakeValid(@ptrCast(data.ptr), @intCast(@min(data.len, max_text)));
+            defer glib.free(own);
+            text.getBuffer().setText(own, -1);
             p.scroller.setChild(text.as(gtk.Widget));
-            p.status.setText("Read-only text");
+            p.status.setText(if (data.len > max_text) "Read-only text: the first 1 MiB of this file" else "Read-only text");
         } else p.status.setText("No inline preview for this type or size. Use Open With…");
     }
     fn zoomImage(_: *gtk.Button, p: *Preview) callconv(.c) void {
@@ -221,10 +218,81 @@ const Preview = struct {
     }
 };
 
+/// How much of a text the dialog shows.
+const max_text = 1024 * 1024;
+
+/// Whether a file reads as text, by its first part. Logs have color codes, old sources have form
+/// feeds, and one byte that isn't UTF-8 makes no file unreadable, so only bytes that text never
+/// has decide against it.
 pub fn isText(data: []const u8) bool {
-    if (data.len > 1024 * 1024 or !std.unicode.utf8ValidateSlice(data)) return false;
-    for (data) |c| if (c < 32 and c != '\n' and c != '\r' and c != '\t') return false;
+    // Its first lines can be plain text, but it isn't one to read or edit.
+    if (std.mem.startsWith(u8, data, "%PDF-")) return false;
+    for (data[0..@min(data.len, 64 * 1024)]) |c| switch (c) {
+        // Bell to carriage return, and escape.
+        7...13, 27 => {},
+        0...6, 14...26, 28...31 => return false,
+        else => {},
+    };
     return true;
+}
+
+/// The extension a picture's content asks for, whatever its name says. Null for no picture.
+pub fn imageExt(data: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, data, "\x89PNG\r\n\x1a\n")) return "png";
+    if (std.mem.startsWith(u8, data, "GIF87a") or std.mem.startsWith(u8, data, "GIF89a")) return "gif";
+    if (std.mem.startsWith(u8, data, "\xff\xd8\xff")) return "jpg";
+    if (std.mem.startsWith(u8, data, "II*\x00") or std.mem.startsWith(u8, data, "MM\x00*")) return "tiff";
+    if (data.len >= 12 and std.mem.startsWith(u8, data, "RIFF") and std.mem.eql(u8, data[8..12], "WEBP")) return "webp";
+    if (data.len >= 12 and std.mem.eql(u8, data[4..8], "ftyp")) {
+        for ([_][]const u8{ "avif", "avis" }) |brand| if (std.mem.eql(u8, data[8..12], brand)) return "avif";
+        for ([_][]const u8{ "heic", "heix", "heim", "heis", "mif1" }) |brand| if (std.mem.eql(u8, data[8..12], brand)) return "heic";
+    }
+    if (bmpSize(data) != null) return "bmp";
+    if (icoSize(data) != null) return "ico";
+    return null;
+}
+
+/// Whether a picture is of a kind and size to decode here, told by its header alone. The desktop's
+/// own viewers can show more.
+pub fn canShow(data: []const u8) bool {
+    const size = imageSize(data) orelse @import("../blocks/markdown/media.zig").webpSize(data) orelse bmpSize(data) orelse icoSize(data) orelse return false;
+    return size[0] > 0 and size[1] > 0 and size[0] <= 16384 and size[1] <= 16384 and @as(u64, size[0]) * size[1] <= 32 * 1024 * 1024;
+}
+
+fn bmpSize(data: []const u8) ?[2]u32 {
+    if (data.len < 26 or !std.mem.startsWith(u8, data, "BM")) return null;
+    return dibSize(data[14..]);
+}
+
+/// The size in a bitmap's header, as a BMP file and the pictures in an icon have it.
+fn dibSize(data: []const u8) ?[2]u32 {
+    if (data.len < 12) return null;
+    return switch (std.mem.readInt(u32, data[0..4], .little)) {
+        12 => .{ std.mem.readInt(u16, data[4..6], .little), std.mem.readInt(u16, data[6..8], .little) },
+        // A height below zero only says that the rows run from the top.
+        40, 52, 56, 64, 108, 124 => .{ @abs(std.mem.readInt(i32, data[4..8], .little)), @abs(std.mem.readInt(i32, data[8..12], .little)) },
+        else => null,
+    };
+}
+
+/// The largest sides among an icon's pictures. Each is read from the picture itself, since the
+/// icon's own list of sizes can say anything.
+fn icoSize(data: []const u8) ?[2]u32 {
+    if (data.len < 6 or !std.mem.startsWith(u8, data, "\x00\x00\x01\x00")) return null;
+    const count = std.mem.readInt(u16, data[4..6], .little);
+    if (count == 0 or data.len < 6 + 16 * @as(usize, count)) return null;
+    var most: [2]u32 = .{ 0, 0 };
+    for (0..count) |i| {
+        const at = std.mem.readInt(u32, data[6 + 16 * i + 12 ..][0..4], .little);
+        if (at >= data.len) return null;
+        const size = imageSize(data[at..]) orelse blk: {
+            // A bitmap here is twice its height, with the mask below the colors.
+            const dib = dibSize(data[at..]) orelse return null;
+            break :blk .{ dib[0], dib[1] / 2 };
+        };
+        most = .{ @max(most[0], size[0]), @max(most[1], size[1]) };
+    }
+    return most;
 }
 
 /// Inspect dimensions before handing encoded data to an image decoder.
@@ -318,10 +386,37 @@ test "preview integration dialog" {
 test "preview rejects binary text and reads image bounds before decoding" {
     try std.testing.expect(isText("hello\n世界\t"));
     try std.testing.expect(!isText("hello\x00world"));
-    try std.testing.expect(!isText("\x1b[31m"));
+    try std.testing.expect(!isText("%PDF-1.7\n"));
+    try std.testing.expect(isText("\x1b[31mred\x1b[0m\x0cna\xefve"));
+    const big = try std.testing.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'a');
+    try std.testing.expect(isText(big));
     try std.testing.expectEqual(@as(?[2]u32, .{ 2, 3 }), imageSize("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03"));
     try std.testing.expectEqual(@as(?[2]u32, .{ 2, 3 }), imageSize("GIF89a\x02\x00\x03\x00"));
     try std.testing.expectEqual(@as(?[2]u32, .{ 2, 3 }), imageSize("\xff\xd8\xff\xc0\x00\x07\x08\x00\x03\x00\x02"));
     try std.testing.expect(imageSize("\xff\xd8\xff\xc0\x00\x07") == null);
     try std.testing.expect(imageSize("not an image") == null);
+}
+
+test "preview tells pictures by their content and bounds each kind" {
+    const webp = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x02\x00\x00";
+    try std.testing.expectEqualStrings("webp", imageExt(webp).?);
+    try std.testing.expect(canShow(webp));
+    const start = "BM" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const bmp = start ++ "\x28\x00\x00\x00" ++ "\x02\x00\x00\x00" ++ "\xfd\xff\xff\xff";
+    try std.testing.expectEqualStrings("bmp", imageExt(bmp).?);
+    try std.testing.expectEqual(@as(?[2]u32, .{ 2, 3 }), bmpSize(bmp));
+    try std.testing.expect(!canShow(start ++ "\x28\x00\x00\x00" ++ "\x00\x00\x01\x00" ++ "\x01\x00\x00\x00"));
+    try std.testing.expect(imageExt("BMW is a carmaker, not a picture") == null);
+    const ico = "\x00\x00\x01\x00\x01\x00" ++ "\x10\x10\x00\x00\x01\x00\x20\x00" ++ "\x00\x00\x00\x00" ++ "\x16\x00\x00\x00";
+    const small = ico ++ "\x28\x00\x00\x00" ++ "\x10\x00\x00\x00" ++ "\x20\x00\x00\x00";
+    try std.testing.expectEqualStrings("ico", imageExt(small).?);
+    try std.testing.expectEqual(@as(?[2]u32, .{ 16, 16 }), icoSize(small));
+    // The list says 16 by 16, but the picture is far larger.
+    try std.testing.expect(!canShow(ico ++ "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x01\x00\x00\x00\x00\x00\x01"));
+    // Known for what it is, but left to the desktop's viewer.
+    const avif = "\x00\x00\x00\x1cftypavif";
+    try std.testing.expectEqualStrings("avif", imageExt(avif).?);
+    try std.testing.expect(!canShow(avif));
 }

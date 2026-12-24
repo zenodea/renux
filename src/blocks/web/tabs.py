@@ -1,7 +1,9 @@
 #!/usr/bin/python3 -IB
 """Own a disposable Chromium window and connect its extension to the Renux UI."""
 import asyncio
+from contextlib import suppress
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -9,6 +11,7 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -21,6 +24,34 @@ import downloads
 import mirror
 from surface import Surface
 from web import actions
+
+libc = ctypes.CDLL(None)
+
+
+class Stopped(Exception):
+    """The session ended for a reason the user can act on."""
+
+
+def claim(home):
+    # Give the lock its final name only once it is held, so a sweep cannot take a new profile.
+    fd = os.open(home / '.lock', os.O_CREAT | os.O_RDONLY, 0o600)  # Held until this process exits.
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    (home / '.lock').rename(home / 'renux.lock')
+
+
+def sweep(folder):
+    # A killed helper cannot remove its profile and cookies. A live one still holds its lock.
+    for home in folder.glob('renux-tabs-*'):
+        with suppress(OSError):
+            info = home.lstat()
+            if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+                continue
+            fd = os.open(home / 'renux.lock', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(home, ignore_errors=True)
+            finally:
+                os.close(fd)
 
 
 def register(home):
@@ -47,8 +78,9 @@ class Toolbar:
         self.session = 0
         self.inspecting = False
         self.inspector_change = asyncio.Event()
-        self.folder = home / 'Downloads'
-        self.download = None
+        self.downloads = downloads.Downloads(home / 'Downloads', emit, self.send)
+        self.writer = None
+        self.reconnecting = False
         self.active = None
         self.serial = 0
         self.pending = None
@@ -56,10 +88,16 @@ class Toolbar:
         self.connected = asyncio.Event()
 
     async def send(self, command):
+        writer = self.writer
+        if writer is None or writer.is_closing():
+            return  # receive() is waiting for the extension to connect again.
         data = json.dumps(command, separators=(',', ':')).encode()
-        self.writer.write(struct.pack('=I', len(data)) + data)
-        async with asyncio.timeout(3):
-            await self.writer.drain()
+        writer.write(struct.pack('=I', len(data)) + data)
+        try:
+            async with asyncio.timeout(3):
+                await writer.drain()
+        except OSError:  # Includes a timeout. This also ends the read in receive().
+            writer.transport.abort()
 
     async def forward(self, method, args):
         if method in ('screenshot', 'visual', 'click_at', 'scroll_at'):
@@ -87,7 +125,8 @@ class Toolbar:
         allowed = self.actions.available and not self.inspecting
         self.actions.access(mode if allowed else 'private')
         await self.send(dict(op='agentAccess', mode=self.actions.mode, tabId=self.active))
-        await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available))
+        await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available,
+                             elsewhere=self.actions.elsewhere))
 
     def start_sharing(self):
         if self.actions.available and not self.inspecting and self.mirroring is None:
@@ -135,75 +174,94 @@ class Toolbar:
                 await self.emit(dict(event='error', message='Cannot confirm DevTools state. Sharing is paused until DevTools closes.'))
 
     async def receive(self, server):
-        async with asyncio.timeout(10):
-            connection, _ = await asyncio.get_running_loop().sock_accept(server)
-        server.close()
-        reader, self.writer = await asyncio.open_unix_connection(sock=connection)
+        loop = asyncio.get_running_loop()
         try:
-            while True:
-                size, = struct.unpack('=I', await reader.readexactly(4))
-                if not 0 < size <= 1024 * 1024:
-                    raise ValueError('Invalid Chromium message')
-                msg = json.loads(await reader.readexactly(size))
-                if 'request' in msg:
-                    if msg['request'] == self.serial and self.pending and not self.pending.done():
-                        if msg.get('error'):
-                            self.pending.set_exception(RuntimeError('Chromium declined the action'))
-                        else:
-                            self.pending.set_result(msg['result'])
-                    continue
-                if msg['event'] == 'invalidate':
-                    if msg.get('tabId') == self.active:
-                        self.surface.invalidate()
-                    continue
-                if msg['event'] == 'inspector':
-                    self.inspecting = msg['active']
-                    self.inspector_change.set()
-                    await self.access('private')
-                    if self.inspecting:
-                        await self.stop_sharing()
-                    else:
-                        self.start_sharing()
-                if msg['event'] == 'state':
-                    if self.active != msg['active']:
-                        self.active = msg['active']
-                        await self.actions.ready.wait()
-                        await self.access('private')
-                        self.start_sharing()
-                    self.connected.set()
-                if msg['event'] == 'download':
-                    item = downloads.offer(self.folder, msg)
-                    if not item or self.download:
-                        await self.emit(dict(event='error', message='Cannot offer this download. Save or discard one file at a time (64 MiB limit).'))
-                        continue
-                    self.download = msg = item
-                await self.emit(msg)
-        finally:
-            self.writer.close()
+            # The first start after an update or on a busy machine can be slow.
+            # If Chromium exits instead, waiting for its process ends the session.
+            async with asyncio.timeout(60):
+                connection, _ = await loop.sock_accept(server)
+        except TimeoutError:
+            raise Stopped('Chromium did not finish starting within 60 seconds.') from None
+        while True:
+            reader, self.writer = await asyncio.open_unix_connection(sock=connection)
+            try:
+                await self.listen(reader)
+            except (ConnectionError, ValueError, asyncio.IncompleteReadError):
+                pass  # The tabs outlive the extension's worker, which connects again.
+            finally:
+                self.writer.close()
+            self.reconnecting = True
+            self.connected.clear()
+            self.active = None
+            await self.stop_sharing()
+            await self.access('private')
+            connection, _ = await loop.sock_accept(server)
+
+    async def listen(self, reader):
+        while True:
+            size, = struct.unpack('=I', await reader.readexactly(4))
+            if not 0 < size <= 1024 * 1024:
+                raise ValueError('Invalid Chromium message')
+            frame = await reader.readexactly(size)
+            try:
+                await self.handle(json.loads(frame))
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+                continue  # One malformed message must not end the session.
+
+    async def handle(self, msg):
+        if 'request' in msg:
+            if msg['request'] == self.serial and self.pending and not self.pending.done():
+                if msg.get('error') == 'timeout':
+                    self.pending.set_exception(TimeoutError('Page is not responding'))
+                elif msg.get('error'):
+                    self.pending.set_exception(RuntimeError('Chromium declined the action'))
+                else:
+                    self.pending.set_result(msg['result'])
+            return
+        if msg['event'] == 'invalidate':
+            if msg.get('tabId') == self.active:
+                self.surface.invalidate()
+            return
+        if msg['event'] == 'download':
+            await self.downloads.report(msg)
+            return
+        if msg['event'] == 'inspector':
+            self.inspecting = msg['active']
+            self.inspector_change.set()
+            await self.access('private')
+            if self.inspecting:
+                await self.stop_sharing()
+            else:
+                self.start_sharing()
+        if msg['event'] == 'state':
+            if self.active != msg['active']:
+                self.active = msg['active']
+                await self.actions.ready.wait()
+                await self.access('private')
+                self.start_sharing()
+            self.reconnecting = False
+            self.connected.set()
+        await self.emit(msg)
 
     async def commands(self, reader):
         while line := await reader.readline():
             command = json.loads(line)
-            await self.connected.wait()
             op = command['op']
+            if op in ('save', 'discard'):
+                await self.downloads.command(op, command['guid'])
+                continue
+            if self.reconnecting:
+                # Don't replay a click or an address long after the user gave up on it.
+                if op == 'inspector':
+                    await self.emit(dict(event='inspector', active=self.inspecting))
+                await self.emit(dict(event='error', message='Chromium is reconnecting. Try again in a moment.'))
+                continue
+            await self.connected.wait()
             if op == 'agentAccess':
                 # A click on a disappearing tab must never grant its successor access.
                 await self.access(command['mode'] if command.get('tabId') == self.active else 'private')
             elif op == 'inspector':
                 await self.inspect()
-            elif op in ('save', 'discard'):
-                item = self.download
-                if not item or item['guid'] != command['guid']:
-                    continue
-                try:
-                    if op == 'save':
-                        await asyncio.to_thread(downloads.save, self.folder, item)
-                    (self.folder / item['name']).unlink(missing_ok=True)
-                except OSError:
-                    await self.emit(dict(event='error', message='Cannot save or discard the download. Existing files are not overwritten.'))
-                    continue
-                self.download = None
-                await self.emit(dict(event='download', state='saved' if op == 'save' else 'discarded'))
             else:
                 if op in ('newTab', 'selectTab', 'closeTab') and self.actions.mode != 'private':
                     await self.access('private')
@@ -235,7 +293,8 @@ async def run(home, chrome, display, block, reader, emit, stop):
             chrome, '--ozone-platform=wayland', '--no-first-run', '--no-default-browser-check',
             '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home, env=env,
             start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            preexec_fn=lambda: libc.prctl(1, signal.SIGKILL))  # PR_SET_PDEATHSIG, if this helper is killed.
         jobs = [asyncio.create_task(coro) for coro in (
             toolbar.commands(reader), toolbar.receive(server), proc.wait(), stop.wait())]
         gate = asyncio.create_task(toolbar.actions.serve(block))
@@ -243,6 +302,8 @@ async def run(home, chrome, display, block, reader, emit, stop):
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
+            if proc.returncode:
+                raise Stopped(f'Chromium stopped unexpectedly (exit status {proc.returncode}).')
         finally:
             jobs.append(gate)
             if toolbar.mirroring:
@@ -262,10 +323,11 @@ async def run(home, chrome, display, block, reader, emit, stop):
                 await proc.wait()
             # Reap detached helpers, including crashpad and the native host.
             children = Path('/proc/thread-self/children')
-            while pids := children.read_text().split():
-                for pid in map(int, pids):
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
+            with suppress(OSError):  # Some kernels leave this file out.
+                while pids := children.read_text().split():
+                    for pid in map(int, pids):
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
 
 
 async def main():
@@ -275,7 +337,7 @@ async def main():
     chrome = shutil.which('chromium') or shutil.which('chromium-browser')
     if not chrome or not display.is_absolute() or not display.is_socket():
         sys.exit('Chromium and a private Wayland display are required')
-    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+    if libc.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
         sys.exit('cannot supervise Chromium descendants')
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
@@ -287,18 +349,22 @@ async def main():
     writer = asyncio.StreamWriter(transport, protocol, None, loop)
 
     async def emit(message):
-        writer.write(json.dumps(message, separators=(',', ':'), ensure_ascii=False).encode() + b'\n')
+        # Page text can hold half a surrogate pair, which UTF-8 cannot encode.
+        writer.write(json.dumps(message, separators=(',', ':'), ensure_ascii=False).encode('utf-8', 'replace') + b'\n')
         async with asyncio.timeout(4):
             await writer.drain()
 
     try:
+        sweep(Path(tempfile.gettempdir()))
         with tempfile.TemporaryDirectory(prefix='renux-tabs-') as home:
+            claim(Path(home))
             await run(Path(home), chrome, display, sys.argv[2], reader, emit, stop)
         await emit(dict(event='closed'))
-    except asyncio.IncompleteReadError:
-        await emit(dict(event='closed'))
-    except (OSError, ValueError, RuntimeError):
-        await emit(dict(event='error', message='Chromium could not connect to the Renux toolbar.'))
+    except Stopped as error:
+        await emit(dict(event='error', message=str(error)))
+    except (OSError, ValueError, RuntimeError) as error:
+        reason = getattr(error, 'strerror', None) or type(error).__name__
+        await emit(dict(event='error', message=f'The browser session failed: {reason}.'))
     finally:
         writer.close()
 

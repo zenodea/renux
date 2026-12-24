@@ -29,9 +29,11 @@ struct pane {
     GSubprocess *child;
     struct surface_bridge *bridge;
     char *dir;
-    guint source, tick, hidden_tick;
+    guint source, tick, idle_tick;
     int width, height;
     double scale;
+    void (*blocked)(void *);
+    void *blocked_data;
 };
 static void configure(struct pane *p) {
     if (!p->top || !p->top->base->initialized)
@@ -141,9 +143,10 @@ static void update_layer(struct wlr_surface *surface, int x, int y, void *data) 
         wl_signal_add(&surface->events.unmap, &layer->unmap);
     }
     if (!layer->index || layer->seq != surface->current.seq) {
-        // A frame callback alone needs no copy. Don't miss intervening buffer commits.
-        if (!layer->texture || surface->current.seq != layer->seq + 1 ||
-            (surface->current.committed & WLR_SURFACE_STATE_BUFFER)) {
+        // A frame callback alone changes nothing. Don't miss intervening commits.
+        uint32_t committed = surface->current.committed;
+        bool missed = !layer->texture || surface->current.seq != layer->seq + 1;
+        if (missed || (committed & WLR_SURFACE_STATE_BUFFER)) {
             GdkTexture *texture = copy_texture(surface);
             if (texture) {
                 g_clear_object(&layer->texture);
@@ -151,7 +154,8 @@ static void update_layer(struct wlr_surface *surface, int x, int y, void *data) 
             }
         }
         layer->seq = surface->current.seq;
-        frame->changed = true;
+        if (missed || (committed & ~WLR_SURFACE_STATE_FRAME_CALLBACK_LIST))
+            frame->changed = true;
     }
     ++frame->count;
     if (layer->x != x || layer->y != y || layer->index != frame->count)
@@ -225,6 +229,8 @@ static void on_top(struct wl_listener *l, void *data) {
     // One Chromium window per pane. Tabs and menus live inside that window.
     if (p->top) {
         wlr_xdg_toplevel_send_close(data);
+        if (p->blocked)
+            p->blocked(p->blocked_data);
         return;
     }
     p->top = data;
@@ -240,15 +246,21 @@ static void on_top(struct wl_listener *l, void *data) {
 static void finish_frame(struct wlr_surface *surface, int x, int y, void *data) {
     wlr_surface_send_frame_done(surface, data);
 }
+// Runs only while Chromium draws. An idle page must not keep the frame clock going.
 static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
     struct pane *p = data;
+    struct frame frame = {0};
+    clock_gettime(CLOCK_MONOTONIC, &frame.when);
     configure(p);
-    if (p->target) {
+    if (p->target)
         configure_popups(p, p->top->base);
-        struct frame frame = {0};
-        clock_gettime(CLOCK_MONOTONIC, &frame.when);
+    if (p->target && !gtk_widget_get_mapped(widget)) {
+        // Kitty and Agent captures read the surfaces themselves.
+        wlr_xdg_surface_for_each_surface(p->top->base, finish_frame, &frame.when);
+    } else if (p->target) {
         wlr_xdg_surface_for_each_surface(p->top->base, update_layer, &frame);
-        if (frame.changed || frame.count != p->layers) {
+        frame.changed |= frame.count != p->layers;
+        if (frame.changed) {
             p->layers = frame.count;
             GtkSnapshot *snapshot = gtk_snapshot_new();
             wlr_xdg_surface_for_each_surface(p->top->base, paint_layer, snapshot);
@@ -258,33 +270,59 @@ static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
             g_clear_object(&paintable);
         }
     }
-    wl_display_flush_clients(p->display);
-    return G_SOURCE_CONTINUE;
+    if (!frame.changed)
+        p->tick = 0;
+    return frame.changed;
 }
-static gboolean dispatch(int fd, GIOCondition cond, gpointer data) {
-    struct pane *p = data;
+static void wake(struct pane *p) {
+    if (!p->tick)
+        p->tick = gtk_widget_add_tick_callback(p->pic, tick, p, NULL);
+}
+
+struct wayland_source {
+    GSource base;
+    struct pane *pane;
+};
+// GTK handlers leave input and configures queued. Send them before the main loop sleeps.
+static gboolean prepare(GSource *source, int *timeout) {
+    struct pane *p = ((struct wayland_source *)source)->pane;
+    wl_event_loop_dispatch_idle(wl_display_get_event_loop(p->display));
+    wl_display_flush_clients(p->display);
+    *timeout = -1;
+    return FALSE;
+}
+static gboolean dispatch(GSource *source, GSourceFunc callback, gpointer data) {
+    struct pane *p = ((struct wayland_source *)source)->pane;
     wl_event_loop_dispatch(wl_display_get_event_loop(p->display), 0);
-    wl_display_flush_clients(p->display);
+    wake(p);
     return G_SOURCE_CONTINUE;
 }
-// Chromium still needs occasional frame callbacks when the GTK card is hidden.
-static gboolean hidden_frame(gpointer data) {
+static gboolean idle_frame(gpointer data) {
     struct pane *p = data;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if (!gtk_widget_get_mapped(p->pic) && p->target) {
+    if (gtk_widget_get_mapped(p->pic)) {
+        // Nothing announces a new size or scale while the page is still.
+        configure(p);
+    } else if (p->target) {
+        // Chromium still needs occasional frame callbacks when the GTK card is hidden.
         configure_popups(p, p->top->base);
         wlr_xdg_surface_for_each_surface(p->top->base, finish_frame, &now);
-        wl_display_flush_clients(p->display);
     }
     return G_SOURCE_CONTINUE;
+}
+void renux_on_blocked(GtkWidget *pane, void (*blocked)(void *), void *data) {
+    struct pane *p = g_object_get_data(G_OBJECT(pane), "chromium-pane");
+    p->blocked = blocked;
+    p->blocked_data = data;
 }
 static void close_pane(gpointer data) {
     struct pane *p = data;
     if (p->source)
         g_source_remove(p->source);
-    if (p->hidden_tick)
-        g_source_remove(p->hidden_tick);
+    if (p->idle_tick)
+        g_source_remove(p->idle_tick);
+    g_signal_handlers_disconnect_by_data(p->pic, p);
     if (p->tick)
         gtk_widget_remove_tick_callback(p->pic, p->tick);
     g_clear_pointer(&p->bridge, surface_close);
@@ -359,12 +397,17 @@ GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubpro
     g_free(socket);
     if (!p->child)
         goto fail;
-    p->tick = gtk_widget_add_tick_callback(p->pic, tick, p, NULL);
-    p->source = g_unix_fd_add(wl_event_loop_get_fd(loop), G_IO_IN, dispatch, p);
+    static GSourceFuncs funcs = {.prepare = prepare, .dispatch = dispatch};
+    GSource *source = g_source_new(&funcs, sizeof(struct wayland_source));
+    ((struct wayland_source *)source)->pane = p;
+    g_source_add_unix_fd(source, wl_event_loop_get_fd(loop), G_IO_IN);
+    p->source = g_source_attach(source, NULL);
+    g_source_unref(source);
+    g_signal_connect_swapped(p->pic, "map", G_CALLBACK(wake), p);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_append(GTK_BOX(box), p->pic);
     g_object_set_data_full(G_OBJECT(box), "chromium-pane", p, close_pane);
-    p->hidden_tick = g_timeout_add(100, hidden_frame, p);
+    p->idle_tick = g_timeout_add(100, idle_frame, p);
     *child = p->child;
     return box;
 fail:
