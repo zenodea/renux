@@ -190,13 +190,14 @@ pub fn openWelcome(a: *App) void {
     next.as(gtk.Widget).setHalign(.center);
     box.append(next.as(gtk.Widget));
     dialog.setChild(box.as(gtk.Widget));
-    const Ctx = struct { carousel: *adw.Carousel, dialog: *adw.Dialog, button: *gtk.Button };
+    const Ctx = struct { app: *App, carousel: *adw.Carousel, dialog: *adw.Dialog, button: *gtk.Button, started: bool = false };
     const c = gpa.create(Ctx) catch return;
-    c.* = .{ .carousel = carousel, .dialog = dialog, .button = next };
+    c.* = .{ .app = a, .carousel = carousel, .dialog = dialog, .button = next };
     const H = struct {
         fn clicked(_: *gtk.Button, x: *Ctx) callconv(.c) void {
             const at: c_uint = @intFromFloat(@round(x.carousel.getPosition()));
             if (at + 1 >= x.carousel.getNPages()) {
+                x.started = true;
                 _ = x.dialog.close();
                 return;
             }
@@ -206,6 +207,9 @@ pub fn openWelcome(a: *App) void {
             x.button.setLabel(if (index + 1 >= car.getNPages()) "Get Started" else "Next");
         }
         fn closed(_: *adw.Dialog, x: *Ctx) callconv(.c) void {
+            if (x.started and !settings.current.welcomed) {
+                if (x.app.server) |s| @import("../ui/native_blocks.zig").welcome(x.app.window.as(gtk.Widget), s);
+            }
             settings.current.welcomed = true;
             settings.save();
             gpa.destroy(x);

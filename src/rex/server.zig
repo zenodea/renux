@@ -1810,8 +1810,12 @@ pub const Server = struct {
     pub const markdown_flavor = catalog.markdown_flavor;
     pub const web_flavor = catalog.web_flavor;
 
+    pub fn localBlocks(s: *const Server) bool {
+        return @import("builtin").os.tag == .linux and s.ssh == null and std.mem.startsWith(u8, s.url, "unix:///");
+    }
+
     pub fn supportsBrowser(s: *const Server) bool {
-        return @import("build_options").chromium and s.ssh == null and std.mem.startsWith(u8, s.url, "unix://");
+        return @import("build_options").chromium and s.localBlocks();
     }
 
     const Creators = struct {
@@ -1874,11 +1878,16 @@ pub const Server = struct {
         s.creators = found;
     }
 
-    /// Whether a picker should offer this block here. Without the plugin, Nvim, Yazi, Lazygit
-    /// and System still open in a plain terminal.
+    pub fn hasCreator(s: *const Server, kind: SplitBlock) bool {
+        const known = if (s.creators) |*c| c else return false;
+        return known.ready.contains(kind);
+    }
+
+    /// Local pickers can set up missing native blocks. Remote pickers depend on
+    /// what that host advertises, and never offer to edit its configuration.
     pub fn canCreate(s: *const Server, kind: SplitBlock) bool {
-        if (kind == .web and !s.supportsBrowser()) return false;
-        if (!kind.info().plugin_only) return true;
+        if (kind == .web) return s.supportsBrowser();
+        if (!kind.info().plugin_only or s.localBlocks()) return true;
         const known = if (s.creators) |*c| c else return true;
         return known.ready.contains(kind);
     }
@@ -2011,6 +2020,19 @@ pub const Server = struct {
                 },
             }
         }
+    }
+
+    test "local native blocks stay discoverable before plugin setup" {
+        var url = "unix:///run/test.sock".*;
+        var s: Server = .{ .url = &url, .client_label = &.{} };
+        s.keepCreators(.{ .err = .{ .code = "unknown_method", .message = "" } });
+        defer s.forgetCreators();
+        try std.testing.expect(!s.hasCreator(.web) and !s.hasCreator(.markdown));
+        try std.testing.expectEqual(@import("build_options").chromium, s.canCreate(.web));
+        try std.testing.expectEqual(@import("builtin").os.tag == .linux, s.canCreate(.markdown));
+        var remote = "http://127.0.0.1:1234".*;
+        s.url = &remote;
+        try std.testing.expect(!s.localBlocks() and !s.canCreate(.web) and !s.canCreate(.markdown));
     }
 
     test "only available plugin flavors replace the matching program" {

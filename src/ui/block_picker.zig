@@ -14,6 +14,7 @@ const Rgb = @import("../theme/theme.zig").Rgb;
 
 const Server = @import("../rex/server.zig").Server;
 const catalog = @import("../blocks/catalog.zig");
+const native = @import("native_blocks.zig");
 const Kind = catalog.Kind;
 const Choose = *const fn (*anyopaque, ?Kind) void;
 
@@ -65,6 +66,8 @@ const Picker = struct {
     ctx: *anyopaque,
     choose: Choose,
     choices: Choices,
+    server: *Server,
+    root: *gtk.Widget,
     buttons: [catalog.all.len]*gtk.Widget = undefined,
 
     fn free(data: ?*anyopaque) callconv(.c) void {
@@ -74,8 +77,18 @@ const Picker = struct {
 
     fn clicked(button: *gtk.Button, p: *Picker) callconv(.c) void {
         for (p.buttons[0..p.choices.len], 0..) |w, at| {
-            if (button.as(gtk.Widget) == w) return p.choose(p.ctx, p.choices.kinds[at]);
+            if (button.as(gtk.Widget) == w) return p.activate(p.choices.kinds[at]);
         }
+    }
+
+    fn activate(p: *Picker, kind: Kind) void {
+        if (!p.server.isLive()) return;
+        if (!native.prepare(p.root, p.server, kind, ready)) p.choose(p.ctx, kind);
+    }
+
+    fn ready(root: *gtk.Widget, kind: Kind) void {
+        const p = from(root) orelse return;
+        p.choose(p.ctx, kind);
     }
 
     fn from(root: *gtk.Widget) ?*Picker {
@@ -98,7 +111,7 @@ pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
     } else 0;
     switch (keyval) {
         gdk.KEY_Escape => p.choose(p.ctx, null),
-        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.choose(p.ctx, p.choices.kinds[at]),
+        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.activate(p.choices.kinds[at]),
         else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
     }
     return true;
@@ -159,7 +172,7 @@ pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
     root.setFocusable(1);
     root.setSizeRequest(1, 1);
     const p = std.heap.c_allocator.create(Picker) catch @panic("OOM");
-    p.* = .{ .ctx = ctx, .choose = choose, .choices = Choices.current(server) };
+    p.* = .{ .ctx = ctx, .choose = choose, .choices = Choices.current(server), .root = root, .server = server };
     server.recheckCreators();
     const len = p.choices.len;
     root.as(gobject.Object).setDataFull("renux-picker", p, &Picker.free);
@@ -193,6 +206,14 @@ pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
         const label = gtk.Label.new(kind.label().ptr);
         label.setEllipsize(.end);
         content.append(label.as(gtk.Widget));
+        if (native.hint(server, kind)) |text| {
+            const note = gtk.Label.new(text.ptr);
+            note.setEllipsize(.end);
+            note.as(gtk.Widget).addCssClass("caption");
+            note.as(gtk.Widget).addCssClass("dim-label");
+            content.append(note.as(gtk.Widget));
+            w.setTooltipText(text.ptr);
+        }
         button.setChild(content.as(gtk.Widget));
         _ = gtk.Button.signals.clicked.connect(button, *Picker, &Picker.clicked, p, .{});
         const row = if (primary) at / 2 else at / 2 + 1; // Skip the divider.

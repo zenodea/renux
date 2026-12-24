@@ -1123,6 +1123,7 @@ pub const App = struct {
         const menu = a.sidebar_menu;
         menu.removeAll();
         menu.append("New Session…", "app.new-session");
+        menu.append("New Block…", "app.new-block");
         menu.append("Add Remote Host…", "app.add-host");
         menu.append(if (a.agents_only) "Show All Sessions" else "Show Only Agents", "app.agents");
         if (settings.current.agent_board) menu.append("Agent Board", "app.board");
@@ -4946,6 +4947,7 @@ pub const App = struct {
             .{ "close-pane", closePane, "" },
             .{ "zoom-pane", zoomPane, "" },
             .{ "new-window", newWindow, "" },
+            .{ "new-block", newBlock, "" },
             .{ "open-single", openSingle, "" },
             .{ "new-session", newSession, "" },
             .{ "retry", retry, "" },
@@ -5195,11 +5197,28 @@ pub const App = struct {
         app: *App,
         dialog: *adw.Dialog,
         origin: WindowOrigin,
+        target: []u8,
         done: bool = false,
+
+        // The picker can outlive the selection while a local setup dialog is open.
+        // Never dispatch to a new overview tile, session or host in its place.
+        fn targetKey(a: *App, origin: WindowOrigin, buf: []u8) ?[]const u8 {
+            const t: Tab = switch (origin) {
+                .sidebar => |key| return if (a.sessionTarget(key) != null) key else null,
+                .current => .{ .host = a.current orelse return null, .session_id = a.session_id orelse return null, .window_id = if (a.shownWindow()) |w| w.id else "" },
+                .overview => a.overview.chosenTab() orelse return null,
+            };
+            return std.fmt.bufPrint(buf, "{d} {s} {s}", .{ t.host.serial, t.session_id, t.window_id }) catch null;
+        }
+
+        fn cancel(dialog: *adw.Dialog, p: *WindowPicker) callconv(.c) void {
+            p.done = true;
+            dialog.forceClose();
+        }
 
         fn destroy(data: ?*anyopaque) callconv(.c) void {
             const p: *WindowPicker = @ptrCast(@alignCast(data.?));
-            if (p.origin == .sidebar) gpa.free(p.origin.sidebar);
+            gpa.free(p.target);
             gpa.destroy(p);
         }
 
@@ -5207,25 +5226,43 @@ pub const App = struct {
             const p: *WindowPicker = @ptrCast(@alignCast(ctx));
             if (p.done) return;
             p.done = true;
-            if (block) |kind| p.app.createWindowBlock(p.origin, kind);
-            _ = p.dialog.close();
+            defer p.dialog.forceClose();
+            const kind = block orelse return;
+            var buf: [256]u8 = undefined;
+            const key = targetKey(p.app, p.origin, &buf) orelse return;
+            if (std.mem.eql(u8, p.target, key)) p.app.createWindowBlock(p.origin, kind);
         }
     };
 
-    /// Decide before asking Rex for a window. Cancel never starts a placeholder
-    /// shell or changes the selected host, session or overview tile.
+    /// The sidebar always offers the picker without changing terminal shortcuts.
+    fn newBlock(a: *App) void {
+        const s = a.server orelse return;
+        if (a.session_id == null) return s.notifyMessage("Start a session before opening a block");
+        if (!block_picker.enabled(s)) return s.notifyMessage("Choose blocks in Settings → Blocks first");
+        a.pickWindow(.current, s);
+    }
+
     pub fn chooseWindow(a: *App, origin: WindowOrigin) void {
         const server = switch (origin) {
             .current => a.server,
             .sidebar => |id| if (a.hostOfSession(id)) |h| h.server else null,
-            .overview => a.overview.chosenServer(),
+            .overview => if (a.overview.chosenTab()) |t| t.host.server else null,
         } orelse return;
         if (!settings.current.window_picker or !block_picker.enabled(server)) return a.createWindowBlock(origin, .terminal);
+        a.pickWindow(origin, server);
+    }
+
+    /// Decide before asking Rex for a window. Cancel never starts a placeholder
+    /// shell or changes the selected host, session or overview tile.
+    fn pickWindow(a: *App, origin: WindowOrigin, server: *Server) void {
+        var buf: [256]u8 = undefined;
+        const current_key = WindowPicker.targetKey(a, origin, &buf) orelse return;
         const p = gpa.create(WindowPicker) catch return;
-        var owned = origin;
-        if (origin == .sidebar) owned.sidebar = gpa.dupe(u8, origin.sidebar) catch return gpa.destroy(p);
+        const key = gpa.dupe(u8, current_key) catch return gpa.destroy(p);
         const dialog = adw.Dialog.new();
-        p.* = .{ .app = a, .dialog = dialog, .origin = owned };
+        p.* = .{ .app = a, .dialog = dialog, .origin = if (origin == .sidebar) .{ .sidebar = key } else origin, .target = key };
+        dialog.setCanClose(0);
+        _ = adw.Dialog.signals.close_attempt.connect(dialog, *WindowPicker, &WindowPicker.cancel, p, .{});
         dialog.as(gobject.Object).setDataFull("renux-new-window", p, &WindowPicker.destroy);
         dialog.setTitle("New Window");
         dialog.setContentWidth(464);

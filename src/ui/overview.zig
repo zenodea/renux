@@ -470,16 +470,16 @@ pub const Overview = struct {
         t.host.app.closeTabOn(t.host.server, t.session_id, t.window_id);
     }
 
-    /// The server a new tab would open on.
-    pub fn chosenServer(o: *Overview) ?*@import("../rex/server.zig").Server {
-        return if (o.selected < o.tiles.items.len) o.tiles.items[o.selected].host.server else null;
+    pub fn chosenTab(o: *Overview) ?app_mod.App.Tab {
+        if (!o.shown() or o.selected >= o.tiles.items.len) return null;
+        const t = o.tiles.items[o.selected];
+        return .{ .host = t.host, .session_id = t.session_id, .window_id = t.window_id };
     }
 
     /// Opens a new tab in the session of the tab the ring is on, and goes to it once the
     /// server has made it.
     pub fn newTab(o: *Overview, block: @import("../rex/server.zig").Server.SplitBlock) void {
-        if (!o.shown() or o.selected >= o.tiles.items.len) return;
-        const t = o.tiles.items[o.selected];
+        const t = o.chosenTab() orelse return;
         if (o.awaited) |*old| old.deinit();
         next_request +%= 1;
         o.awaited = .{ .host = t.host, .id = next_request };

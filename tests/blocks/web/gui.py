@@ -19,6 +19,7 @@ from Xlib.protocol import event
 from Xlib.ext.xtest import fake_input
 
 
+setup = sys.argv[-1:] == ['--setup']
 scales = sys.argv[-1:] == ['--scale']
 soaking = '--soak' in sys.argv
 if sys.argv[1:2] != ['--isolated']:
@@ -300,8 +301,14 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Return')
         time.sleep(.4)
 
+    config = root / 'init.lua'
+    if setup:
+        config = root / '.config/rex/init.lua'
+        config.parent.mkdir()
+        config.write_text('rex.bind("ctrl+b>n", "session.new_window")\n')
+        Path('.config/renux/settings.ini').write_text('[renux]\nwindow-picker=true\n')
     server = app = launcher = None
-    a11y = os.environ.get('RENUX_TEST_A11Y') if not soaking and not scales else None
+    a11y = os.environ.get('RENUX_TEST_A11Y') if not soaking and not scales and not setup else None
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     daemon = sp.Popen(['dbus-daemon', '--config-file=bus.conf', '--nofork', '--address=' + bus], env=env)
     try:
@@ -315,24 +322,32 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
                 'gdbus', 'call', '--session', '--dest', 'org.a11y.Bus', '--object-path', '/org/a11y/bus',
                 '--method', 'org.a11y.Bus.GetAddress'], env=env, capture_output=True, timeout=2).returncode == 0)
         listeners = ['--extra-listen', soak.URL, '--allow-anonymous'] if soaking else []
-        server = sp.Popen(['rex', 'server', 'run', '--listen', url, *listeners, '--config', str(root / 'init.lua'),
+        server = sp.Popen(['rex', 'server', 'run', '--listen', url, *listeners, '--config', str(config),
                            '--restore=false', '--state-dir', tmp + '/state'], env=env, stderr=sp.DEVNULL)
         wait('socket', Path('server.sock').exists)
         flavor = 'dev.renux.web.browser'
-        wait('web plugin', lambda: flavor in rex('block', 'types'))
+        if not setup:
+            wait('web plugin', lambda: flavor in rex('block', 'types'))
         sid = rex('new', 'test')
         wid, = json.loads(rex('window', 'ls', '-s', sid, '--json'))['windows']
         shell = wid['focused_block_id']
-        block = rex('block', 'new', '-s', sid, flavor)
+        if setup:
+            import first_run
+            app = first_run.launch(sys.modules[__name__])
+        else:
+            block = rex('block', 'new', '-s', sid, flavor)
         if scales:
             from scale import check
             check(renux, env, x, wait, lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
             raise SystemExit
-        app = sp.Popen([renux], env=env)
+        if not setup:
+            app = sp.Popen([renux], env=env)
         win = wait('GTK window', window)
         win.configure(x=0, y=0, width=1100, height=680)
         win.set_input_focus(X.RevertToParent, X.CurrentTime)
         x.sync()
+        if setup:
+            block = first_run.enable(sys.modules[__name__])
         pid, home = profile()
         time.sleep(1)
         if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
@@ -344,6 +359,9 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('first tab', lambda: color('275bab'))
         wait('automatic Kitty stream under native UI', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
 
+        if setup:
+            print('Browser: missing Chromium, first-use setup, existing session and live page passed')
+            raise SystemExit(0)
         scratch = home / 'Downloads'
         saved = root / 'My "downloads"'
         dirs = Path('.config/user-dirs.dirs')
