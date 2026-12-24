@@ -107,6 +107,41 @@ Settings, themes and icons are kept in `~/.config/renux`. `settings.ini` and the
 be links into a dotfiles folder: saving writes the file the link leads to and keeps the link. The
 folders you used recently are in `~/.local/state/renux/state.ini`.
 
+### Optional Browser pane (Linux)
+
+The default build leaves out the [embedded Browser](docs/blocks/browser.md). To include it:
+
+- **NixOS:** `renux-browser` includes Chromium and Python for the pane. Use this module
+  instead of the one above to make Python and the installed plugin available to Rex too:
+
+  ```nix
+  ({ pkgs, ... }: {
+    environment.systemPackages = [
+      renux.packages.${pkgs.stdenv.hostPlatform.system}.renux-browser
+      pkgs.python3
+    ];
+    environment.pathsToLink = [ "/share/renux" ];
+  })
+  ```
+
+  To build without installing, run `nix build .#renux-browser` in the checkout.
+- **Other Linux distributions:** install native Chromium, Python 3.11+ and the extra
+  [renderer dependencies](docs/blocks/browser.md#build-and-check). For example, on Arch
+  Linux, after installing the usual dependencies, run this in the checkout:
+
+  ```sh
+  sudo pacman -S --needed chromium python pkgconf wlroots0.20 libxkbcommon libxkbcommon-x11 \
+    libx11 glib2 libdrm pixman libjpeg-turbo libpng
+  pkg-config --modversion wlroots-0.20
+  zig build -Dchromium=true -Doptimize=ReleaseFast -p "$HOME/.local"
+  ```
+
+On the local Rex server, [enable the plugin](docs/blocks/README.md#native-blocks) from the
+**same installation**. Use `~/.local/share/renux/rex_blocks/plugin.py` (expand `~` to the
+absolute path), or `/run/current-system/sw/share/renux/rex_blocks/plugin.py` with
+`/run/current-system/sw/bin/python3` on NixOS. Save your work and close plugin panes
+before restarting the plugin after an upgrade.
+
 ### macOS
 
 Renux is made for Linux. It can be built on a Mac too, but that is only used for development:
@@ -367,9 +402,8 @@ test script and the frame log.
 Every pull request that changes more than the docs is built and unit-tested with Nix. To run
 the same tests, use `nix build -L .#checks.x86_64-linux.tests`.
 
-For [inline Chromium](docs/blocks/browser.md#build-and-check), install the additional
-Wayland dependencies and build with `-Dchromium=true`, on Linux only. Builds without the
-renderer omit Browser from the picker.
+For [inline Chromium](#optional-browser-pane-linux), use the optional Linux build above.
+Builds without the renderer omit Browser from the picker.
 
 `zig build test-upload` checks file uploads against a disposable local Rex server. It needs
 `rex` (API revision 11 or newer) and Python 3; it does not use your running sessions.

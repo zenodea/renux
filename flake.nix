@@ -40,6 +40,17 @@
               mainProgram = "renux";
             };
           };
+          renux-browser = renux.overrideAttrs (old: {
+            pname = "renux-browser";
+            zigBuildFlags = old.zigBuildFlags ++ [ "-Dchromium=true" ];
+            buildInputs = old.buildInputs ++ (with pkgs; [
+              wlroots_0_20 wayland libxkbcommon libx11 glib libdrm pixman libjpeg libpng python3
+            ]);
+            # Chromium starts native.py directly. Nix patches its shebang using python3 above.
+            preFixup = ''
+              gappsWrapperArgs+=(--suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.chromium pkgs.python3 ]}")
+            '';
+          });
         });
       # The unit tests, apart from the package so that installing Renux never waits for them.
       checks = forLinux (system:
