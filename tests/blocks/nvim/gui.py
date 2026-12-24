@@ -284,6 +284,24 @@ end})
             left, right = split_motion('topleft 18vnew')
             assert right > left and split_motion('close') == (right, left)
             # A Kitty image travels over the TUI stream, not the GUI's text grid.
+            # Exercise single-grid text and highlighted Cairo rows together.
+            # Scrolling must move the cached glyphs off screen and back again.
+            query("execute('set pumheight=5 | highlight RowTest guifg=#f13379 gui=bold')")
+            match_id = query("matchadd('RowTest', 'hifirst')")
+            wait('composed grid', lambda: len(query('nvim_list_uis()')) == 2 and not gui())
+
+            def first_row_visible():
+                pixels = win.get_image(520, 0, 520, 680, X.ZPixmap, 0xffffffff).data
+                return pixels.count(bytes.fromhex('7933f1ff')) > 4
+
+            wait('composed text and highlights', lambda: first_row_visible() and painted('916342ff'))
+            query("execute('normal! G')")
+            wait('scrolled text clears', lambda: not first_row_visible())
+            query("execute('normal! gg')")
+            wait('scrolled text returns', first_row_visible)
+            query(f'matchdelete({match_id})')
+            query("execute('set pumheight=0')")
+            wait('multigrid restored', gui)
             if query("exists('*nvim_ui_send')"):
                 import base64
                 pixels = base64.b64encode(bytes.fromhex('17cfea') * 64).decode()

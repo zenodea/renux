@@ -164,7 +164,7 @@ end)
         (config / 'init.lua').write_text('''
 vim.ui_attach(vim.api.nvim_create_namespace('test'), {ext_cmdline=true}, function() return true end)
 ''')
-        self.assertTrue((await self.poll())['composed'])
+        self.assertEqual(await self.wait_event('grid_resize', rows=23, composed_rows=24), [1, 80, 24])
         self.assertTrue((await self.poll(client='two', seq=0))['composed'])
         self.assertTrue((await self.poll())['composed'])
 
@@ -178,6 +178,7 @@ vim.o.laststatus = 2
 ''')
         self.file.write_text('abcdefghijklmnopqrstuvwxyz0123456789\n' * 200)
         await self.call('open', path=self.file.name)
+        self.args.update(rows=23, composed_rows=24)
         with patch.object(ui, '_REPLY_LIMIT', 8192):
             first = await self.poll()
             self.assertTrue(first['composed'])
@@ -275,7 +276,9 @@ vim.keymap.set('i', '<Tab>', '<C-y>')
                 await asyncio.sleep(.016)
 
     async def test_reset_idle_and_independent_clients(self):
-        await self.wait_event('win_pos')
+        # The widget probe must not leave a full-height grid behind in multigrid mode.
+        first = await self.poll(rows=23, composed_rows=24)
+        self.assertTrue(any([1, 80, 23] in e[1:] for e in first['redraw'] if e[0] == 'grid_resize'))
         initial = self.block.app.views['one']
         other = await self.call('gui', **(self.args | dict(client='two', seq=0)))
         self.assertEqual(other['seq'], 1)
@@ -306,6 +309,8 @@ vim.keymap.set('i', '<Tab>', '<C-y>')
     async def test_invalid_requests_do_not_attach(self):
         for changes in [dict(seq=True), dict(seq=-1), dict(client=''), dict(cols=0), dict(rows=1.5),
                         dict(cols=1000, rows=500), dict(socket='/tmp/other'), dict(detach=1),
+                        dict(composed_rows=True), dict(composed_rows=23), dict(composed_rows=501),
+                        dict(cols=1000, composed_rows=201),
                         dict(events=[['popup', 1]] * 65), dict(events=[['input', ':q!']]),
                         dict(events=[['popup', 0], ['mouse', 'left', 'press', '', 1, -1, 1]]),
                         dict(events=[['mouse', 'move', 'drag', '', 1, 0, 1]]),

@@ -14,6 +14,7 @@ PROPERTIES = {
     'seq': {'type': 'integer', 'minimum': 0, 'maximum': 2147483647},
     'cols': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
     'rows': {'type': 'integer', 'minimum': 1, 'maximum': 500},
+    'composed_rows': {'type': 'integer', 'minimum': 1, 'maximum': 500},
     'events': {'type': 'array', 'maxItems': 64, 'items': {'type': 'array'}},
     'detach': {'type': 'boolean'},
     'mode': {'type': 'string', 'enum': ['auto', 'terminal', 'graphical']},
@@ -175,7 +176,7 @@ def _menu(items, selected):
 
 
 class View:
-    def __init__(self, reader, writer, size, compose, probe):
+    def __init__(self, reader, writer, size, composed_size, compose, probe):
         self.writer, self.size = writer, size
         self.reason = 'Neovim closed the connection'
         self.menu, self.menu_place = [], []
@@ -187,7 +188,7 @@ class View:
         self.prefs = {}
         self.timer = None
         self.attached = asyncio.Event()
-        self.task = asyncio.create_task(self.receive(reader))
+        self.task = asyncio.create_task(self.receive(reader, composed_size))
         self.composed = compose
         self.configured = self.starting = False
         self.widgets = set()
@@ -248,7 +249,7 @@ class View:
                     source = old.get(row + delta, 0) if top <= row + delta < bot else 0
                     rows[row] = (old.get(row, 0) & ~mask) | (source & mask)
 
-    async def receive(self, reader):
+    async def receive(self, reader, composed_size):
         # A completion menu can list every file in a large project.
         unpacker = msgpack.Unpacker(ext_hook=_handle, unicode_errors='replace', max_buffer_size=16 * 1024 * 1024,
                                     max_array_len=262144, max_map_len=4096)
@@ -278,8 +279,11 @@ class View:
                         if msg[1] == 3:
                             self.composed = self.composed or self.configured
                             self.probe = self.probe and not self.composed
-                            options = _GRID if self.composed or self.probe else _OPTIONS
-                            self.send([0, 1, 'nvim_ui_attach', [*self.size, options]])
+                            # Attaching even briefly at the wrong height also resizes the visible TUI.
+                            if self.composed or self.probe:
+                                self.send([0, 1, 'nvim_ui_attach', [*composed_size, _GRID]])
+                            else:
+                                self.send([0, 1, 'nvim_ui_attach', [*self.size, _OPTIONS]])
                     elif msg[:2] == [1, 1]:
                         if msg[2] is not None:
                             raise ValueError(f'nvim_ui_attach failed: {msg[2]}')
@@ -294,6 +298,7 @@ class View:
                                 self.send([0, 4, 'nvim_ui_detach', []])
                                 continue
                         if self.composed:
+                            self.size = composed_size
                             self.send([0, 5, 'nvim_get_chan_info', [0]])
                         else:
                             self.attached.set()
@@ -412,7 +417,7 @@ def _detach(views, client):
         view.close()
 
 
-async def _attach(socket, size, compose, probe):
+async def _attach(socket, size, composed_size, compose, probe):
     # The first block call may be what just launched Nvim.
     async with asyncio.timeout(1.5):
         while True:
@@ -421,7 +426,7 @@ async def _attach(socket, size, compose, probe):
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 await asyncio.sleep(.01)
-        view = View(reader, writer, size, compose, probe)
+        view = View(reader, writer, size, composed_size, compose, probe)
         try:
             await view.attached.wait()
             return view
@@ -437,9 +442,11 @@ async def poll(editor, args):
         raise ValueError('Invalid Neovim GUI arguments')
     client, seq, events = args.get('client'), args.get('seq'), args.get('events')
     cols, rows, detach = args.get('cols'), args.get('rows'), args.get('detach', False)
+    composed_rows = args.get('composed_rows', rows)
     if not (isinstance(client, str) and 1 <= len(client) <= 96 and client.isprintable()
             and _number(seq, 2147483647) and _number(cols, 1000) and _number(rows, 500)
-            and 0 < cols * rows <= 200000 and isinstance(events, list) and len(events) <= 64
+            and _number(composed_rows, 500) and 0 < rows <= composed_rows and 0 < cols * composed_rows <= 200000
+            and isinstance(events, list) and len(events) <= 64
             and type(detach) is bool and not (detach and events)):
         raise ValueError('Invalid Neovim GUI arguments')
     inputs = [_event(e) for e in events]
@@ -470,7 +477,7 @@ async def poll(editor, args):
         for attached in list(views):
             _detach(views, attached)
     view = views.get(client)
-    size = (cols, rows)
+    size, composed_size = (cols, rows), (cols, composed_rows)
     try:
         if not view or seq != view.seq or seq == 0:
             _detach(views, client)
@@ -479,7 +486,7 @@ async def poll(editor, args):
             if editor.gui_deadline is None:
                 editor.gui_deadline = loop.time() + _GRACE
             try:
-                view = await _attach(socket, size, composed, not views)
+                view = await _attach(socket, size, composed_size, composed, not views)
             except TimeoutError:
                 # A synchronous plugin install or language server call may block even the
                 # first query. Keep the PTY usable and release the channel between attempts.
@@ -497,6 +504,8 @@ async def poll(editor, args):
         unread = view.writer.transport.get_write_buffer_size()
         if unread > _INPUT_LIMIT:
             raise OSError('Neovim stopped reading input')
+        if view.composed:
+            size = composed_size
         if size != view.size:
             view.send([2, 'nvim_ui_try_resize', size])
             view.size = size

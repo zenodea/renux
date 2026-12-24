@@ -3,6 +3,8 @@
 //! and completion selection must not reshape every line of a large split.
 const std = @import("std");
 const gtk = @import("gtk");
+const gsk = @import("gsk");
+const graphene = @import("graphene");
 const glib = @import("glib");
 const adw = @import("adw");
 const gdk = @import("gdk");
@@ -118,6 +120,9 @@ fn shadow(cr: *cairo.Context, w: f64, h: f64, fg: u32, radius: f64) void {
     cr.fill();
 }
 
+// Preserve the original scroll rate of 41 per second across advance's eight time constants.
+const default_scroll_time: f64 = 8.0 / 41.0;
+
 // Exact critically damped motion in seconds. Preserve velocity when another
 // input moves the target mid-frame, but never coast past the destination.
 fn advance(offset: *f64, velocity: *f64, seconds: f64, duration: f64) bool {
@@ -138,16 +143,47 @@ fn advance(offset: *f64, velocity: *f64, seconds: f64, duration: f64) bool {
     return true;
 }
 
+fn boundsRect(x: f64, y: f64, w: f64, h: f64) graphene.Rect {
+    return .{ .f_origin = .{ .f_x = @floatCast(x), .f_y = @floatCast(y) }, .f_size = .{ .f_width = @floatCast(w), .f_height = @floatCast(h) } };
+}
+
 const Row = struct {
-    key: u64 = 0,
+    // A blank row can have a valid key without any drawing commands.
+    key: ?u64 = null,
     image: ?*cairo.Surface = null,
+    node: ?*gsk.RenderNode = null,
 
     fn clear(r: *Row) void {
         if (r.image) |s| s.destroy();
+        if (r.node) |n| n.unref();
         r.* = .{};
     }
 
-    fn show(r: Row, cr: *cairo.Context, y: f64) void {
+    fn show(r: Row, target: anytype, y: f64, w: f64, h: f64) void {
+        if (@TypeOf(target) == *gtk.Snapshot) {
+            if (r.node) |node| {
+                target.save();
+                target.translate(&.{ .f_x = 0, .f_y = @floatCast(y) });
+                target.appendNode(node);
+                target.restore();
+            } else if (r.image) |image| {
+                // Keep the same bleed as the recording: fractional node bounds
+                // must not antialias the hard clip between adjacent highlights.
+                const cr = target.appendCairo(&boundsRect(-1, y - 1, w + 2, h + 2));
+                defer cr.destroy();
+                cr.setSourceSurface(image, 0, y);
+                cr.paint();
+            }
+            return;
+        }
+        const cr = target;
+        if (r.node) |node| {
+            cr.save();
+            cr.translate(0, y);
+            node.draw(cr);
+            cr.restore();
+            return;
+        }
         const image = r.image orelse return;
         cr.setSourceSurface(image, 0, y);
         cr.paint();
@@ -280,6 +316,7 @@ const Layer = struct {
             else
                 l.trail[i - n];
             if (old.image) |s| r.image = s.reference();
+            if (old.node) |node| r.node = node.ref();
         }
         for (&l.trail) |*r| r.clear();
         l.trail = next;
@@ -299,7 +336,8 @@ const Layer = struct {
         return shifted;
     }
 
-    fn show(l: *Layer, p: *const Paint, cr: *cairo.Context) void {
+    fn show(l: *Layer, p: *const Paint, cr: anytype) void {
+        const native = @TypeOf(cr) == *gtk.Snapshot;
         const h = p.cell_h;
         const dy = @round(l.dy);
         const x = @round(px(l.left) * p.cell_w);
@@ -307,34 +345,65 @@ const Layer = struct {
         const y = px(l.top) * h;
         const height = px(l.bot -| l.top) * h;
         if (dy != 0) {
-            cr.save();
-            cr.rectangle(x, y, w, height);
-            cr.clip();
-            for (l.rows[l.top..l.bot], 0..) |r, i| r.show(cr, y + px(i) * h + dy);
+            if (native) cr.pushClip(&boundsRect(x, y, w, height)) else {
+                cr.save();
+                cr.rectangle(x, y, w, height);
+                cr.clip();
+            }
+            for (l.rows[l.top..l.bot], 0..) |r, i| r.show(cr, y + px(i) * h + dy, w, h);
             for (l.trail, 0..) |r, i| {
                 if (px(i) * h >= @abs(dy)) break;
                 const edge = if (dy > 0) y - px(i + 1) * h else y + height + px(i) * h;
-                r.show(cr, edge + dy);
+                r.show(cr, edge + dy, w, h);
             }
-            cr.restore();
-            // Number columns, winbars and status lines outside the scroll
-            // rectangle are already up to date. They stay pinned.
-            cr.rectangle(0, 0, @round(px(l.cols) * p.cell_w), px(l.rows.len) * h);
-            cr.rectangle(x, y, w, height);
-            cr.setFillRule(.even_odd);
-            cr.clip();
+            if (native) cr.pop() else {
+                cr.restore();
+                // Number columns, winbars and status lines outside the scroll
+                // rectangle are already up to date. They stay pinned.
+                cr.rectangle(0, 0, @round(px(l.cols) * p.cell_w), px(l.rows.len) * h);
+                cr.rectangle(x, y, w, height);
+                cr.setFillRule(.even_odd);
+                cr.clip();
+            }
         }
         for (l.rows, 0..) |r, i| {
             if (dy != 0 and l.left == 0 and l.right == l.cols and i >= l.top and i < l.bot) continue;
-            r.show(cr, px(i) * h);
+            r.show(cr, px(i) * h, @round(px(l.cols) * p.cell_w), h);
         }
     }
 };
 
 const Menu = struct { x: f64, y: f64, w: f64, h: f64, first: usize, count: usize, word_width: f64, kind_width: f64 };
 
+pub const Canvas = extern struct {
+    parent_instance: Parent,
+    painter: ?*Paint,
+    pub const Parent = gtk.Widget;
+    pub const getGObjectType = gobject.ext.defineClass(Canvas, .{ .name = "RenuxNvim", .classInit = &Class.init });
+    pub fn new() *Canvas {
+        return gobject.ext.newInstance(Canvas, .{});
+    }
+    pub fn as(self: *Canvas, comptime T: type) *T {
+        return gobject.ext.as(T, self);
+    }
+    pub const Class = extern struct {
+        parent_class: Parent.Class,
+        pub const Instance = Canvas;
+        fn init(class: *Class) callconv(.c) void {
+            gtk.Widget.virtual_methods.snapshot.implement(class, &snapshot);
+        }
+        pub fn as(class: *Class, comptime T: type) *T {
+            return gobject.ext.as(T, class);
+        }
+    };
+    fn snapshot(self: *Canvas, sn: *gtk.Snapshot) callconv(.c) void {
+        const w = self.as(gtk.Widget);
+        if (self.painter) |p| p.paint(sn, w.getWidth(), w.getHeight());
+    }
+};
+
 pub const Paint = struct {
-    area: ?*gtk.DrawingArea = null,
+    area: ?*Canvas = null,
     model: *grid.Model = undefined,
     selection: ?@import("input.zig").Selection = null,
     term: *termview.TermView = undefined,
@@ -345,7 +414,7 @@ pub const Paint = struct {
     pad_right: f64 = 0,
     pad_bottom: f64 = 0,
     position_time: f64 = 0.15,
-    scroll_time: f64 = 0.3,
+    scroll_time: f64 = default_scroll_time,
     far_lines: i32 = 1,
     shadows: bool = true,
     corner_radius: f64 = 0,
@@ -370,7 +439,7 @@ pub const Paint = struct {
     last_us: i64 = 0,
     blink: ?struct { cursor: grid.Cursor, mode: u32, on: bool = true, timer: c_uint = 0 } = null,
 
-    pub fn init(p: *Paint, area: *gtk.DrawingArea, model: *grid.Model, tv: *termview.TermView) void {
+    pub fn init(p: *Paint, area: *Canvas, model: *grid.Model, tv: *termview.TermView) void {
         p.term = tv;
         p.area = area;
         p.model = model;
@@ -380,19 +449,15 @@ pub const Paint = struct {
         p.layout.?.setAutoDir(0);
         p.layout.?.setSingleParagraphMode(1);
         p.fontChanged();
-        area.setDrawFunc(&paint, p, &detached);
-    }
-
-    fn detached(data: ?*anyopaque) callconv(.c) void {
-        const p: *Paint = @ptrCast(@alignCast(data.?));
-        if (p.tick != 0) p.area.?.as(gtk.Widget).removeTickCallback(p.tick);
-        p.tick = 0;
-        p.stopBlink();
-        p.area = null;
+        area.painter = p;
     }
 
     pub fn deinit(p: *Paint) void {
-        if (p.area) |a| a.setDrawFunc(null, null, null);
+        if (p.area) |a| {
+            if (p.tick != 0) a.as(gtk.Widget).removeTickCallback(p.tick);
+            a.painter = null;
+        }
+        p.stopBlink();
         if (p.layout) |l| l.as(gobject.Object).unref();
         if (p.icon_font) |desc| desc.free();
         if (p.font) |*f| f.deinit();
@@ -467,7 +532,7 @@ pub const Paint = struct {
     // User zoom is relative to the configured scale and survives status polls.
     pub fn configure(p: *Paint, prefs: ?json.Value) bool {
         p.position_time = std.math.clamp(json.float(prefs, "position_animation_length") orelse 0.15, 0, 2);
-        p.scroll_time = std.math.clamp(json.float(prefs, "scroll_animation_length") orelse 0.3, 0, 2);
+        p.scroll_time = std.math.clamp(json.float(prefs, "scroll_animation_length") orelse default_scroll_time, 0, 2);
         p.far_lines = @intCast(std.math.clamp(json.int(prefs, "scroll_animation_far_lines") orelse 1, 0, 64));
         const shadows = json.boolean(prefs, "floating_shadow") orelse true;
         const corner = std.math.clamp(json.float(prefs, "floating_corner_radius") orelse 0, 0, 1);
@@ -777,8 +842,7 @@ pub const Paint = struct {
         return @intFromBool(moving);
     }
 
-    fn paint(_: *gtk.DrawingArea, cr: *cairo.Context, widget_w: c_int, widget_h: c_int, data: ?*anyopaque) callconv(.c) void {
-        const p: *Paint = @ptrCast(@alignCast(data.?));
+    fn paint(p: *Paint, sn: *gtk.Snapshot, widget_w: c_int, widget_h: c_int) void {
         p.look.cursor_visible = false;
         defer if (!p.look.cursor_visible) p.stopBlink();
         defer if (termview.on_drawn) |drawn| drawn(p.term);
@@ -789,6 +853,9 @@ pub const Paint = struct {
         if (width <= 0 or height <= 0) return;
         // The terminal under this view keeps the bell's time but isn't drawn.
         const flash = px(p.term.flash_until - glib.getMonotonicTime()) / 180_000;
+        if (flash <= 0 and p.snapshotGrid(sn, width, height)) return;
+        const cr = sn.appendCairo(&boundsRect(0, 0, px(widget_w), px(widget_h)));
+        defer cr.destroy();
         defer if (flash > 0) rect(cr, p.model.defaults.fg, 0.14 * flash, 0, 0, px(widget_w), px(widget_h));
         cr.save();
         defer cr.restore();
@@ -807,6 +874,38 @@ pub const Paint = struct {
             p.drawMenu(cr, m);
             if (p.popup_info) p.drawInfo(cr, m, width, height);
         }
+    }
+
+    // Let GTK reuse glyphs instead of rasterizing and uploading the entire
+    // pane on every scroll tick. Keep the compositor for overlapping grids.
+    fn snapshotGrid(p: *Paint, sn: *gtk.Snapshot, width: f64, height: f64) bool {
+        if (p.transition != null or p.selection != null or p.model.grids.items.len != 1 or p.placements != 0 or p.menu(width, height) != null) return false;
+        if (p.term.term()) |t| if (t.hasGraphics()) return false;
+        const g = &p.model.grids.items[0];
+        if (g.id != 1 or !g.visible or g.rows == 0 or g.cols == 0) return false;
+        const layer = p.layerFor(g) orelse return false;
+        if ((layer.pending != 0 or layer.dy != 0) and (layer.left != 0 or layer.right != g.cols)) return false;
+        const b = p.bounds(g);
+        if (b.y >= height) return false;
+        sn.save();
+        defer sn.restore();
+        sn.translate(&.{ .f_x = @floatCast(p.pad_x), .f_y = @floatCast(p.pad_y + b.y) });
+        sn.pushClip(&boundsRect(0, 0, @min(width, b.w), @min(height - b.y, b.h)));
+        defer sn.pop();
+        layer.shift(p.cell_h);
+        for (layer.rows, 0..) |*r, i| {
+            if (p.dirty or r.key == null) p.record(g, @intCast(i), r, b.w, true);
+        }
+        layer.show(p, sn);
+        p.dirty = false;
+        const c = p.model.cursor;
+        if (c.grid == g.id and !p.model.busy and c.row < g.rows and c.col < g.cols) {
+            const y = layer.cursorY(c, p.cell_h) orelse return true;
+            const cr = sn.appendCairo(&boundsRect(0, y, b.w, p.cell_h));
+            defer cr.destroy();
+            p.cursor(cr, g, b, layer);
+        }
+        return true;
     }
 
     fn drawScene(p: *Paint, cr: *cairo.Context, width: f64, height: f64) void {
@@ -862,7 +961,7 @@ pub const Paint = struct {
                     if (p.dirty) r.clear();
                     continue;
                 }
-                if (p.dirty or r.image == null) p.record(g, @intCast(i), r, b.w);
+                if (p.dirty or r.key == null) p.record(g, @intCast(i), r, b.w, false);
             }
             cr.save();
             layer.show(p, cr);
@@ -896,7 +995,7 @@ pub const Paint = struct {
         return &p.layers.items[p.layers.items.len - 1];
     }
 
-    fn record(p: *Paint, g: *const grid.Grid, row: u32, cache: *Row, width: f64) void {
+    fn record(p: *Paint, g: *const grid.Grid, row: u32, cache: *Row, width: f64, native: bool) void {
         const start = row * g.cols;
         const cells = g.cells[start..][0..g.cols];
         const overlay = g.floating or (g.zindex > 0 and g.id != grid.cmdline_id and g.row >= 0);
@@ -905,12 +1004,16 @@ pub const Paint = struct {
         std.hash.autoHash(&hash, @as(u64, @bitCast(p.stroke_scale)));
         var prev: ?u32 = null;
         var has_image = false;
+        var simple = native and !overlay;
         for (cells) |*cell| {
             if (prev != cell.hl) {
-                std.hash.autoHash(&hash, p.model.highlight(cell.hl));
+                const hl = p.model.highlight(cell.hl);
+                if (hl.bg != p.model.defaults.bg or hl.reverse or hl.underline != .none or hl.strikethrough) simple = false;
+                std.hash.autoHash(&hash, hl);
                 prev = cell.hl;
             }
             const text = cell.text();
+            if (text.len > 1 or (text.len == 1 and text[0] >= 128)) simple = false;
             if (std.mem.startsWith(u8, text, "\u{10eeee}")) has_image = true;
             std.hash.autoHash(&hash, text.len);
             hash.update(text);
@@ -921,12 +1024,25 @@ pub const Paint = struct {
             std.hash.autoHash(&hash, g.col);
         }
         const key = hash.final();
-        if (cache.image != null and cache.key == key) return;
+        if (cache.key == key and !(simple and cache.image != null)) return;
         cache.clear();
         cache.key = key;
-        // A recording's fractional bounds would antialias each row separately.
-        // Clip once with hard cell edges instead, leaving text smoothing intact.
-        const image = cairo.Surface.recordingCreate(.color_alpha, null);
+        if (simple) {
+            const sn = gtk.Snapshot.new();
+            sn.pushClip(&boundsRect(0, 0, width, p.cell_h));
+            p.recordText(sn, cells, g, row, false);
+            sn.pop();
+            cache.node = sn.freeToNode();
+            return;
+        }
+        // Bound replay to this row, not the whole pane. Leave a pixel around
+        // the hard clip so Cairo's antialiased bounds don't introduce seams.
+        const image = cairo.Surface.recordingCreate(.color_alpha, &.{
+            .x = -1,
+            .y = -1,
+            .width = width + 2,
+            .height = p.cell_h + 2,
+        });
         cache.image = image;
         const cr = cairo.Context.create(image);
         defer cr.destroy();
@@ -956,13 +1072,17 @@ pub const Paint = struct {
             }
             a = b;
         }
+        p.recordText(cr, cells, g, row, has_image);
+    }
+
+    fn recordText(p: *Paint, cr: anytype, cells: []const grid.Cell, g: *const grid.Grid, row: u32, has_image: bool) void {
         // Shape single-width ASCII in runs for programming ligatures. A wide
         // cell or grapheme gets its own origin so fallback advances can't
         // displace the remainder of the line.
-        a = 0;
+        var a: usize = 0;
         while (a < cells.len) {
             const text = cells[a].text();
-            if (has_image and std.mem.startsWith(u8, text, "\u{10eeee}")) {
+            if (@TypeOf(cr) == *cairo.Context and has_image and std.mem.startsWith(u8, text, "\u{10eeee}")) {
                 const first = a;
                 while (a < cells.len and std.mem.startsWith(u8, cells[a].text(), "\u{10eeee}")) a += 1;
                 images.strip(p, cr, g.row + @as(i32, @intCast(row)), g.col + @as(i32, @intCast(first)), g.col + @as(i32, @intCast(a)), g.col);
@@ -982,6 +1102,7 @@ pub const Paint = struct {
             const hl = p.model.highlight(cells[a].hl);
             const x = px(a) * p.cell_w;
             if (b == a) {
+                if (@TypeOf(cr) != *cairo.Context) unreachable;
                 if (boxCodepoint(text)) |cp| {
                     b += 1;
                     if (boxdraw.isHorizontal(cp)) {
@@ -1058,7 +1179,7 @@ pub const Paint = struct {
         pangocairo.showLayout(cr, layout);
     }
 
-    fn textAt(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, text: []const u8, x: f64, y: f64, width: f64) void {
+    fn textAt(p: *Paint, cr: anytype, hl: grid.Highlight, text: []const u8, x: f64, y: f64, width: f64) void {
         const layout = p.layout.?;
         const f = p.font.?;
         layout.setFontDescription(if (hl.bold) (if (hl.italic) f.bold_italic else f.bold) else if (hl.italic) f.italic else f.regular);
@@ -1068,7 +1189,15 @@ pub const Paint = struct {
         const natural = px(text_width) / pango.SCALE;
         cr.save();
         defer cr.restore();
-        cr.translate(x, y + p.baseline - px(layout.getBaseline()) / pango.SCALE);
+        const top = y + p.baseline - px(layout.getBaseline()) / pango.SCALE;
+        if (@TypeOf(cr) == *gtk.Snapshot) {
+            cr.translate(&.{ .f_x = @floatCast(x), .f_y = @floatCast(top) });
+            if (natural > width + 0.5) cr.scale(@floatCast(width / natural), 1);
+            const rgb = draw.channels(hl.fg);
+            cr.appendLayout(layout, &.{ .f_red = @floatCast(rgb[0]), .f_green = @floatCast(rgb[1]), .f_blue = @floatCast(rgb[2]), .f_alpha = 1 });
+            return;
+        }
+        cr.translate(x, top);
         if (natural > width + 0.5) cr.scale(width / natural, 1);
         draw.setColor(cr, hl.fg);
         cr.moveTo(0, 0);
@@ -1329,6 +1458,15 @@ pub const Paint = struct {
     }
 };
 
+test "default three-line scroll settles within 200 ms at 60 and 120 Hz" {
+    for ([_]usize{ 60, 120 }) |hz| {
+        var d: f64 = 60;
+        var v: f64 = 0;
+        for (0..hz / 5) |_| _ = advance(&d, &v, 1.0 / px(hz), default_scroll_time);
+        try std.testing.expectEqual(0, @round(d));
+    }
+}
+
 test "three lines finish moving within the configured scroll time" {
     var d: f64 = 60;
     var v: f64 = 0;
@@ -1408,7 +1546,7 @@ test "GUI preferences support zero durations and preserve local zoom during live
     try std.testing.expect(!p.configure(prefs.value));
     try std.testing.expect(p.configure(null));
     try std.testing.expectEqual(1.25, p.scale);
-    try std.testing.expect(p.position_time == 0.15 and p.scroll_time == 0.3 and p.shadows);
+    try std.testing.expect(p.position_time == 0.15 and p.scroll_time == default_scroll_time and p.shadows);
 }
 
 test "cursor follows the rounded scroll offset only inside the moving rectangle" {

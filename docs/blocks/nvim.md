@@ -27,7 +27,7 @@ Not supported: external windows (`win_external_pos`), `guifontwide`, `mousefocus
 
 Opening, resizing or closing an editor split moves the divider and adjacent text together. This also works for a file tree such as `:Lexplore` when Neovim draws everything into one grid. The host tracks tiled window positions while the GUI is attached. It removes the redraw callback on detach. Independent floating-window motion, shadows and rounded corners require multigrid mode. Complex layout replacements, tab switches and whole-pane resizes can snap to the new layout.
 
-Renux follows [Neovide's motion defaults](https://neovide.dev/configuration.html#position-animation-length): 0.15 seconds for window movement, a 0.3-second scroll setting and one line of motion for jumps beyond the viewport. Reduced motion takes precedence. No configuration changes are required. To override these values in a running editor, for example:
+Renux defaults to about 0.195 seconds for scrolling, 0.15 seconds for window movement and one line of motion for jumps beyond the viewport. It honors [Neovide's motion settings](https://neovide.dev/configuration.html#position-animation-length). Reduced motion takes precedence. No configuration changes are required. To override these values in a running editor, for example:
 
 ```vim
 :let g:neovide_position_animation_length = 0.20
