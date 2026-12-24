@@ -51,7 +51,8 @@ const Ctx = struct {
     tick: c_uint = 0,
     /// The Server page, kept up to date while the window is open.
     server_page: ?*adw.PreferencesPage = null,
-    /// The check marks of the theme rows.
+    /// How many hosts the Remote Hosts page lists.
+    hosts_listed: usize = 0,
     /// Theme values for the light and dark pickers: "" follows the host.
     theme_values: std.ArrayList([:0]u8) = .empty,
     font_family: ?*adw.ComboRow = null,
@@ -59,6 +60,7 @@ const Ctx = struct {
     font_names: std.ArrayList([:0]u8) = .empty,
     font_preview: ?*gtk.Label = null,
     /// The drawings that follow the settings: each is drawn again when a setting changes.
+    /// `dropPage` forgets a page's own before the page is freed, and the widgets below too.
     drawings: std.ArrayList(*gtk.Widget) = .empty,
     icon_sample: ?*gtk.Widget = null,
     collapse_row: ?*gtk.Widget = null,
@@ -172,9 +174,11 @@ fn ticked(data: ?*anyopaque) callconv(.c) c_int {
     return 1;
 }
 
-/// What can change while the window is open: the connection's state and whether settings.ini
-/// can be saved.
+/// What can change while the window is open: the connection's state, the saved hosts and
+/// whether settings.ini can be saved.
 fn refresh(ctx: *Ctx) void {
+    const hosts = comptime pageIndex("Remote Hosts");
+    if (ctx.built[hosts] and ctx.hosts_listed != settings.current.hosts.items.len) rebuildPage(ctx, hosts);
     if (settings.problem) |why| ctx.banner.setTitle(why.ptr);
     ctx.banner.setRevealed(@intFromBool(settings.problem != null));
     if (ctx.server_page) |p| @import("../app/server_panel.zig").tick(p);
@@ -184,13 +188,102 @@ fn picked(_: *gtk.ListBox, row: ?*gtk.ListBoxRow, ctx: *Ctx) callconv(.c) void {
     const r = row orelse return;
     const index = r.getIndex();
     if (index < 0 or index >= sections.len) return;
-    const i: usize = @intCast(index);
+    showPage(ctx, @intCast(index));
+}
+
+fn showPage(ctx: *Ctx, i: usize) void {
     if (!ctx.built[i]) {
         ctx.built[i] = true;
         _ = ctx.stack.addNamed(sections[i].build(ctx), sections[i].title.ptr);
     }
     ctx.stack.setVisibleChildName(sections[i].title.ptr);
 }
+
+fn pageIndex(comptime title: []const u8) usize {
+    for (sections, 0..) |sec, i| if (std.mem.eql(u8, sec.title, title)) return i;
+    unreachable;
+}
+
+/// Builds a page again from the settings as they are: at once if it is showing, and otherwise
+/// when it is next shown.
+fn rebuildPage(ctx: *Ctx, i: usize) void {
+    if (!ctx.built[i]) return;
+    const old = ctx.stack.getChildByName(sections[i].title.ptr) orelse return;
+    const showing = ctx.stack.getVisibleChild() == old;
+    dropPage(ctx, old);
+    ctx.built[i] = false;
+    if (showing) showPage(ctx, i);
+}
+
+/// Takes a page out of the window, which frees it. Nothing here may point at its widgets after.
+fn dropPage(ctx: *Ctx, old: *gtk.Widget) void {
+    const Of = struct {
+        fn page(w: ?*gtk.Widget, p: *gtk.Widget) bool {
+            const widget = w orelse return false;
+            return widget == p or widget.isAncestor(p) != 0;
+        }
+    };
+    var i: usize = 0;
+    while (i < ctx.drawings.items.len) {
+        if (Of.page(ctx.drawings.items[i], old)) _ = ctx.drawings.swapRemove(i) else i += 1;
+    }
+    if (Of.page(ctx.icon_sample, old)) ctx.icon_sample = null;
+    if (Of.page(ctx.collapse_row, old)) ctx.collapse_row = null;
+    if (Of.page(ctx.tracking_row, old)) ctx.tracking_row = null;
+    if (ctx.server_page) |p| if (p.as(gtk.Widget) == old) {
+        ctx.server_page = null;
+    };
+    if (ctx.font_preview) |label| if (Of.page(label.as(gtk.Widget), old)) {
+        ctx.font_family = null;
+        ctx.font_size = null;
+        ctx.font_preview = null;
+    };
+    if (ctx.stack.getChildByName(sections[comptime pageIndex("Shortcuts")].title.ptr) == old) shortcuts.closed(&ctx.shortcuts_page);
+    ctx.stack.remove(old);
+}
+
+fn rebuildAll(ctx: *Ctx) void {
+    for (0..sections.len) |i| rebuildPage(ctx, i);
+}
+
+/// settings.ini changed outside this window and was read again: recorded shortcuts and host
+/// names go where they are used, and the open Settings window shows the values there are now.
+pub fn settingsChanged(app: *App) void {
+    shortcuts.applied(app);
+    for (app.hosts.items) |h| for (settings.current.hosts.items) |saved| {
+        if (std.mem.eql(u8, saved.url, h.server.url) and !std.mem.eql(u8, saved.label, h.label)) app.hostEdited(saved.url);
+    };
+    if (open_ctx) |ctx| rebuildAll(ctx);
+}
+
+/// A question to answer before something that can't be undone. It keeps its own copy of what
+/// it is about, since the row it was asked from can go while it is open.
+const Question = struct {
+    app: *App,
+    about: [:0]u8,
+    run: *const fn (*App, [:0]const u8) void,
+
+    fn ask(ctx: *Ctx, title: [:0]const u8, body: [:0]const u8, yes: [:0]const u8, about: []const u8, run: *const fn (*App, [:0]const u8) void) void {
+        const q = gpa.create(Question) catch return;
+        q.* = .{ .app = ctx.app, .about = gpa.dupeSentinel(u8, about, 0) catch return gpa.destroy(q), .run = run };
+        const d = adw.AlertDialog.new(title.ptr, body.ptr);
+        d.addResponse("cancel", "Cancel");
+        d.addResponse("yes", yes.ptr);
+        d.setResponseAppearance("yes", .destructive);
+        d.setDefaultResponse("cancel");
+        d.setCloseResponse("cancel");
+        _ = adw.AlertDialog.signals.response.connect(d, *Question, &answered, q, .{});
+        d.as(adw.Dialog).present(ctx.dialog.as(gtk.Widget));
+    }
+
+    fn answered(_: *adw.AlertDialog, response: [*:0]const u8, q: *Question) callconv(.c) void {
+        defer {
+            gpa.free(q.about);
+            gpa.destroy(q);
+        }
+        if (std.mem.eql(u8, std.mem.span(response), "yes")) q.run(q.app, q.about);
+    }
+};
 
 // Building blocks.
 
@@ -610,14 +703,9 @@ fn blocksPage(ctx: *Ctx) *gtk.Widget {
 
     const blocks = group(p, "Blocks in the picker");
     blocks.setDescription("Agents and the API can still open hidden blocks. Turn off every block to skip the picker and open a terminal.");
-    switchRow(ctx, blocks, "Terminal", &st.picker_terminal, null);
-    switchRow(ctx, blocks, "Yazi", &st.picker_yazi, null);
-    switchRow(ctx, blocks, "Nvim", &st.picker_nvim, null);
-    switchRow(ctx, blocks, "Lazygit", &st.picker_lazygit, null);
-    switchRow(ctx, blocks, "File Browser", &st.picker_browser, null);
-    switchRow(ctx, blocks, "Viewer", &st.picker_viewer, null);
-    switchRow(ctx, blocks, "Markdown", &st.picker_markdown, null);
-    switchRow(ctx, blocks, "System", &st.picker_system, null);
+    inline for (@import("../blocks/catalog.zig").all) |block| {
+        if (block.kind != .web or @import("build_options").chromium) switchRow(ctx, blocks, block.name, &@field(st, block.setting), null);
+    }
     return p.as(gtk.Widget);
 }
 
@@ -942,7 +1030,7 @@ fn themeSaved(data: *anyopaque, old: ?[]const u8, path: []const u8) void {
     } else settings.setString(&settings.current.theme, value);
     // Also for a theme edited in place: its colors changed under the same name.
     app.themeChanged();
-    if (open_ctx) |ctx| rebuildThemes(ctx);
+    rebuildThemes();
 }
 
 fn newTheme(_: *gtk.Button, ctx: *Ctx) callconv(.c) void {
@@ -957,28 +1045,28 @@ fn editTheme(_: *gtk.Button, ct: *CustomTheme) callconv(.c) void {
 fn useTheme(_: *gtk.Button, ct: *CustomTheme) callconv(.c) void {
     settings.setString(&settings.current.theme, ct.value);
     ct.ctx.app.themeChanged();
-    rebuildThemes(ct.ctx);
+    rebuildThemes();
 }
 
 fn deleteTheme(_: *gtk.Button, ct: *CustomTheme) callconv(.c) void {
-    _ = glib.unlink(ct.path.ptr);
-    // Wherever it was picked goes back to following the host.
-    if (retarget(ct.value, "")) ct.ctx.app.themeChanged();
-    rebuildThemes(ct.ctx);
+    var buf: [300]u8 = undefined;
+    const title = std.fmt.bufPrintSentinel(&buf, "Delete {s}?", .{std.fs.path.basename(ct.path)}, 0) catch "Delete this theme?";
+    Question.ask(ct.ctx, title, "The theme's file is deleted. This can't be undone.", "Delete Theme", ct.path, &themeDeleted);
+}
+
+fn themeDeleted(app: *App, path: [:0]const u8) void {
+    _ = glib.unlink(path.ptr);
+    if (std.fmt.allocPrint(gpa, "file:{s}", .{path})) |value| {
+        defer gpa.free(value);
+        // Wherever it was picked goes back to following the host.
+        if (retarget(value, "")) app.themeChanged();
+    } else |_| {}
+    rebuildThemes();
 }
 
 /// Builds the Themes page again, after a custom theme comes or goes.
-fn rebuildThemes(ctx: *Ctx) void {
-    const stack = ctx.stack;
-    const index = comptime for (sections, 0..) |sec, i| {
-        if (std.mem.eql(u8, sec.title, "Themes")) break i;
-    } else unreachable;
-    // Not built yet: it will be made from the settings as they are when it's first shown.
-    if (!ctx.built[index]) return;
-    const shown = if (stack.getVisibleChildName()) |n| std.mem.eql(u8, std.mem.span(n), "Themes") else false;
-    if (stack.getChildByName("Themes")) |old| stack.remove(old);
-    _ = stack.addNamed(themesPage(ctx), "Themes");
-    if (shown) stack.setVisibleChildName("Themes");
+fn rebuildThemes() void {
+    if (open_ctx) |ctx| rebuildPage(ctx, comptime pageIndex("Themes"));
 }
 
 fn themesPage(ctx: *Ctx) *gtk.Widget {
@@ -1138,8 +1226,8 @@ fn themeGrid(ctx: *Ctx, p: *adw.PreferencesPage) void {
     theme_editor.list(&custom);
     var listed = !std.mem.startsWith(u8, settings.current.theme, "file:");
     for (custom.items) |path| {
-        var buf: [1100]u8 = undefined;
-        const value = std.fmt.bufPrint(&buf, "file:{s}", .{path}) catch continue;
+        const value = std.fmt.allocPrint(gpa, "file:{s}", .{path}) catch continue;
+        defer gpa.free(value);
         if (std.mem.eql(u8, value, settings.current.theme)) listed = true;
         themeCard(ctx, flow, &first, std.fs.path.stem(path), value);
     }
@@ -1273,12 +1361,14 @@ fn imported(source: ?*gobject.Object, result: *gio.AsyncResult, data: ?*anyopaqu
         app.toasts.addToast(adw.Toast.new("That file doesn't look like a Ghostty theme"));
         return;
     }
-    const value = std.fmt.allocPrint(gpa, "file:{s}", .{p}) catch return;
+    const copy = theme_editor.adopt(p) orelse return app.toast("The theme couldn't be copied into Renux's themes folder");
+    defer gpa.free(copy);
+    const value = std.fmt.allocPrint(gpa, "file:{s}", .{copy}) catch return;
     defer gpa.free(value);
     settings.setString(&settings.current.theme, value);
     app.themeChanged();
     // The page again, so the imported file has its own row with the check mark.
-    if (open_ctx) |ctx| rebuildThemes(ctx);
+    rebuildThemes();
 }
 
 // Terminal.
@@ -1323,7 +1413,7 @@ fn terminalPage(ctx: *Ctx) *gtk.Widget {
     const paste = group(p, "Copy and Paste");
     switchRow(ctx, paste, "Animation on copy", &settings.current.copy_animation, null);
     switchRow(ctx, paste, "Copy on select", &settings.current.copy_on_select, null);
-    switchRow(ctx, paste, "Ask before pasting several lines", &settings.current.paste_warning, null);
+    switchRow(ctx, paste, "Ask before pasting lines that may run", &settings.current.paste_warning, null);
     const files = group(p, "Files");
     const editor = adw.EntryRow.new();
     editor.as(adw.PreferencesRow).setTitle("Editor command");
@@ -1541,6 +1631,8 @@ fn fontChanged(ctx: *Ctx) void {
     const font = chosenFont(ctx, &buf) orelse return;
     if (std.mem.eql(u8, font, settings.current.font)) return;
     settings.setString(&settings.current.font, font);
+    // The size picked here is the size shown, whatever the text was zoomed to.
+    ctx.app.font_zoom = 0;
     showPreview(ctx);
     ctx.app.fontChanged();
     redrawArt(ctx);
@@ -1581,7 +1673,8 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     const views = group(p, "Views");
     switchRow(ctx, views, "Agent board", &st.agent_board, App.viewsChanged);
     switchRow(ctx, views, "Overview", &st.overview, App.viewsChanged);
-    noteSwitchRow(ctx, views, "Group spawned windows", "Windows a pane opens, such as an orchestrator's agents, sit under its window in the sidebar and fold away. Only on this computer's server", &st.group_spawned_windows, App.spawnedWindowsChanged);
+    // Which pane opened a window is only known on Linux.
+    if (@import("builtin").os.tag == .linux) noteSwitchRow(ctx, views, "Group spawned windows", "Windows a pane opens, such as an orchestrator's agents, sit under its window in the sidebar and fold away. Only on this computer's server", &st.group_spawned_windows, App.spawnedWindowsChanged);
     ctx.collapse_row = addSwitch(ctx, views, "Collapse spawned windows by default", "Start groups collapsed in the sidebar and on the Agent Board. Groups you expand stay open as new windows appear.", &st.collapse_spawned_windows, App.spawnedWindowsChanged);
     const board_view = group(p, "Agent Board");
     board_view.setDescription("Grouped nests local subagents under their parent. Hidden removes them from both the board and the activity panel.");
@@ -1605,8 +1698,6 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
 
 // Remote hosts.
 
-const HostRow = struct { ctx: *Ctx, index: usize };
-
 /// A saved host's row, which opens to change its name and icon. It finds the host by its
 /// address, which stays the same while the host is renamed.
 const HostEdit = struct {
@@ -1627,7 +1718,7 @@ comptime {
 
 /// The row for one saved host: its icon, name and address, with its name and icon to edit
 /// when it is opened.
-fn hostRow(ctx: *Ctx, g: *adw.PreferencesGroup, h: settings.Host, index: usize) void {
+fn hostRow(ctx: *Ctx, g: *adw.PreferencesGroup, h: settings.Host) void {
     const row = adw.ExpanderRow.new();
     if (gpa.dupeSentinel(u8, h.label, 0)) |z| {
         defer gpa.free(z);
@@ -1646,11 +1737,9 @@ fn hostRow(ctx: *Ctx, g: *adw.PreferencesGroup, h: settings.Host, index: usize) 
     remove.as(gtk.Widget).addCssClass("destructive-action");
     row.addSuffix(remove.as(gtk.Widget));
     g.add(row.as(gtk.Widget));
-    if (ctx.keep(HostRow{ .ctx = ctx, .index = index })) |hr| {
-        _ = gtk.Button.signals.clicked.connect(remove, *HostRow, &removeHost, hr, .{});
-    }
     const url = ctx.al().dupeSentinel(u8, h.url, 0) catch return;
     const edit = ctx.keep(HostEdit{ .ctx = ctx, .url = url, .row = row, .icon_slot = slot }) orelse return;
+    _ = gtk.Button.signals.clicked.connect(remove, *HostEdit, &removeHost, edit, .{});
 
     const name = adw.EntryRow.new();
     name.as(adw.PreferencesRow).setTitle("Name");
@@ -1732,7 +1821,8 @@ fn hostsPage(ctx: *Ctx) *gtk.Widget {
     switchRow(ctx, remote, "Use each remote host's own colors", &settings.current.remote_colors, App.remoteOptionsChanged);
     switchRow(ctx, remote, "Open remote links on this computer", &settings.current.remote_links_here, null);
     const g = group(p, "Remote Hosts");
-    for (settings.current.hosts.items, 0..) |h, i| hostRow(ctx, g, h, i);
+    ctx.hosts_listed = settings.current.hosts.items.len;
+    for (settings.current.hosts.items) |h| hostRow(ctx, g, h);
     if (settings.current.hosts.items.len == 0) {
         const row = adw.ActionRow.new();
         row.as(adw.PreferencesRow).setTitle("No saved hosts");
@@ -1752,17 +1842,23 @@ fn hostsPage(ctx: *Ctx) *gtk.Widget {
     return p.as(gtk.Widget);
 }
 
-fn removeHost(_: *gtk.Button, hr: *HostRow) callconv(.c) void {
-    const a = hr.ctx.app;
-    const saved = settings.current.hosts.items;
-    if (hr.index >= saved.len) return;
-    const url = saved[hr.index].url;
+fn removeHost(_: *gtk.Button, edit: *HostEdit) callconv(.c) void {
+    var buf: [512]u8 = undefined;
+    const title = std.fmt.bufPrintSentinel(&buf, "Remove {s}?", .{std.mem.span(edit.row.as(adw.PreferencesRow).getTitle())}, 0) catch "Remove this host?";
+    Question.ask(edit.ctx, title, "Disconnect and forget this host in Renux. Its sessions keep running on the server.", "Remove Host", edit.url, &hostRemoved);
+}
+
+fn hostRemoved(a: *App, url: [:0]const u8) void {
     for (a.hosts.items) |h| if (std.mem.eql(u8, h.server.url, url)) {
         a.removeHost(h);
         break;
     };
-    settings.removeHost(hr.index);
-    _ = hr.ctx.dialog.close();
+    for (settings.current.hosts.items, 0..) |h, i| if (std.mem.eql(u8, h.url, url)) {
+        settings.removeHost(i);
+        break;
+    };
+    // Other pages may have been about the host too.
+    if (open_ctx) |ctx| rebuildAll(ctx);
 }
 
 fn importHosts(_: *gtk.Button, ctx: *Ctx) callconv(.c) void {

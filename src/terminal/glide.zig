@@ -310,7 +310,7 @@ pub const Picture = struct {
         return p;
     }
 
-    fn unref(p: Picture) void {
+    pub fn unref(p: Picture) void {
         if (p.background) |n| n.unref();
         if (p.text) |n| n.unref();
     }

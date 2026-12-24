@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Renux Browser",
+  "version": "1.0",
+  "description": "Connect this temporary window to its Renux toolbar.",
+  "background": {"service_worker": "worker.js"},
+  "devtools_page": "devtools_page.html",
+  "permissions": ["nativeMessaging", "tabs", "webNavigation", "webRequest", "scripting", "downloads"],
+  "host_permissions": ["http://*/*", "https://*/*"]
+}

@@ -23,7 +23,7 @@ and 85 Mac settings names (215 total). The settings table is separate from termi
 | `pane.new_floating` | Already implemented, added palette fallback. |
 | `pane.minimize_floating` | Already implemented, added palette fallback. |
 | `pane.minimize_all_floating` | Already implemented, added palette fallback. |
-| `pane.move_to_tab` | Already implemented, with an index or a tab picker; added palette fallback. |
+| `pane.move_to_tab` | Already implemented, with an index or a tab picker that filters as you type; added palette fallback. |
 | `pane.move_to_new_tab` | Already implemented, added palette fallback. |
 | `pane.insert_path` | Already implemented, host-side browser; added palette fallback. |
 | `pane.go_to_directory` | Already implemented, host-side browser; added palette fallback. |
@@ -53,7 +53,8 @@ local route in the palette as in key bindings.
 
 Muting is client-local and lasts for this run. It does not alter the server's status or
 other clients' notifications. Host removal identifies the host captured when the dialog
-opened, even if selection changes before the answer. Quick Look and Switch Host use the same
-`filterdialog` builder, search keys, `goto-row`, `goto-detail` and `goto-kind` styling as
-Go to Anything. The existing close-session dialog now explicitly maps Escape to Cancel;
+opened, even if selection changes before the answer. Quick Look, Switch Host, Switch Session
+and Move Pane to Tab use the same `filterdialog` builder, search keys, `goto-row`,
+`goto-detail` and `goto-kind` styling as Go to Anything. The existing close-session dialog
+now explicitly maps Escape to Cancel;
 its default close-response ID had previously also been the destructive response ID.

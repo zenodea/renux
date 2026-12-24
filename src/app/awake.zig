@@ -13,12 +13,8 @@ pub fn working(info: BlockInfo) bool {
 fn needed(a: *App, enabled: bool) bool {
     if (!enabled) return false;
     for (a.hosts.items) |h| {
-        if (h.server.state != .online) continue;
-        // Session views exclude closed panes and sessions whose cached block details remain.
-        var views = h.server.views.valueIterator();
-        while (views.next()) |v| for (v.*.windows) |w| for (w.layers) |l| for (l.blocks) |b| {
-            if (h.server.blockInfo(b.id)) |info| if (working(info.*)) return true;
-        };
+        var blocks = h.liveBlocks();
+        while (blocks.next()) |b| if (working(b.info.*)) return true;
     }
     return false;
 }

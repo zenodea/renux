@@ -24,8 +24,8 @@ pub const Session = struct {
 };
 
 pub fn enter(v: *tv.TermView) bool {
-    if (v.editor) |e| if (e.visible()) {
-        v.server.notifyMessage("Use Nvim Visual mode and Ctrl+Shift+C to copy, or switch to the terminal view");
+    if (@import("../blocks/blocks.zig").View.of(v)) |b| if (b.visible()) {
+        v.server.notifyMessage(b.copyHint());
         return true;
     };
     if (v.copy_mode != null) return true;
@@ -47,9 +47,7 @@ pub fn exit(v: *tv.TermView) void {
     v.updateLiveTitle();
     if (v.term()) |live| {
         _ = live.render(true);
-        v.last_total = live.frame.scroll_total;
-        v.scroll_px = @as(f64, @floatFromInt(live.frame.rowsUp())) * v.cell_h;
-        v.scroll_target = v.scroll_px;
+        v.takeViewport(&live.frame);
     }
     v.widget().queueDraw();
     if (tv.on_mode_changed) |f| f();
@@ -61,9 +59,7 @@ fn sync(v: *tv.TermView) void {
     t.scrollToRow(s.mode.top);
     if (s.mode.selection(t.copyGrid())) |range| t.selectGrid(range) else t.clearSelection();
     _ = t.render(true);
-    v.last_total = t.frame.scroll_total;
-    v.scroll_px = @as(f64, @floatFromInt(t.frame.rowsUp())) * v.cell_h;
-    v.scroll_target = v.scroll_px;
+    v.takeViewport(&t.frame);
     v.widget().queueDraw();
     if (tv.on_mode_changed) |f| f();
 }

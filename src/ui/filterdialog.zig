@@ -5,7 +5,10 @@ const std = @import("std");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
 const adw = @import("adw");
+const glib = @import("glib");
 const gobject = @import("gobject");
+
+const gpa = std.heap.c_allocator;
 
 pub const Parts = struct {
     dialog: *adw.Dialog,
@@ -54,22 +57,78 @@ pub fn query(entry: *gtk.SearchEntry) []const u8 {
     return std.mem.span(entry.as(gtk.Editable).getText());
 }
 
-/// Whether a lower-case `haystack` holds every word of `text`, whatever their case and order.
-pub fn matchesWords(haystack: []const u8, text: []const u8) bool {
-    var words = std.mem.tokenizeScalar(u8, text, ' ');
-    while (words.next()) |w| if (!containsIgnoreCase(haystack, w)) return false;
-    return true;
+/// `text` without the difference between capital and small letters, in any alphabet. The caller
+/// frees it.
+pub fn fold(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (!std.unicode.utf8ValidateSlice(text)) return std.ascii.allocLowerString(a, text);
+    const folded = glib.utf8Casefold(@ptrCast(text.ptr), @intCast(text.len));
+    defer glib.free(folded);
+    return a.dupe(u8, std.mem.span(folded));
 }
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        for (needle, haystack[i..][0..needle.len]) |n, h| {
-            if (std.ascii.toLower(n) != h) break;
-        } else return true;
+/// What a row is searched by, folded: `parts` in a line, its title first. The caller frees it.
+pub fn searchText(a: std.mem.Allocator, parts: []const []const u8) ![]u8 {
+    const line = try std.mem.join(a, " ", parts);
+    defer a.free(line);
+    return fold(a, line);
+}
+
+/// How well a row's search text answers what's typed, both folded: 0 when it starts with it, 1
+/// when each word typed starts a word in it, 2 when one is only found inside a word. Null when a
+/// word isn't there at all.
+pub fn rank(haystack: []const u8, typed: []const u8) ?usize {
+    if (std.mem.startsWith(u8, haystack, std.mem.trim(u8, typed, " "))) return 0;
+    var worst: usize = 1;
+    var words = std.mem.tokenizeScalar(u8, typed, ' ');
+    while (words.next()) |w| {
+        if (startsWord(haystack, w)) continue;
+        if (std.mem.indexOf(u8, haystack, w) == null) return null;
+        worst = 2;
+    }
+    return worst;
+}
+
+fn startsWord(haystack: []const u8, needle: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, from, needle)) |at| : (from = at + 1) {
+        if (at == 0) return true;
+        const before = haystack[at - 1];
+        // Any byte past ASCII is taken for part of a letter.
+        if (before < 0x80 and !std.ascii.isAlphanumeric(before)) return true;
     }
     return false;
+}
+
+/// Shows the rows whose search text holds every word of `text` and selects the best match. The
+/// best come first, and equal ones keep the order of `items`, each of which has a `row` and its
+/// `haystack`. A row that is in the list but not in `items` stays above them.
+pub fn filter(list: *gtk.ListBox, items: anytype, text: []const u8) void {
+    const typed = fold(gpa, text) catch return;
+    defer gpa.free(typed);
+    var best: ?*gtk.ListBoxRow = null;
+    var best_place: usize = std.math.maxInt(usize);
+    for (items, 0..) |it, i| {
+        const found = rank(it.haystack, typed);
+        it.row.as(gtk.Widget).setVisible(@intFromBool(found != null));
+        const place = (found orelse continue) * items.len + i + 1;
+        it.row.as(gobject.Object).setData(place_key, @ptrFromInt(place));
+        if (place < best_place) {
+            best_place = place;
+            best = it.row;
+        }
+    }
+    // Setting the order also sorts the rows by it.
+    list.setSortFunc(&byPlace, null, null);
+    list.selectRow(best);
+    if (list.getAdjustment()) |adj| adj.setValue(adj.getLower());
+}
+
+const place_key = "renux-place";
+
+fn byPlace(a: *gtk.ListBoxRow, b: *gtk.ListBoxRow, _: ?*anyopaque) callconv(.c) c_int {
+    const x = @intFromPtr(a.as(gobject.Object).getData(place_key));
+    const y = @intFromPtr(b.as(gobject.Object).getData(place_key));
+    return @as(c_int, @intFromBool(x > y)) - @intFromBool(x < y);
 }
 
 /// The row to select after an arrow key, among `count` rows shown with the one at `at` selected.
@@ -127,17 +186,29 @@ fn reveal(list: *gtk.ListBox, row: *gtk.ListBoxRow) void {
     if (y < top) adj.setValue(y) else if (y + h > top + page) adj.setValue(y + h - page);
 }
 
-test "every word typed must be found" {
-    try std.testing.expect(matchesWords("pane close app.close-pane kill", "clo"));
-    try std.testing.expect(matchesWords("pane close app.close-pane kill", "KILL pane"));
-    try std.testing.expect(matchesWords("anything", ""));
-    try std.testing.expect(matchesWords("anything", "   "));
-    try std.testing.expect(!matchesWords("pane close", "close tab"));
-    try std.testing.expect(!matchesWords("ab", "abc"));
-    // Words of any length are matched whole, not cut short.
-    const long: [200]u8 = @splat('x');
-    try std.testing.expect(matchesWords(&long, &long));
-    try std.testing.expect(!matchesWords(long[0..199], &long));
+test "every word typed must be found, and the closest match ranks first" {
+    const row = "close pane app.close-pane kill";
+    try std.testing.expectEqual(@as(?usize, 0), rank(row, "clo"));
+    try std.testing.expectEqual(@as(?usize, 0), rank(row, " close p"));
+    try std.testing.expectEqual(@as(?usize, 1), rank(row, "kill pane"));
+    try std.testing.expectEqual(@as(?usize, 2), rank(row, "pane lose"));
+    try std.testing.expectEqual(@as(?usize, null), rank(row, "close tab"));
+    try std.testing.expectEqual(@as(?usize, 0), rank("anything", ""));
+    try std.testing.expectEqual(@as(?usize, 0), rank("anything", "   "));
+    try std.testing.expectEqual(@as(?usize, null), rank("ab", "abc"));
+    // A word inside another counts as a word start when it also starts one further on.
+    try std.testing.expectEqual(@as(?usize, 1), rank("a rebuild build", "build"));
+}
+
+test "capital and small letters are the same in any alphabet" {
+    const a = std.testing.allocator;
+    const row = try searchText(a, &.{ "Über uns", "ΣΕΛΙΔΑ" });
+    defer a.free(row);
+    for ([_][]const u8{ "über", "ÜBER", "σελιδα" }) |text| {
+        const typed = try fold(a, text);
+        defer a.free(typed);
+        try std.testing.expect(rank(row, typed) != null);
+    }
 }
 
 test "arrows stop at the ends of the list" {

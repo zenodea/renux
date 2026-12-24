@@ -7,6 +7,7 @@ const json = @import("../util/json.zig");
 const view = @import("view.zig");
 const lineage = @import("lineage.zig");
 const stream_mod = @import("stream.zig");
+const catalog = @import("../blocks/catalog.zig");
 const Control = control.Control;
 const Result = control.Result;
 const Stream = stream_mod.Stream;
@@ -37,13 +38,13 @@ pub const Binding = struct { keys: []const []const u8, action: []const u8, args:
 
 pub const ListedHost = struct { label: []const u8, url: []const u8 };
 
-/// An action from the person's Rex config that Renux can run, with the keys bound to it.
 /// Every server there is, for `Server.isLive`. Main thread only.
 var live: std.ArrayList(*const Server) = .empty;
 
 /// How many off-screen terminals a server keeps live; each holds its scrollback and a connection.
 const max_parked = 24;
 
+/// An action from the person's Rex config that Renux can run, with the keys bound to it.
 pub const Action = struct {
     name: []const u8,
     title: []const u8,
@@ -84,8 +85,16 @@ pub const BlockInfo = struct {
 
     drafts: ?*@import("../blocks/markdown/drafts.zig").Store = null,
     markdown_line: ?u32 = null,
+    // A local page belongs to the Rex block, not a temporary workspace card.
+    web_view: ?*@import("gtk").Widget = null,
+
+    fn releasePage(b: *BlockInfo) void {
+        if (b.web_view) |w| w.as(@import("gobject").Object).unref();
+        b.web_view = null;
+    }
 
     fn deinit(b: *BlockInfo) void {
+        b.releasePage();
         if (b.drafts) |drafts| drafts.release();
         b.drafts = null;
         inline for (.{ "status_app", "status_kind", "message", "task", "program", "folder", "title" }) |f| {
@@ -129,6 +138,8 @@ pub const Server = struct {
     /// The last error from an action, for showing to the person.
     message: std.ArrayList(u8) = .empty,
     reconnect_token: ?[]u8 = null,
+    /// The server kept this client's place while the connection was away.
+    resumed: bool = false,
     /// Whether a failed connection to this computer's server, reached by its socket, first
     /// runs `rex server start`, as the rex command does. Only until the first connection is
     /// made, and again when the person asks to retry, so a server they stop stays stopped.
@@ -161,6 +172,9 @@ pub const Server = struct {
     alert_kind: AlertKind = .done,
     /// Text a program put on the clipboard with OSC 52, for the window to place there.
     clipboard_text: std.ArrayList(u8) = .empty,
+    /// The pane last typed or clicked in, as a hash of its id, and when. See `justUsed`.
+    used_block: u64 = 0,
+    used_at: i64 = 0,
     host_colors: ?stream_mod.Colors = null,
     observer: ?Observer = null,
     keymap_arena: std.heap.ArenaAllocator = .init(gpa),
@@ -185,6 +199,13 @@ pub const Server = struct {
     prompt_presenter: ?PromptPresenter = null,
     /// Terminals kept live though their panes are off screen, oldest first. See `parkTerminal`.
     parked: std.ArrayList(*Stream) = .empty,
+    /// The blocks the Renux plugin can make on this host. Null until this connection has been
+    /// told, and again after one of them fails to start.
+    creators: ?Creators = null,
+    /// Asks for them once more soon after connecting, since the plugin may still be starting.
+    creators_timer: c_uint = 0,
+    /// The blocks that opened in a plain terminal instead, and said why once.
+    told_plain: std.EnumSet(SplitBlock) = .empty,
 
     pub fn create(url: []const u8, client_label: []const u8) !*Server {
         const s = try gpa.create(Server);
@@ -210,10 +231,12 @@ pub const Server = struct {
         @import("download.zig").cancelForServer(s);
         @import("fetch.zig").cancelForServer(s);
         @import("forward.zig").cancelForServer(s);
+        @import("../util/proc.zig").cancel(s);
         if (std.mem.indexOfScalar(*const Server, live.items, s)) |i| _ = live.swapRemove(i);
         s.wanted = false;
         s.observer = null;
         s.performer = null;
+        if (s.creators_timer != 0) _ = glib.Source.remove(s.creators_timer);
         if (s.retry_timer != 0) _ = glib.Source.remove(s.retry_timer);
         // Closing the connection fails every call still waiting, and their handlers use the server.
         // So it closes first, while all of the server is still here, and nothing is torn down
@@ -241,6 +264,7 @@ pub const Server = struct {
         s.alert_block.deinit(gpa);
         s.clipboard_text.deinit(gpa);
         s.overrides_arena.deinit();
+        s.forgetCreators();
         freeKeys(&s.fetching);
         freeKeys(&s.attached);
         // Closing the connection above failed every attach, which ran and freed its waiters.
@@ -350,7 +374,7 @@ pub const Server = struct {
         const H = struct {
             fn started(ctx: ?*anyopaque, _: ?[]const u8) void {
                 const server: *Server = @ptrCast(@alignCast(ctx.?));
-                if (!server.isLive() or !server.wanted) return;
+                if (!server.wanted) return;
                 if (server.control == null and server.attempt == null) server.startConnecting();
             }
         };
@@ -392,7 +416,12 @@ pub const Server = struct {
 
     /// Connects again right away, such as when the person asks to.
     pub fn retry(s: *Server) void {
-        if (s.attempt != null) return;
+        if (s.attempt) |c| {
+            // One the server has welcomed is in use or about to be; any other may be stuck.
+            if (c.welcomed) return;
+            s.attempt = null;
+            c.abandon();
+        }
         if (s.retry_timer != 0) _ = glib.Source.remove(s.retry_timer);
         s.retry_timer = 0;
         s.retries = 0;
@@ -406,7 +435,13 @@ pub const Server = struct {
         if (from != s.attempt) return;
         s.attempt = null;
         s.control = null;
+        s.forgetCreators();
         if (s.prompt_presenter) |p| p.dismiss(p.ctx, null);
+        // The old place may be what the server refused, so the next connection starts afresh.
+        if (from.refused) if (s.reconnect_token) |t| {
+            gpa.free(t);
+            s.reconnect_token = null;
+        };
         from.abandon();
         s.scheduleReconnect(reason);
     }
@@ -429,6 +464,7 @@ pub const Server = struct {
         if (s.reconnect_token) |t| gpa.free(t);
         s.reconnect_token = if (w.reconnect_token) |t| gpa.dupe(u8, t) catch null else null;
         s.noteRevision(w.api_revision);
+        s.resumed = w.resumed;
         if (!w.resumed) {
             freeKeys(&s.attached);
             // Nothing known from before is certain now: the server may have restarted, with its
@@ -465,8 +501,12 @@ pub const Server = struct {
                 s.skip_initial_views = false;
                 s.retries = 0;
                 s.setState(.online, "");
-                s.keepOnTailnet();
+                // A server that kept our place hasn't restarted.
+                if (!s.resumed) s.keepOnTailnet();
+                if (s.tracksSpawns()) forgetEndedSpawns();
                 s.fetchKeymap();
+                s.readCreators();
+                if (s.creators_timer == 0) s.creators_timer = glib.timeoutAddSeconds(5, &creatorsAgain, s);
                 if (s.only_window == null) s.call("server.version", no_args, void, {}, gotVersion);
                 s.notify(.sessions, null);
 
@@ -500,10 +540,11 @@ pub const Server = struct {
     fn onEvent(ctx: *anyopaque, c: *Control, kind: []const u8, payload: ?json.Value) void {
         const s: *Server = @ptrCast(@alignCast(ctx));
         if (c != s.control and c != s.attempt) return;
+        // Names and ids only: what an event carries can be a copied password or a prompt.
         if (std.c.getenv("RENUX_DEBUG") != null) {
-            const text = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch "";
-            defer gpa.free(text);
-            log.info("event {s}: {s}", .{ kind, text[0..@min(text.len, 300)] });
+            const event = json.get(payload, "event");
+            const inner = json.get(event, "payload");
+            log.info("event {s} {s} {s} {s} {s}", .{ kind, json.str(payload, "session_id") orelse "", json.str(event, "type") orelse "", json.str(inner, "block_id") orelse "", json.str(inner, "name") orelse "" });
         }
         if (eql(kind, "session_created")) {
             const session = json.get(payload, "session");
@@ -521,8 +562,9 @@ pub const Server = struct {
             s.call("session.list", no_args, void, {}, listed);
         } else if (eql(kind, "keymap_changed")) {
             // The server read its config again, such as after init.lua was saved: the keys and
-            // prefixes it binds may be new.
+            // prefixes it binds may be new, and so may the plugins it starts.
             s.fetchKeymap();
+            s.readCreators();
         } else if (eql(kind, "client_perform_requested")) {
             s.handlePerform(payload orelse return);
         } else if (eql(kind, "client_prompt_requested")) {
@@ -567,6 +609,7 @@ pub const Server = struct {
             const id = json.str(payload, "block_id") orelse return;
             if (s.blocks.fetchRemove(id)) |e| {
                 var info = e.value;
+                if (info.drafts) |drafts| drafts.closed = true;
                 info.deinit();
                 gpa.free(e.key);
             }
@@ -600,6 +643,21 @@ pub const Server = struct {
         return lineage.enabled.load(.monotonic) and std.mem.startsWith(u8, s.url, "unix://");
     }
 
+    /// Drops what is remembered of windows in sessions that ended while Renux wasn't running.
+    /// Only once every server on this computer has said which sessions it has.
+    fn forgetEndedSpawns() void {
+        // Hosts named for a test run aren't all the ones whose tabs are on record.
+        if (std.c.getenv("RENUX_SERVER") != null) return;
+        var ids: std.ArrayList([]const u8) = .empty;
+        defer ids.deinit(gpa);
+        for (live.items) |s| {
+            if (!std.mem.startsWith(u8, s.url, "unix://")) continue;
+            if (s.only_window != null or s.state != .online) return;
+            for (s.sessions.items) |session| ids.append(gpa, session.id) catch return;
+        }
+        if (ids.items.len > 0) lineage.keepSessions(ids.items);
+    }
+
     /// The reader needs the setting before the first short-lived Rex client connects.
     pub fn updateSpawnTracking() void {
         const st = &@import("../settings/settings.zig").current;
@@ -615,10 +673,7 @@ pub const Server = struct {
 
     pub fn markdownDrafts(s: *Server, block_id: []const u8) *@import("../blocks/markdown/drafts.zig").Store {
         const b = s.infoFor(block_id) orelse @panic("out of memory");
-        if (b.drafts == null) {
-            b.drafts = gpa.create(@import("../blocks/markdown/drafts.zig").Store) catch @panic("out of memory");
-            b.drafts.?.* = .{};
-        }
+        if (b.drafts == null) b.drafts = .create(s.url, block_id);
         b.drafts.?.refs += 1;
         return b.drafts.?;
     }
@@ -668,13 +723,14 @@ pub const Server = struct {
         } else if (eql(name, "clipboard_written")) {
             clipboardChanged();
             if (json.str(fields, "text")) |text| {
-                s.gotClipboard(text);
+                s.gotClipboard(block, text);
             } else if ((json.int(fields, "bytes") orelse 0) > 0) {
                 // Too large for the event; the server keeps it a while to be read.
                 const bytes = json.int(fields, "bytes").?;
                 if (bytes > 8 * 1024 * 1024) return s.showMessage("That copy is too large for the clipboard");
                 const id = json.int(fields, "id") orelse 0;
-                s.call("block.method", .{ .session_id = session_id, .block_id = block, .method = "clipboard_read", .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, u64, clipboard_generation, gotLargeCopy);
+                const own = gpa.dupe(u8, block) catch return;
+                s.call("block.method", .{ .session_id = session_id, .block_id = block, .method = "clipboard_read", .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, LargeCopy, .{ .block = own, .generation = clipboard_generation }, gotLargeCopy);
             }
             return;
         } else if (eql(name, "progress_report")) {
@@ -698,10 +754,22 @@ pub const Server = struct {
         s.notify(.block, block);
     }
 
-    fn gotClipboard(s: *Server, text: []const u8) void {
+    fn gotClipboard(s: *Server, block: []const u8, text: []const u8) void {
         s.clipboard_text.clearRetainingCapacity();
         s.clipboard_text.appendSlice(gpa, text) catch return;
-        s.notify(.clipboard, null);
+        s.notify(.clipboard, block);
+    }
+
+    fn noteUse(s: *Server, block_id: []const u8) void {
+        s.used_block = std.hash.Wyhash.hash(0, block_id);
+        s.used_at = glib.getMonotonicTime();
+    }
+
+    /// Whether the person typed or clicked in a block in the last few seconds, so that a copy
+    /// it makes is most likely theirs, even if they have left the pane since.
+    pub fn justUsed(s: *const Server, block_id: []const u8) bool {
+        if (s.used_at == 0 or glib.getMonotonicTime() - s.used_at > 5 * std.time.us_per_s) return false;
+        return s.used_block == std.hash.Wyhash.hash(0, block_id);
     }
 
     // All connected servers share one desktop clipboard on the UI thread.
@@ -715,10 +783,19 @@ pub const Server = struct {
         clipboard_generation +%= 1;
     }
 
-    fn gotLargeCopy(s: *Server, generation: *u64, r: Result) void {
-        if (generation.* != clipboard_generation) return;
+    /// A copy too large for its event, by the block that made it.
+    const LargeCopy = struct {
+        block: []u8,
+        generation: u64,
+        fn deinit(c: *LargeCopy) void {
+            gpa.free(c.block);
+        }
+    };
+
+    fn gotLargeCopy(s: *Server, copy: *LargeCopy, r: Result) void {
+        if (copy.generation != clipboard_generation) return;
         switch (r) {
-            .ok => |p| if (json.str(p, "data")) |d| s.gotClipboard(d),
+            .ok => |p| if (json.str(p, "data")) |d| s.gotClipboard(copy.block, d),
             .err => s.showMessage("Couldn't copy that text from the server"),
         }
     }
@@ -728,12 +805,12 @@ pub const Server = struct {
         defer s.clipboard_text.deinit(gpa);
         const copy_result = try std.json.parseFromSlice(json.Value, std.testing.allocator, "{\"data\":\"remote\"}", .{});
         defer copy_result.deinit();
-        var generation = clipboard_generation;
-        s.gotLargeCopy(&generation, .{ .ok = copy_result.value });
+        var copy: LargeCopy = .{ .block = &.{}, .generation = clipboard_generation };
+        s.gotLargeCopy(&copy, .{ .ok = copy_result.value });
         try std.testing.expectEqualStrings("remote", s.clipboard_text.items);
         clipboardChanged();
-        s.gotClipboard("newer");
-        s.gotLargeCopy(&generation, .{ .ok = copy_result.value });
+        s.gotClipboard("b", "newer");
+        s.gotLargeCopy(&copy, .{ .ok = copy_result.value });
         try std.testing.expectEqualStrings("newer", s.clipboard_text.items);
     }
 
@@ -1115,7 +1192,20 @@ pub const Server = struct {
     }
 
     fn dropView(s: *Server, id: []const u8) void {
-        if (s.views.fetchRemove(id)) |e| e.value.destroy();
+        if (s.views.fetchRemove(id)) |e| {
+            s.releaseMissingPages(e.value, null);
+            e.value.destroy();
+        }
+    }
+
+    // A session may vanish, or a block may close while disconnected,
+    // without a block_closed event reaching this client.
+    fn releaseMissingPages(s: *Server, old: *const view.SessionView, next: ?*const view.SessionView) void {
+        for (old.windows) |w| for (w.layers) |layer| for (layer.blocks) |block| {
+            if (!eql(block.flavor, web_flavor)) continue;
+            if (next) |v| if (v.windowOf(block.id) != null) continue;
+            if (s.blockInfo(block.id)) |info| info.releasePage();
+        };
     }
 
     fn dropViewsOfGoneSessions(s: *Server) void {
@@ -1171,12 +1261,8 @@ pub const Server = struct {
     }
 
     fn applyView(s: *Server, payload: ?json.Value) void {
-        if (std.c.getenv("RENUX_DEBUG") != null) {
-            const text = std.json.Stringify.valueAlloc(gpa, payload, .{}) catch "";
-            defer gpa.free(text);
-            log.info("view: {s}", .{text[0..@min(text.len, 600)]});
-        }
         const v = (view.parse(payload) catch return) orelse return;
+        if (std.c.getenv("RENUX_DEBUG") != null) log.info("view: {s} revision {d}, {d} windows", .{ v.session_id, v.revision, v.windows.len });
         if (!s.hasSession(v.session_id)) {
             v.destroy();
             return;
@@ -1195,6 +1281,7 @@ pub const Server = struct {
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
         if (entry.found_existing) {
             const old = entry.value_ptr.*;
+            s.releaseMissingPages(old, v);
             // Keep local reminders across layout changes, but not after a window closes.
             for (old.windows) |w| if (w.unread) {
                 if (v.window(w.id)) |next| next.unread = true;
@@ -1230,10 +1317,10 @@ pub const Server = struct {
         for (w.layers) |l| for (l.blocks) |blk| {
             if (blk.isTerminal()) {
                 s.readDetails(session_id, blk.id);
-            } else if (pluginProgram(blk.flavor)) |program| {
+            } else if (SplitBlock.ofFlavor(blk.flavor)) |program| {
                 // Plugin blocks have no shell process endpoint to supply the pane icon.
                 const info = s.infoFor(blk.id) orelse continue;
-                if (info.program == null) setStr(&info.program, @tagName(program));
+                if (info.program == null) setStr(&info.program, if (program == .web) program.label() else @tagName(program));
             }
         };
     }
@@ -1446,6 +1533,7 @@ pub const Server = struct {
             return;
         };
         if (std.c.getenv("RENUX_DEBUG") != null) log.info("key to {s}", .{block_id});
+        s.noteUse(block_id);
         c.fire("client.key", .{ .session_id = session_id, .block_id = block_id, .key = key });
     }
 
@@ -1455,6 +1543,7 @@ pub const Server = struct {
             log.warn("key dropped: not connected", .{});
             return;
         };
+        s.noteUse(block_id);
         c.fire("client.key", .{ .session_id = session_id, .block_id = block_id, .key = key, .prefix = prefix });
     }
 
@@ -1559,17 +1648,25 @@ pub const Server = struct {
         s.newShell(sid, target, .{ .text = fallback, .nvim = .{ .path = path, .line = @min(line orelse 1, std.math.maxInt(i32)) } });
     }
 
-    /// Folders (and files, if asked) in a directory as the terminal's shell sees it. `readable`
-    /// is whether there is a folder there that Rex could read.
+    /// What came of listing a directory, as Rex says it. `failed` is no answer at all.
+    pub const DirStatus = enum { ok, missing, not_dir, denied, failed };
+
+    /// Folders (and files, if asked) in a directory as the terminal's shell sees it. `truncated`
+    /// is whether Rex left some of them out.
     pub const DirList = struct {
         ctx: *anyopaque,
-        done: *const fn (ctx: *anyopaque, path: []const u8, names: []const []const u8, files: []const bool, readable: bool) void,
+        done: *const fn (ctx: *anyopaque, path: []const u8, names: []const []const u8, files: []const bool, status: DirStatus, truncated: bool) void,
     };
     /// The most entries a listing brings.
     pub const dir_limit = 400;
 
     pub fn listDir(s: *Server, session_id: []const u8, block_id: []const u8, path: []const u8, with_files: bool, cb: DirList) void {
-        s.call("com.superlogical.terminal.list_dir", .{ .session_id = session_id, .block_id = block_id, .args = .{ .path = path, .files = with_files, .limit = dir_limit } }, DirList, cb, gotDir);
+        s.call("com.superlogical.terminal.list_dir", .{ .session_id = session_id, .block_id = block_id, .args = .{ .path = json.Text{ .bytes = path }, .files = with_files, .limit = dir_limit } }, DirList, cb, gotDir);
+    }
+
+    /// As `listDir`, for only the names that start with `prefix`, to find what it left out.
+    pub fn findInDir(s: *Server, session_id: []const u8, block_id: []const u8, path: []const u8, prefix: []const u8, with_files: bool, cb: DirList) void {
+        s.call("com.superlogical.terminal.list_dir", .{ .session_id = session_id, .block_id = block_id, .args = .{ .path = path, .prefix = prefix, .files = with_files, .limit = dir_limit } }, DirList, cb, gotDir);
     }
 
     fn gotDir(_: *Server, cb: *DirList, r: Result) void {
@@ -1584,20 +1681,22 @@ pub const Server = struct {
                     names.append(gpa, name) catch break;
                     files.append(gpa, json.boolean(e, "file") orelse false) catch break;
                 }
-                cb.done(cb.ctx, json.str(payload, "path") orelse "", names.items, files.items, std.mem.eql(u8, json.str(payload, "status") orelse "", "ok"));
+                const status = std.meta.stringToEnum(DirStatus, json.str(payload, "status") orelse "") orelse .failed;
+                cb.done(cb.ctx, json.str(payload, "path") orelse "", names.items, files.items, status, json.boolean(payload, "truncated") orelse false);
             },
-            .err => cb.done(cb.ctx, "", &.{}, &.{}, false),
+            .err => cb.done(cb.ctx, "", &.{}, &.{}, .failed, false),
         }
     }
 
     /// Types text into a terminal as if from the keyboard.
     pub fn writeText(s: *Server, session_id: []const u8, block_id: []const u8, text: []const u8) void {
-        s.act(session_id, "block.method", .{ .session_id = session_id, .block_id = block_id, .method = "write", .args = .{ .data = text } });
+        s.act(session_id, "block.method", .{ .session_id = session_id, .block_id = block_id, .method = "write", .args = .{ .data = json.Text{ .bytes = text } } });
     }
 
     pub fn paste(s: *Server, session_id: []const u8, block_id: []const u8, text: []const u8) void {
         const c = s.control orelse return;
-        c.fire("block.event", .{ .session_id = session_id, .block_id = block_id, .event = .{ .type = "paste", .payload = .{ .text = text } } });
+        s.noteUse(block_id);
+        c.fire("block.event", .{ .session_id = session_id, .block_id = block_id, .event = .{ .type = "paste", .payload = .{ .text = json.Text{ .bytes = text } } } });
     }
 
     pub fn sendFocus(s: *Server, session_id: []const u8, block_id: []const u8, focused: bool) void {
@@ -1621,6 +1720,8 @@ pub const Server = struct {
 
     pub fn sendMouse(s: *Server, session_id: []const u8, block_id: []const u8, action: []const u8, button: []const u8, col: u16, row: u16, mods: []const u8) void {
         const c = s.control orelse return;
+        // The pointer only passing over a pane isn't use of it.
+        if (eql(action, "press") or eql(action, "release")) s.noteUse(block_id);
         c.fire("block.event", .{ .session_id = session_id, .block_id = block_id, .event = .{ .type = "mouse", .payload = .{
             .action = action,
             .button = button,
@@ -1704,54 +1805,93 @@ pub const Server = struct {
         try std.testing.expectEqualStrings("1", shellLayout("https://host", null).block.options.?.env.?.RIP_CLIPBOARD_OSC52);
     }
 
-    pub const SplitBlock = enum {
-        terminal,
-        yazi,
-        nvim,
-        lazygit,
-        browser,
-        viewer,
-        markdown,
-        system,
+    pub const SplitBlock = catalog.Kind;
+    pub const nvim_flavor = catalog.nvim_flavor;
+    pub const markdown_flavor = catalog.markdown_flavor;
+    pub const web_flavor = catalog.web_flavor;
 
-        fn label(kind: SplitBlock) []const u8 {
-            return switch (kind) {
-                .system => "System",
-                .markdown => "Markdown",
-                else => @tagName(kind),
-            };
-        }
-    };
-    pub const nvim_flavor = "dev.renux.nvim.editor";
-    pub const markdown_flavor = "dev.renux.markdown.document";
-
-    const plugins = [_]struct { kind: SplitBlock, flavor: []const u8 }{
-        .{ .kind = .nvim, .flavor = nvim_flavor },
-        .{ .kind = .yazi, .flavor = "dev.renux.yazi.browser" },
-        .{ .kind = .lazygit, .flavor = "dev.renux.lazygit.repository" },
-        .{ .kind = .markdown, .flavor = markdown_flavor },
-        .{ .kind = .system, .flavor = "dev.renux.system.monitor" },
-    };
-
-    fn pluginProgram(flavor: []const u8) ?SplitBlock {
-        for (plugins) |plugin| if (eql(flavor, plugin.flavor)) return plugin.kind;
-        return null;
+    pub fn supportsBrowser(s: *const Server) bool {
+        return @import("build_options").chromium and s.ssh == null and std.mem.startsWith(u8, s.url, "unix://");
     }
 
-    fn pluginFlavor(kind: SplitBlock) ?[]const u8 {
-        for (plugins) |plugin| if (kind == plugin.kind) return plugin.flavor;
-        return null;
-    }
+    const Creators = struct {
+        ready: std.EnumSet(SplitBlock) = .empty,
+        /// Why the plugin can't make one of its blocks here, such as a missing program.
+        reasons: std.EnumArray(SplitBlock, ?[]u8) = .initFill(null),
 
-    fn availableFlavor(creators: ?json.Value, kind: SplitBlock) ?[]const u8 {
-        const wanted = pluginFlavor(kind) orelse return null;
-        for (json.array(creators, "creators")) |creator| {
-            if (json.get(creator, "availability") != null) continue;
-            for (json.array(creator, "flavors")) |flavor| {
-                if (eql(json.str(flavor, "flavor") orelse "", wanted)) return wanted;
+        fn read(payload: ?json.Value) Creators {
+            var found: Creators = .{};
+            for (json.array(payload, "creators")) |creator| {
+                const why = unavailable(creator);
+                for (json.array(creator, "flavors")) |flavor| {
+                    const kind = SplitBlock.ofFlavor(json.str(flavor, "flavor") orelse continue) orelse continue;
+                    if (why) |reason| setStr(found.reasons.getPtr(kind), reason) else found.ready.insert(kind);
+                }
             }
+            return found;
         }
-        return null;
+
+        /// Why a creator can't make blocks just now, or null when it can.
+        fn unavailable(creator: json.Value) ?[]const u8 {
+            const availability = json.get(creator, "availability");
+            const state = json.str(availability, "state") orelse return null;
+            if (eql(state, "available")) return null;
+            return json.str(availability, "reason") orelse json.str(availability, "message") orelse "";
+        }
+
+        fn deinit(c: *Creators) void {
+            for (&c.reasons.values) |*reason| setStr(reason, null);
+        }
+    };
+
+    fn forgetCreators(s: *Server) void {
+        if (s.creators) |*known| known.deinit();
+        s.creators = null;
+    }
+
+    fn readCreators(s: *Server) void {
+        if (s.control != null) s.call("block_creator.list", no_args, void, {}, gotCreators);
+    }
+
+    fn creatorsAgain(data: ?*anyopaque) callconv(.c) c_int {
+        const s: *Server = @ptrCast(@alignCast(data.?));
+        s.creators_timer = 0;
+        s.recheckCreators();
+        return 0;
+    }
+
+    fn gotCreators(s: *Server, _: *void, r: Result) void {
+        s.keepCreators(r);
+    }
+
+    fn keepCreators(s: *Server, r: Result) void {
+        const found: Creators = switch (r) {
+            .ok => |payload| .read(payload),
+            // A server too old for the question has no plugin blocks. No answer says nothing.
+            .err => |e| if (eql(e.code, "timeout") or eql(e.code, "disconnected")) return else .{},
+        };
+        s.forgetCreators();
+        s.creators = found;
+    }
+
+    /// Whether a picker should offer this block here. Without the plugin, Nvim, Yazi, Lazygit
+    /// and System still open in a plain terminal.
+    pub fn canCreate(s: *const Server, kind: SplitBlock) bool {
+        if (kind == .web and !s.supportsBrowser()) return false;
+        if (!kind.info().plugin_only) return true;
+        const known = if (s.creators) |*c| c else return true;
+        return known.ready.contains(kind);
+    }
+
+    /// For a picker about to open: a host that lacks a block may have been given it since, so
+    /// ask again, for the next time.
+    pub fn recheckCreators(s: *Server) void {
+        if (s.creators) |*known| {
+            for (&catalog.all) |*block| {
+                if (block.plugin_only and !known.ready.contains(block.kind)) break;
+            } else return;
+        }
+        s.readCreators();
     }
 
     const HostFile = struct {
@@ -1759,9 +1899,9 @@ pub const Server = struct {
         path: []const u8,
 
         pub fn jsonStringify(file: HostFile, jw: anytype) !void {
-            if (file.cwd) |dir| return jw.write(.{ .cwd = dir, .path = file.path });
+            if (file.cwd) |dir| return jw.write(.{ .cwd = dir, .path = json.Text{ .bytes = file.path } });
             // Omitting cwd tells the plugin to use the host's home directory.
-            return jw.write(.{ .path = file.path });
+            return jw.write(.{ .path = json.Text{ .bytes = file.path } });
         }
 
         // Resolve on the pane's host, never against Renux's own directory.
@@ -1794,14 +1934,17 @@ pub const Server = struct {
                 .label = l.kind.label(),
                 .options = file,
             } });
-            if (l.native_flavor) |flavor| return jw.write(.{ .block = .{
-                .flavor = flavor,
-                .label = l.kind.label(),
-                .options = if (cwd) |path| .{ .cwd = path } else null,
-            } });
+            if (l.native_flavor) |flavor| {
+                if (l.kind == .web) return jw.write(.{ .block = .{ .flavor = flavor, .label = l.kind.label() } });
+                return jw.write(.{ .block = .{
+                    .flavor = flavor,
+                    .label = l.kind.label(),
+                    .options = if (cwd) |path| .{ .cwd = path } else null,
+                } });
+            }
             switch (l.kind) {
                 .terminal => try jw.write(l.shell),
-                .markdown => unreachable, // splitCreators reports a missing plugin before sending.
+                .markdown, .web => unreachable, // creatorsKnown reports a missing plugin before sending.
                 .system => try jw.write(.{ .block = .{
                     .flavor = l.shell.block.flavor,
                     .label = "System",
@@ -1821,7 +1964,7 @@ pub const Server = struct {
                         .env = if (options) |o| o.env else null,
                     },
                 } }),
-                .browser => try jw.write(.{ .block = .{
+                .files => try jw.write(.{ .block = .{
                     .flavor = "com.superlogical.fs.browser",
                     .options = if (cwd) |path| .{ .working_dir = path } else null,
                 } }),
@@ -1837,7 +1980,7 @@ pub const Server = struct {
         const a = std.testing.allocator;
         const cwd = "/work/a b";
         for (std.enums.values(SplitBlock)) |kind| {
-            if (kind == .markdown) continue;
+            if (kind == .markdown or kind == .web) continue;
             const layout = SplitLayout{ .kind = kind, .shell = shellLayout("ssh://host", cwd) };
             const text = try std.json.Stringify.valueAlloc(a, layout, .{});
             defer a.free(text);
@@ -1850,9 +1993,9 @@ pub const Server = struct {
                     try std.testing.expectEqualStrings("sh", json.array(options, "command")[0].string);
                     try std.testing.expectEqualStrings(cwd, json.str(options, "cwd").?);
                 },
-                .browser, .viewer => {
-                    try std.testing.expectEqualStrings(if (kind == .browser) "com.superlogical.fs.browser" else "com.superlogical.viewer.file", json.str(block, "flavor").?);
-                    try std.testing.expectEqualStrings(cwd, json.str(options, if (kind == .browser) "working_dir" else "path").?);
+                .files, .viewer => {
+                    try std.testing.expectEqualStrings(if (kind == .files) "com.superlogical.fs.browser" else "com.superlogical.viewer.file", json.str(block, "flavor").?);
+                    try std.testing.expectEqualStrings(cwd, json.str(options, if (kind == .files) "working_dir" else "path").?);
                     try std.testing.expectEqual(1, options.?.object.count());
                 },
                 else => {
@@ -1872,24 +2015,40 @@ pub const Server = struct {
 
     test "only available plugin flavors replace the matching program" {
         const a = std.testing.allocator;
-        const catalog = try std.json.parseFromSlice(json.Value, a,
-            \\{"creators":[{"availability":{"state":"unavailable"},"flavors":[{"flavor":"dev.renux.nvim.editor"}]},{"flavors":[{"flavor":"dev.renux.yazi.browser"}]}]}
+        const list = try std.json.parseFromSlice(json.Value, a,
+            \\{"creators":[{"availability":{"state":"unavailable","reason":"nvim not found"},"flavors":[{"flavor":"dev.renux.nvim.editor"}]},
+            \\{"flavors":[{"flavor":"dev.renux.yazi.browser"}]},{"availability":null,"flavors":[{"flavor":"dev.renux.markdown.document"}]},
+            \\{"availability":{"state":"available"},"flavors":[{"flavor":"dev.renux.system.monitor"}]}]}
         , .{});
-        defer catalog.deinit();
-        try std.testing.expect(availableFlavor(catalog.value, .nvim) == null);
-        try std.testing.expect(availableFlavor(catalog.value, .lazygit) == null);
-        try std.testing.expectEqualStrings("dev.renux.yazi.browser", availableFlavor(catalog.value, .yazi).?);
-        for (plugins) |app| {
-            try std.testing.expectEqual(app.kind, pluginProgram(app.flavor).?);
-            const layout = SplitLayout{ .kind = app.kind, .shell = shellLayout("ssh://host", "/project"), .native_flavor = app.flavor };
+        defer list.deinit();
+        var url = "ssh://host".*;
+        var s: Server = .{ .url = &url, .client_label = &.{} };
+        try std.testing.expect(s.canCreate(.markdown));
+        s.keepCreators(.{ .ok = list.value });
+        defer s.forgetCreators();
+        try std.testing.expect(s.creators.?.ready.eql(.initMany(&.{ .yazi, .markdown, .system })));
+        try std.testing.expectEqualStrings("nvim not found", s.creators.?.reasons.get(.nvim).?);
+        // The TUI opens without the plugin. A remote host never offers the Chromium pane.
+        try std.testing.expect(s.canCreate(.nvim) and s.canCreate(.markdown) and !s.canCreate(.web));
+        s.keepCreators(.{ .err = .{ .code = "timeout", .message = "" } });
+        try std.testing.expect(s.creators.?.ready.contains(.yazi));
+        s.keepCreators(.{ .err = .{ .code = "unknown_method", .message = "" } });
+        try std.testing.expect(s.canCreate(.lazygit) and !s.canCreate(.markdown));
+        for (catalog.all) |app| {
+            const flavor = app.flavor orelse continue;
+            try std.testing.expectEqual(app.kind, SplitBlock.ofFlavor(flavor).?);
+            const layout = SplitLayout{ .kind = app.kind, .shell = shellLayout("ssh://host", "/project"), .native_flavor = flavor };
             const text = try std.json.Stringify.valueAlloc(a, layout, .{});
             defer a.free(text);
             const parsed = try std.json.parseFromSlice(json.Value, a, text, .{});
             defer parsed.deinit();
             const block = json.get(parsed.value, "block");
-            try std.testing.expectEqualStrings(app.flavor, json.str(block, "flavor").?);
+            try std.testing.expectEqualStrings(flavor, json.str(block, "flavor").?);
             try std.testing.expectEqualStrings(app.kind.label(), json.str(block, "label").?);
-            try std.testing.expectEqualStrings("/project", json.str(json.get(block, "options"), "cwd").?);
+            if (app.kind == .web) {
+                try std.testing.expectEqualStrings("Browser", json.str(block, "label").?);
+                try std.testing.expect(json.get(block, "options") == null);
+            } else try std.testing.expectEqualStrings("/project", json.str(json.get(block, "options"), "cwd").?);
         }
     }
 
@@ -1916,7 +2075,7 @@ pub const Server = struct {
 
     test "without a known directory file panes leave options to Rex" {
         const a = std.testing.allocator;
-        for ([_]SplitBlock{ .browser, .viewer }) |kind| {
+        for ([_]SplitBlock{ .files, .viewer }) |kind| {
             const layout = SplitLayout{ .kind = kind, .shell = shellLayout("ssh://host", null) };
             const text = try std.json.Stringify.valueAlloc(a, layout, .{});
             defer a.free(text);
@@ -1926,7 +2085,8 @@ pub const Server = struct {
         }
     }
 
-    pub const SplitRequest = struct { id: usize, failed: *const fn (usize) void };
+    /// `cancelled` tells whether the person dismissed the picker since. It says so only once.
+    pub const SplitRequest = struct { id: usize, failed: *const fn (usize) void, cancelled: *const fn (usize) bool };
     pub const WindowRequest = struct { id: usize, created: *const fn (usize, []const u8) void };
 
     const MarkdownLink = struct {
@@ -1942,6 +2102,12 @@ pub const Server = struct {
 
         fn failed(target: ShellTarget) void {
             if (target == .split) if (target.split.request) |req| req.failed(req.id);
+        }
+
+        fn cancelled(target: ShellTarget) bool {
+            if (target != .split) return false;
+            const req = target.split.request orelse return false;
+            return req.cancelled(req.id);
         }
     };
 
@@ -1975,6 +2141,18 @@ pub const Server = struct {
         fn release(p: *NewShell) void {
             var arena = p.arena;
             arena.deinit();
+        }
+
+        fn say(p: *NewShell, comptime fmt: []const u8, args: anytype) void {
+            p.server.showMessage(std.fmt.allocPrint(p.arena.allocator(), fmt, args) catch return);
+        }
+
+        /// Says once for each kind of block why it opens in a plain terminal here.
+        fn sayPlain(p: *NewShell, reason: []const u8) void {
+            const block = p.kind();
+            if (p.server.told_plain.contains(block)) return;
+            p.server.told_plain.insert(block);
+            p.say("{s} opened in a plain terminal: {s}", .{ block.label(), reason });
         }
     };
 
@@ -2023,20 +2201,41 @@ pub const Server = struct {
             defer p.fail();
             return s.showMessage(f.message);
         }
+        if (p.kind() == .web and !s.supportsBrowser()) {
+            defer p.fail();
+            return s.showMessage("Browser needs a local Rex connection and a Renux build with Chromium support");
+        }
         // Discover optional creators on the target server. Ordinary splits skip this call.
-        if (pluginFlavor(p.kind()) != null) {
+        if (p.kind().info().flavor != null) {
+            // The plugin may have started since the host was asked, so only a yes is kept.
+            if (s.creators) |*known| if (known.ready.contains(p.kind())) return creatorsKnown(p);
             if (s.control) |c| return c.callTimeout("block_creator.list", no_args, 1_000, control.Callback.of(NewShell, p, splitCreators));
         }
         shellSource(p);
     }
 
     fn splitCreators(p: *NewShell, r: Result) void {
-        if (r == .ok) p.native_flavor = availableFlavor(r.ok, p.kind());
-        if (p.native_flavor == null and p.kind() == .markdown) {
-            defer p.fail();
-            if (p.target == .split) if (p.target.split.link) |link| return link.fallback(p.server, p.session_id, p.target.split.anchor, link.path, link.line);
-            return p.server.showMessage("Markdown requires the Renux block plugin on this Rex host");
+        p.server.keepCreators(r);
+        creatorsKnown(p);
+    }
+
+    fn creatorsKnown(p: *NewShell) void {
+        const s = p.server;
+        const block = p.kind().info();
+        const known = if (s.creators) |*c| c else null;
+        if (known) |c| {
+            if (c.ready.contains(block.kind)) p.native_flavor = block.flavor;
         }
+        if (p.native_flavor != null) return shellSource(p);
+        const reason = if (known) |c| c.reasons.get(block.kind) orelse "" else "";
+        if (block.plugin_only) {
+            defer p.fail();
+            if (p.target == .split) if (p.target.split.link) |link| return link.fallback(s, p.session_id, p.target.split.anchor, link.path, link.line);
+            if (known == null) return s.showMessage("This Rex host didn't say which blocks it has. Try again.");
+            if (reason.len != 0) return p.say("{s} isn't available on this Rex host: {s}", .{ block.name, reason });
+            return p.say("To use {s}, install or update the Renux block plugin on this Rex host", .{block.name});
+        }
+        if (reason.len != 0) p.sayPlain(reason);
         shellSource(p);
     }
 
@@ -2051,6 +2250,8 @@ pub const Server = struct {
             defer p.fail();
             return s.showMessage("Not connected to the server");
         };
+        // Browser has no working directory. Skip the process or plugin state query.
+        if (p.kind() == .web) return sendShell(c, p, null);
         const block = near orelse return sendShell(c, p, null);
         // Process cwd is live on the host and does not require shell integration.
         p.source_block = switch (p.target) {
@@ -2058,7 +2259,7 @@ pub const Server = struct {
             else => p.arena.allocator().dupe(u8, block) catch null,
         };
         if (s.sessionView(p.session_id)) |v| if (v.windowOf(block)) |w| {
-            if (pluginProgram(w.findBlock(block).?.flavor) != null) {
+            if (SplitBlock.ofFlavor(w.findBlock(block).?.flavor) != null) {
                 return c.callTimeout("block.method", .{ .session_id = p.session_id, .block_id = block, .method = "state", .args = no_args }, 1_000, control.Callback.of(NewShell, p, shellDirectory));
             }
         };
@@ -2086,7 +2287,7 @@ pub const Server = struct {
         const info = s.blocks.getPtr(block) orelse return sendShell(c, p, null);
         const folder = info.folder orelse return sendShell(c, p, null);
         var buf: [2048]u8 = undefined;
-        sendShell(c, p, folderPath(&buf, folder));
+        sendShell(c, p, s.ownFolder(&buf, folder));
     }
 
     fn processDirectory(result: ?json.Value) ?[]const u8 {
@@ -2137,6 +2338,7 @@ pub const Server = struct {
     }
 
     fn sendShell(c: *Control, p: *NewShell, cwd: ?[]const u8) void {
+        if (p.target.cancelled()) return p.fail();
         const layout = prepareLayout(p, cwd) catch {
             defer p.fail();
             return p.server.showMessage(if (p.nvim != null) "Cannot determine the folder for this file" else "Cannot determine the folder for this Markdown link");
@@ -2168,12 +2370,32 @@ pub const Server = struct {
         s.newShell(sid, .{ .split = .{ .anchor = bid, .horizontal = true, .before = false, .block = .markdown, .follow = true } }, null);
     }
 
+    /// Whether the plugin couldn't read the file it was given. Older plugins say so only in words.
+    fn unreadable(e: control.Failure) bool {
+        return eql(e.code, "file_unreadable") or std.mem.indexOf(u8, e.message, "Cannot read file") != null;
+    }
+
     fn shellCreated(p: *NewShell, r: Result) void {
+        if (r == .err and p.native_flavor != null and !unreadable(r.err)) {
+            // The plugin may have stopped since it was asked what it can make.
+            p.server.forgetCreators();
+            p.server.readCreators();
+            if (eql(r.err.code, "unavailable") and !p.kind().info().plugin_only) {
+                p.sayPlain(r.err.message);
+                p.native_flavor = null;
+                return shellSource(p);
+            }
+        }
         defer if (r == .ok) p.release() else p.fail();
+        if (r == .ok and p.target.cancelled()) {
+            // The picker was dismissed while Rex made the split, so take it back.
+            for (json.array(r.ok, "block_ids")) |id| if (id == .string) p.server.closeBlock(p.session_id, id.string);
+            return;
+        }
         if (r == .err and p.target == .split) if (p.target.split.link) |link| {
             // Try the exact spelling first. Only retry the conventional README
             // spelling on a file read failure, never a timed-out split.
-            if (std.mem.indexOf(u8, r.err.message, "Cannot read file") != null) {
+            if (unreadable(r.err)) {
                 const name = std.fs.path.basenamePosix(link.path);
                 if (std.ascii.eqlIgnoreCase(name, "README.md") and !eql(name, "README.md")) {
                     const canonical = std.mem.concat(p.arena.allocator(), u8, &.{ link.path[0 .. link.path.len - name.len], "README.md" }) catch return;
@@ -2213,7 +2435,8 @@ pub const Server = struct {
 
     /// The path in what a shell reports as its folder, which is a URL such as
     /// `file://host/Users/me/my%20work`: without the host, and with `%20` and the like read
-    /// back into characters. Null when there is no usable path in it.
+    /// back into characters. Null when there is no usable path in it, or one that isn't UTF-8,
+    /// which can't be sent back to the server.
     pub fn folderPath(buf: []u8, pwd: []const u8) ?[]const u8 {
         var path = pwd;
         if (std.mem.startsWith(u8, path, "file://")) {
@@ -2236,7 +2459,31 @@ pub const Server = struct {
             buf[n] = path[i];
             n += 1;
         }
-        return buf[0..n];
+        return if (std.unicode.utf8ValidateSlice(buf[0..n])) buf[0..n] else null;
+    }
+
+    /// The folder a pane reports, as a path on this server's own computer. Null when a shell
+    /// in the pane has logged in to another computer, where the same path is another folder.
+    /// That can only be told for this computer's server; the names of others aren't known.
+    pub fn ownFolder(s: *const Server, buf: []u8, pwd: []const u8) ?[]const u8 {
+        if (std.mem.startsWith(u8, s.url, "unix://")) {
+            // A Mac's name can change with its network. A shell reports the one it started
+            // with, and GLib keeps the first it saw, so the name now is not the only one.
+            var now: [std.posix.HOST_NAME_MAX]u8 = undefined;
+            if (!onComputer(pwd, std.posix.gethostname(&now) catch "") and
+                !onComputer(pwd, std.mem.span(@import("glib").getHostName()))) return null;
+        }
+        return folderPath(buf, pwd);
+    }
+
+    /// Whether a reported folder is on the computer called `name`. Only the part before the
+    /// first dot counts, as some shells report the full name.
+    fn onComputer(pwd: []const u8, name: []const u8) bool {
+        if (!std.mem.startsWith(u8, pwd, "file://")) return true;
+        const rest = pwd["file://".len..];
+        const host = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
+        if (host.len == 0 or std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+        return std.ascii.eqlIgnoreCase(std.mem.sliceTo(host, '.'), std.mem.sliceTo(name, '.'));
     }
 
     /// The pane with the keyboard in a window of a session, or in the session's shown window.
@@ -2347,7 +2594,7 @@ pub const Server = struct {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const p = try makeShellRequest(arena.allocator(), &s, "sid", .{ .window = .{ .source = "source", .block = block } }, null);
-            p.native_flavor = pluginFlavor(block);
+            p.native_flavor = block.info().flavor;
             const layout = try prepareLayout(p, "/project");
             try std.testing.expectEqual(block, layout.kind);
             try std.testing.expectEqualStrings("source", p.target.window.source.?);
@@ -2449,7 +2696,8 @@ pub const Server = struct {
         // The original handler ends a failed retry, rather than retrying again.
         switch (r) {
             .ok => gotKeymap(s, extra, r),
-            .err => s.call("client.keymap", no_args, void, {}, gotKeymap),
+            // The next connection asks again.
+            .err => |e| if (eql(e.code, "disconnected")) gotKeymap(s, extra, r) else s.call("client.keymap", no_args, void, {}, gotKeymap),
         }
     }
 
@@ -2974,5 +3222,23 @@ test "a reported folder becomes a path" {
     try std.testing.expectEqualStrings("/Users/me/my work", Server.folderPath(&buf, "file://h/Users/me/my%20work").?);
     try std.testing.expectEqualStrings("/tmp", Server.folderPath(&buf, "/tmp").?);
     try std.testing.expect(Server.folderPath(&buf, "file://hostonly") == null);
+    try std.testing.expectEqualStrings("/Users/me/café", Server.folderPath(&buf, "file://h/Users/me/caf%C3%A9").?);
+    try std.testing.expect(Server.folderPath(&buf, "file://h/Users/me/caf%E9") == null);
     try std.testing.expect(Server.folderPath(&buf, "") == null);
+}
+
+test "a folder on another computer is not taken for one here" {
+    for ([_][]const u8{ "/tmp", "file:///tmp", "file://localhost/tmp", "file://studio/tmp", "file://Studio.local/tmp" }) |pwd| {
+        try std.testing.expect(Server.onComputer(pwd, "studio.lan"));
+    }
+    try std.testing.expect(!Server.onComputer("file://server/tmp", "studio.lan"));
+    try std.testing.expect(!Server.onComputer("file://studio-2/tmp", "studio"));
+    var buf: [64]u8 = undefined;
+    var here = "unix:///run/rex.sock".*;
+    var there = "ssh://server".*;
+    const local: Server = .{ .url = &here, .client_label = &.{} };
+    const remote: Server = .{ .url = &there, .client_label = &.{} };
+    try std.testing.expect(local.ownFolder(&buf, "file://no-computer-has-this-name/tmp") == null);
+    try std.testing.expectEqualStrings("/tmp", local.ownFolder(&buf, "file://localhost/tmp").?);
+    try std.testing.expectEqualStrings("/tmp", remote.ownFolder(&buf, "file://server/tmp").?);
 }

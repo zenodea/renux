@@ -55,7 +55,7 @@ pub const CursorLayer = extern struct {
         var canvas = tv.widget();
         const doc = if (tv.document) |d| (if (d.root.getMapped() != 0) d else null) else null;
         const editor = if (tv.editor) |e| (if (e.visible()) e else null) else null;
-        const hidden = if (editor) |e| blk: {
+        const hidden = if (tv.browser) |b| b.visible() else if (editor) |e| blk: {
             canvas = e.root;
             look = e.paint.look;
             break :blk !look.cursor_visible;

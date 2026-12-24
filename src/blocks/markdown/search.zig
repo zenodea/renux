@@ -3,10 +3,10 @@ const std = @import("std");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
 const glib = @import("glib");
-const gobject = @import("gobject");
 const icons = @import("../../icons/icons.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const passages = @import("passages.zig");
+const caret = @import("caret.zig");
 const gpa = std.heap.c_allocator;
 
 pub const Search = struct {
@@ -18,6 +18,8 @@ pub const Search = struct {
     root: ?*gtk.Widget = null,
     backwards: bool = false,
     index: usize = 0,
+    /// Where the reading cursor was when the search began: typing more letters looks from there.
+    origin: Position = .{},
     reload_idle: c_uint = 0,
 
     pub fn create(tv: *TermView, parent: *gtk.Box) *Search {
@@ -72,12 +74,13 @@ pub const Search = struct {
     fn reloaded(data: ?*anyopaque) callconv(.c) c_int {
         const s: *Search = @ptrCast(@alignCast(data.?));
         s.reload_idle = 0;
-        if (s.bar.getVisible() != 0) s.update(s.index, false);
+        if (s.bar.getVisible() != 0) s.update(.{ .nth = s.index }, false);
         return 0;
     }
 
     pub fn open(s: *Search, backwards: bool) void {
         s.backwards = backwards;
+        if (s.root) |root| s.origin = .ofCaret(root);
         s.direction.setText(if (backwards) "?" else "/");
         const title: [*:0]const u8 = if (backwards) "Find backwards" else "Find in document";
         s.entry.setPlaceholderText(title);
@@ -101,12 +104,13 @@ pub const Search = struct {
 
     pub fn repeat(s: *Search, reverse: bool) bool {
         if (s.bar.getVisible() == 0 or s.entry.as(gtk.Editable).getText()[0] == 0) return false;
-        const previous_index = if (s.index == 0) null else s.index - 1;
-        s.update(if (s.backwards != reverse) previous_index else s.index + 1, true);
+        const root = s.root orelse return false;
+        s.update(.{ .near = .{ .from = .ofCaret(root), .backwards = s.backwards != reverse, .past = true } }, true);
+        s.origin = .ofCaret(root);
         return true;
     }
 
-    fn update(s: *Search, want: ?usize, scroll: bool) void {
+    fn update(s: *Search, want: Want, scroll: bool) void {
         const root = s.root orelse return;
         const query = s.entry.as(gtk.Editable).getText();
         const results = find(root, query, want);
@@ -125,19 +129,25 @@ pub const Search = struct {
             if (focus != s.tv.widget() and (focus.isAncestor(s.bar) == 0 or s.entry.as(gtk.Editable).getSelectionBounds(null, null) != 0)) return;
         }
         const hit = results.hit orelse return passages.clear(root);
+        // A closed section's body is outside the widget tree until it opens.
+        const folded = hit.label.as(gtk.Widget).isAncestor(root) == 0;
+        if (folded) {
+            if (!scroll) return passages.clear(root);
+            unfold(root, hit.label);
+        }
         passages.prepareMatch(root);
         hit.select();
         const doc = s.tv.document orelse return;
         doc.syncCaret();
         if (scroll) {
-            if (@import("caret.zig").point(root, hit.label, hit.start)) |box| {
-                doc.revealLine(box);
-            } else doc.scrollTo(hit.label.as(gtk.Widget));
+            // The section just opened has no size yet.
+            const point = if (folded) null else caret.point(root, hit.label, hit.start);
+            if (point) |box| doc.revealLine(box) else doc.scrollToByte(hit.label, @intCast(hit.start));
         }
     }
 
     fn changed(_: *gtk.Entry, s: *Search) callconv(.c) void {
-        if (s.bar.getVisible() != 0) s.update(if (s.backwards) null else 0, true);
+        if (s.bar.getVisible() != 0) s.update(.{ .near = .{ .from = s.origin, .backwards = s.backwards } }, true);
     }
 
     fn accept(_: *gtk.Entry, s: *Search) callconv(.c) void {
@@ -148,7 +158,7 @@ pub const Search = struct {
         // Enter accepts the preview without skipping it. Return the keyboard
         // to the document so n/N, copy and comment work on this selection.
         _ = s.tv.widget().grabFocus();
-        s.update(s.index, true);
+        s.update(.{ .nth = s.index }, true);
     }
 
     fn keyed(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, mods: gdk.ModifierType, s: *Search) callconv(.c) c_int {
@@ -184,46 +194,132 @@ const Hit = struct {
     }
 };
 
+/// A place in the rendered text. Count labels in reading order rather than keep
+/// one: a live reload replaces them all.
+const Position = struct {
+    label: usize = 0,
+    byte: c_int = 0,
+
+    fn ofCaret(root: *gtk.Widget) Position {
+        const box = caret.current(root) orelse return .{};
+        var page: passages.Page = .{ .mode = .all };
+        defer page.arena.deinit();
+        page.collect(root, null) catch return .{};
+        for (page.items.items, 0..) |p, i| if (p.label == box.label) return .{ .label = i, .byte = box.byte };
+        return .{};
+    }
+
+    fn order(a: Position, b: Position) std.math.Order {
+        return if (a.label != b.label) std.math.order(a.label, b.label) else std.math.order(a.byte, b.byte);
+    }
+};
+
+/// A match by its number, or the first one from a position on. `past` skips one right at it.
+/// Both wrap around when nothing is left.
+const Want = union(enum) {
+    nth: usize,
+    near: struct { from: Position, backwards: bool = false, past: bool = false },
+};
+
 // Walk afresh when stepping: expanders can close and media can be replaced
 // without a document reload. Keep only one borrowed label, never a hit list.
 const Results = struct {
     total: usize = 0,
     index: usize = 0,
     hit: ?Hit = null,
+    reached: bool = false,
 
-    fn visit(r: *Results, w: *gtk.Widget, pattern: *glib.Regex, want: ?usize) void {
-        if (w.getVisible() == 0 or w.getChildVisible() == 0 or w.hasCssClass("md-review") != 0 or w.hasCssClass("md-metadata") != 0) return;
-        if (gobject.ext.cast(gtk.Label, w)) |label| {
-            if (label.getSelectable() == 0) return;
-            var info: *glib.MatchInfo = undefined;
-            var matched = pattern.match(label.getText(), .{}, &info);
-            defer info.free();
-            while (matched != 0) : (matched = info.next(null)) {
-                // null seeks the last match; past the end wraps to the first.
-                if (r.total == 0 or want == null or want == r.total) {
-                    var hit: Hit = .{ .label = label, .start = 0, .end = 0 };
-                    if (info.fetchPos(0, &hit.start, &hit.end) == 0) break;
-                    r.hit = hit;
-                    r.index = r.total;
-                }
-                r.total += 1;
-            }
-            return;
+    /// Whether the next match in reading order is a better answer than the one kept so far.
+    fn better(r: *Results, want: Want, at: Position) bool {
+        switch (want) {
+            .nth => |n| return r.total == 0 or r.total == n,
+            .near => |near| {
+                const order = at.order(near.from);
+                const reached = if (order == .eq) !near.past else (order == .lt) == near.backwards;
+                defer r.reached = r.reached or reached;
+                // Backwards takes the last one before the cursor, or the last of all.
+                if (near.backwards) return reached or !r.reached;
+                return r.total == 0 or (reached and !r.reached);
+            },
         }
-        var child = w.getFirstChild();
-        while (child) |c| : (child = c.getNextSibling()) r.visit(c, pattern, want);
     }
 };
 
-fn find(root: *gtk.Widget, query: [*:0]const u8, want: ?usize) Results {
-    if (query[0] == 0) return .{};
+fn find(root: *gtk.Widget, query: [*:0]const u8, want: Want) Results {
+    var results: Results = .{};
+    if (query[0] == 0) return results;
+    const pattern = compile(query) orelse return results;
+    defer pattern.unref();
+    var page: passages.Page = .{ .mode = .all };
+    defer page.arena.deinit();
+    page.collect(root, null) catch return results;
+    for (page.items.items, 0..) |p, i| {
+        var info: *glib.MatchInfo = undefined;
+        var matched = pattern.match(p.label.getText(), .{}, &info);
+        defer info.free();
+        while (matched != 0) : (matched = info.next(null)) {
+            var hit: Hit = .{ .label = p.label, .start = 0, .end = 0 };
+            if (info.fetchPos(0, &hit.start, &hit.end) == 0) break;
+            if (results.better(want, .{ .label = i, .byte = hit.start })) {
+                results.hit = hit;
+                results.index = results.total;
+            }
+            results.total += 1;
+        }
+    }
+    return results;
+}
+
+/// The query as typed, except that a space matches any whitespace, as it does for notes.
+fn compile(query: [*:0]const u8) ?*glib.Regex {
     const literal = glib.Regex.escapeString(query, -1);
     defer glib.free(literal);
-    const pattern = glib.Regex.new(literal, .{ .caseless = true }, .{}, null) orelse return .{};
-    defer pattern.unref();
-    var results: Results = .{};
-    results.visit(root, pattern, want);
-    return results;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(gpa);
+    const view = std.unicode.Utf8View.init(std.mem.span(literal)) catch return null;
+    var it = view.iterator();
+    var space = false;
+    while (it.nextCodepointSlice()) |bytes| {
+        const was_space = space;
+        space = glib.unicharIsspace(std.unicode.utf8Decode(bytes) catch return null) != 0;
+        if (space and was_space) continue;
+        pattern.appendSlice(gpa, if (space) "[\\s\\p{Z}]+" else bytes) catch return null;
+    }
+    const z = gpa.dupeSentinel(u8, pattern.items, 0) catch return null;
+    defer gpa.free(z);
+    return glib.Regex.new(z.ptr, .{ .caseless = true }, .{}, null);
+}
+
+fn unfold(root: *gtk.Widget, label: *gtk.Label) void {
+    var page: passages.Page = .{ .mode = .all };
+    defer page.arena.deinit();
+    page.collect(root, null) catch return;
+    for (page.items.items) |p| if (p.label == label) {
+        var fold = p.fold;
+        while (fold) |closed| : (fold = closed.parent) closed.expander.setExpanded(1);
+    };
+}
+
+test "a search starts at the cursor, repeats past it and wraps" {
+    const matches = [_]Position{ .{ .byte = 3 }, .{ .label = 2, .byte = 5 }, .{ .label = 2, .byte = 9 } };
+    const Case = struct { want: Want, index: usize };
+    for ([_]Case{
+        .{ .want = .{ .nth = 1 }, .index = 1 },
+        .{ .want = .{ .nth = 7 }, .index = 0 },
+        .{ .want = .{ .near = .{ .from = .{ .label = 2, .byte = 5 } } }, .index = 1 },
+        .{ .want = .{ .near = .{ .from = .{ .label = 2, .byte = 5 }, .past = true } }, .index = 2 },
+        .{ .want = .{ .near = .{ .from = .{ .label = 2, .byte = 9 }, .past = true } }, .index = 0 },
+        .{ .want = .{ .near = .{ .from = .{ .label = 1 }, .backwards = true } }, .index = 0 },
+        .{ .want = .{ .near = .{ .from = .{ .label = 2, .byte = 9 }, .backwards = true, .past = true } }, .index = 1 },
+        .{ .want = .{ .near = .{ .from = .{}, .backwards = true, .past = true } }, .index = 2 },
+    }) |case| {
+        var r: Results = .{};
+        for (matches) |at| {
+            if (r.better(case.want, at)) r.index = r.total;
+            r.total += 1;
+        }
+        try std.testing.expectEqual(case.index, r.index);
+    }
 }
 
 test "Markdown search uses visible text, Unicode offsets and literal queries" {
@@ -235,7 +331,7 @@ test "Markdown search uses visible text, Unicode offsets and literal queries" {
     const root = box.as(gtk.Widget);
     window.setChild(root);
     const title = gtk.Label.new(null);
-    title.setMarkup("🌱 <b>É</b>té. Été!");
+    title.setMarkup("🌱 <b>É</b>té.\u{a0}Été!");
     title.setSelectable(1);
     box.append(title.as(gtk.Widget));
     box.append(gtk.Label.new("été").as(gtk.Widget));
@@ -253,19 +349,25 @@ test "Markdown search uses visible text, Unicode offsets and literal queries" {
     folded.setSelectable(1);
     details.setChild(folded.as(gtk.Widget));
     box.append(details.as(gtk.Widget));
-    try std.testing.expectEqual(0, find(root, "", 0).total);
-    try std.testing.expectEqual(0, find(root, "b>", 0).total);
-    try std.testing.expectEqual(1, find(root, "été.", 0).total);
-    const last = find(root, "été", null);
-    try std.testing.expectEqual(2, last.total);
-    try std.testing.expectEqual(1, last.index);
-    last.hit.?.select();
+    const first: Want = .{ .nth = 0 };
+    try std.testing.expectEqual(0, find(root, "", first).total);
+    try std.testing.expectEqual(0, find(root, "b>", first).total);
+    try std.testing.expectEqual(1, find(root, "été.", first).total);
+    // A typed space also matches a non-breaking one.
+    try std.testing.expectEqual(1, find(root, "été. é", first).total);
+    const second = find(root, "été", .{ .nth = 1 });
+    try std.testing.expectEqual(3, second.total);
+    try std.testing.expectEqual(1, second.index);
+    second.hit.?.select();
     var lo: c_int = 0;
     var hi: c_int = 0;
     try std.testing.expect(title.getSelectionBounds(&lo, &hi) != 0);
     try std.testing.expectEqual(7, lo);
     try std.testing.expectEqual(10, hi);
-    try std.testing.expectEqual(0, find(root, "ÉTÉ", 2).index);
-    details.setExpanded(1);
-    try std.testing.expect(find(root, "été", 2).hit.?.label == folded);
+    try std.testing.expectEqual(0, find(root, "ÉTÉ", .{ .nth = 3 }).index);
+    // Text in a closed section is found, and its section opens to show it.
+    const last = find(root, "été", .{ .near = .{ .from = .{}, .backwards = true, .past = true } }).hit.?;
+    try std.testing.expect(last.label == folded and folded.as(gtk.Widget).isAncestor(root) == 0);
+    unfold(root, last.label);
+    try std.testing.expect(details.getExpanded() != 0 and folded.as(gtk.Widget).isAncestor(root) != 0);
 }

@@ -76,7 +76,9 @@ Call `com.superlogical.terminal.download_begin` with `session_id`, `block_id`, a
 - The result includes absolute `path`, `name`, `size`, and `modified_at`, normally
   also `ticket` and `expires_in_ms` for `rex.data.bytes.v1`.
 - `size` is for progress only: the file can change and the stream can contain more
-  or fewer bytes. Do not use the initially advertised size as the EOF signal.
+  or fewer bytes. Do not use the initially advertised size as the EOF signal. Renux takes a
+  stream that ends short of it as a failed transfer, because half a file must not pass for a
+  whole one. Files under `/sys` are the exception: they all claim a page and hold less.
 - Optional `version` and request `if_none_match` allow caching. A matching version
   returns `not_modified` with no ticket. An absent version means do not cache.
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise the five external blocks on a disposable Rex server, without a desktop."""
+"""Exercise the external blocks on a disposable Rex server, without a desktop."""
+import asyncio
 import base64
 import json
 import os
@@ -8,6 +9,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 
 def wait(check):
@@ -19,6 +21,11 @@ def wait(check):
 
 
 plugin = Path(__file__).resolve().parents[2] / 'scripts/rex_blocks/plugin.py'
+sys.path.insert(0, str(plugin.parent))
+from web import actions, runtime
+sys.path.pop(0)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(PATH=os.environ['PATH'], HOME=tmp, XDG_RUNTIME_DIR=tmp, REX_RUNTIME_DIR=tmp)
@@ -66,6 +73,92 @@ end})
             sid = rex('new', 'test')
             flavor = 'dev.renux.nvim.editor'
             wait(lambda: flavor in rex('block', 'types'))
+            browser = rex('block', 'new', '-s', sid, 'dev.renux.web.browser')
+            status = 'Waiting for the local Renux browser.'
+            rex('send', '--submit', '-b', browser, 'https://example.invalid/private')
+            wait(lambda: rex('capture', '-b', browser) == status)
+            info = json.loads(rex('block', 'inspect', browser, '--json'))
+            assert info['block']['flavor'] == 'dev.renux.web.browser'
+            assert info['block']['ui'] == ['terminal']
+            # Rex always exposes its own terminal methods, including resize and write.
+            methods = info['api']['methods'].keys()
+            assert methods >= actions.METHODS.keys()
+            assert not methods & {'state', 'navigate', 'surface', 'access', 'evaluate'}
+
+            def reject(method, **args):
+                bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'call', '-b', browser,
+                              method, json.dumps(args)], env=env, cwd=tmp, capture_output=True, timeout=6)
+                assert bad.returncode != 0 and b'not-for-rex' not in bad.stderr
+
+            async def browser_api():
+                seen = []
+                started = asyncio.Event()
+                cancelled = asyncio.Event()
+
+                async def forward(method, args):
+                    seen.append((method, args))
+                    if method == 'page':
+                        return {'title': 'Local'}
+                    if method == 'links':
+                        return {'text': 'x' * 65536}
+                    if method == 'forms':
+                        raise ValueError('not-for-rex')
+                    if method == 'read':
+                        started.set()
+                        try:
+                            await asyncio.Future()
+                        finally:
+                            cancelled.set()
+                    return {'ok': True}
+
+                pane = actions.Actions(forward)
+                server = asyncio.create_task(pane.serve(browser))
+                await asyncio.wait_for(pane.ready.wait(), 2)
+                assert pane.available and pane.mode == 'private'
+                socket = runtime.endpoint(browser, '.actions.sock')
+                assert socket.is_socket() and socket.stat().st_mode & 0o777 == 0o600
+                other = actions.Actions(forward)
+                await asyncio.wait_for(other.serve(browser), 2)
+                assert other.ready.is_set() and not other.available
+                await asyncio.to_thread(reject, 'page')
+                await asyncio.to_thread(reject, 'access', mode='control')
+                pane.access('observe')
+                await asyncio.to_thread(reject, 'click', target='opaque')
+                await asyncio.to_thread(reject, 'visual')
+                await asyncio.to_thread(reject, 'screenshot')
+                assert not seen
+                assert await asyncio.to_thread(call, browser, 'page') == {'title': 'Local'}
+                await asyncio.to_thread(reject, 'links')
+                await asyncio.to_thread(reject, 'forms')
+                pane.access('control')
+                for method, args in [('open', {'url': 'file:///tmp'}), ('open', {'url': 'https://a@b'}),
+                                     ('scroll', {'dy': True}), ('fill', {'target': 'x', 'text': 'x' * 4097}),
+                                     ('click_at', {'revision': 'a' * 24, 'x': False, 'y': 1}),
+                                     ('scroll_at', {'revision': 'a' * 24, 'x': 1, 'y': 0, 'dy': 0}),
+                                     ('click', {'target': ''}), ('page', {'extra': True})]:
+                    await asyncio.to_thread(reject, method, **args)
+                assert len(seen) == 3
+                assert await asyncio.to_thread(call, browser, 'fill', target='opaque', text='abc') == {'ok': True}
+                assert seen[-1] == ('fill', {'target': 'opaque', 'text': 'abc'})
+                for revoke in (pane.invalidate, lambda: pane.access('private')):
+                    started.clear()
+                    cancelled.clear()
+                    pending = asyncio.create_task(asyncio.to_thread(reject, 'read'))
+                    await asyncio.wait_for(started.wait(), 2)
+                    revoke()
+                    await asyncio.wait_for(cancelled.wait(), 2)
+                    await pending
+                server.cancel()
+                await asyncio.gather(server, return_exceptions=True)
+                assert not pane.available and not socket.exists()
+
+            reject('page')  # No local pane: a call cannot launch one.
+            with patch.dict(os.environ, XDG_RUNTIME_DIR=tmp):
+                asyncio.run(browser_api())
+            assert rex('capture', '-b', browser) == status
+            rex('block', 'close', browser)
+            wait(lambda: browser not in rex('block', 'ls', '-s', sid, '--json'))
+
             block = rex('block', 'new', '-s', sid, flavor, json.dumps({'cwd': str(project)}))
             assert 'selection' in rex('block', 'inspect', block, '--json')
             assert call(block, 'state')['cwd'] == str(project)
@@ -186,4 +279,4 @@ end})
             server.terminate()
             server.wait(timeout=5)
     assert 'plugin did not exit' not in (root / 'log').read_text()
-    print('Rex Nvim, Yazi, Lazygit, Markdown and System: input, API methods, isolation and shutdown passed')
+    print('Rex Browser, Nvim, Yazi, Lazygit, Markdown and System: input, API methods, isolation and shutdown passed')

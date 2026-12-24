@@ -295,6 +295,8 @@ const css = @embedFile("../blocks/markdown/style.css") ++
     \\.goto-path { font-family: monospace; font-size: 0.9em; color: @renux_secondary; margin: 0 4px; }
     \\.goto-kind { font-size: 0.75em; color: @renux_secondary; background-color: alpha(@window_fg_color, 0.07); border-radius: 5px; padding: 1px 7px; }
     \\.goto-row { padding: 6px 8px; }
+    \\.download-line { background-color: @popover_bg_color; border-radius: 99px; padding: 5px 6px 5px 16px; box-shadow: 0 6px 22px alpha(black, 0.32), inset 0 0 0 1px @renux_stroke_subtle; }
+    \\.download-line button { padding: 4px 14px; }
     \\.record-box { padding: 24px; }
     \\.record-keys { font-family: monospace; font-size: 1.6em; font-weight: 700; color: @accent_color; min-height: 40px; }
     \\.welcome-icon { color: @accent_color; margin-bottom: 6px; }
@@ -419,11 +421,50 @@ pub const Host = struct {
     pub fn remote(h: *const Host) bool {
         return !std.mem.startsWith(u8, h.server.url, "unix://");
     }
+
+    /// The panes the host has now, for whatever counts or follows them. Their details alone
+    /// aren't enough: the server keeps those of panes that closed while it was out of reach.
+    /// None while the host isn't connected.
+    pub fn liveBlocks(h: *const Host) LiveBlocks {
+        return .{ .server = h.server, .views = if (h.server.state == .online) h.server.views.valueIterator() else null };
+    }
+};
+
+const LiveBlocks = struct {
+    server: *Server,
+    views: ?std.StringHashMapUnmanaged(*view.SessionView).ValueIterator,
+    window: *const view.Window = undefined,
+    windows: []const view.Window = &.{},
+    layers: []const view.Layer = &.{},
+    blocks: []const view.Block = &.{},
+
+    const Live = struct { window: *const view.Window, block: *const view.Block, info: *server_mod.BlockInfo };
+
+    pub fn next(it: *LiveBlocks) ?Live {
+        while (true) {
+            if (it.blocks.len > 0) {
+                const block = &it.blocks[0];
+                it.blocks = it.blocks[1..];
+                if (it.server.blockInfo(block.id)) |info| return .{ .window = it.window, .block = block, .info = info };
+            } else if (it.layers.len > 0) {
+                it.blocks = it.layers[0].blocks;
+                it.layers = it.layers[1..];
+            } else if (it.windows.len > 0) {
+                it.window = &it.windows[0];
+                it.layers = it.window.layers;
+                it.windows = it.windows[1..];
+            } else {
+                if (it.views == null) return null;
+                const v = it.views.?.next() orelse return null;
+                it.windows = v.*.windows;
+            }
+        }
+    }
 };
 
 /// A host as a dialog remembers it. The host may be removed while the dialog is open, so the
 /// dialog asks `App.liveHost` for it again before acting.
-const HostRef = struct { host: *Host, serial: usize };
+pub const HostRef = struct { host: *Host, serial: usize };
 
 /// A window picked in the sidebar: the host it is on, by its reference, and its ids.
 const Pick = struct {
@@ -448,6 +489,8 @@ pub const App = struct {
     toast_now: ?*adw.Toast = null,
     toast_text: std.ArrayList(u8) = .empty,
     toast_count: u32 = 0,
+    /// What a pane wanted to copy, ended by a zero, while the message about it has a button.
+    offered_copy: std.ArrayList(u8) = .empty,
     sidebar: *gtk.ListBox = undefined,
     /// Over the sidebar's list, for the picture of a session being dragged to another place.
     sidebar_layer: *gtk.Fixed = undefined,
@@ -546,10 +589,12 @@ pub const App = struct {
     /// The sidebar or the tabs wait to be brought up to date, once, before the next frame.
     sidebar_stale: bool = false,
     tabs_stale: bool = false,
+    /// So does what follows every pane; see `panesChanged`.
+    panes_stale: bool = false,
     refresh_idle: c_uint = 0,
     /// What the corner's room was last measured for: the shown tab and its top-left pane.
     corner_for: u64 = 0,
-    /// Sessions whose windows are folded away in the sidebar.
+    /// Sessions whose windows are folded away in the sidebar, by their `sessionKey`.
     collapsed: std.StringHashMapUnmanaged(void) = .empty,
     /// Windows picked in the sidebar with Shift or Ctrl and a click, to close together.
     picked: std.ArrayList(Pick) = .empty,
@@ -593,6 +638,8 @@ pub const App = struct {
     /// The terminal options last applied, so a change to one redoes only that one's work.
     applied_text: TextSetup = .{},
     applied_extended: bool = false,
+    /// Points added to the font in Settings while the text is zoomed, for this run only.
+    font_zoom: c_int = 0,
     /// Each pane's folder as last seen, hashed, to tell a move from a repeat.
     block_folders: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
@@ -614,6 +661,7 @@ pub const App = struct {
     fn closingWindow(_: *gtk.Window, a: *App) callconv(.c) c_int {
         // GTK drops its inhibitor backend during shutdown, before that signal reaches us.
         a.awake.release(a.app.as(gtk.Application));
+        a.panes_stale = false;
         if (a.single != null) {
             // Quit before GTK tears down the widgets. Initial Rex replies can still
             // arrive during the last main-loop turn if the window is closed at once.
@@ -993,8 +1041,8 @@ pub const App = struct {
         _ = gobject.Object.signals.notify.connect(win, ?*anyopaque, &fullscreenChanged, null, .{ .detail = "fullscreened" });
         // `renux --toggle` finds this process by its ID and signals it.
         if (!dev_shot and a.single == null) {
-            @import("../main.zig").claimToggle();
             _ = @import("glibunix").signalAdd(@backingInt(std.posix.SIG.USR1), &toggleSignal, a);
+            @import("../main.zig").claimToggle();
         }
         if (build_options.dev and std.c.getenv("RENUX_PERF") != null) if (win.as(gtk.Widget).getFrameClock()) |clock| {
             FrameLog.watch(clock);
@@ -1111,6 +1159,7 @@ pub const App = struct {
             a.setTight(settings.current.tight);
             a.redrawAll();
             a.iconsChanged();
+            @import("../settings/settings_window.zig").settingsChanged(a);
         } else if (std.mem.startsWith(u8, effectiveTheme(), "file:")) {
             // The settings are the same, but the theme file in use may be what changed.
             a.themeChanged();
@@ -1281,8 +1330,9 @@ pub const App = struct {
     fn updateEye(a: *App) void {
         var worst: enum { none, done, failed, blocked } = .none;
         for (a.hosts.items) |h| {
-            var it = h.server.blocks.valueIterator();
-            while (it.next()) |b| {
+            var it = h.liveBlocks();
+            while (it.next()) |live| {
+                const b = live.info;
                 if (!b.has_status) continue;
                 switch (b.status) {
                     .blocked => worst = .blocked,
@@ -1361,12 +1411,25 @@ pub const App = struct {
         return termview.beginsBinding(s.keyBindings(), name);
     }
 
+    // A newly restored browser can still have focus in the sidebar. Apply the
+    // same shortcut rules there as when the page already owns keyboard focus.
+    fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, mods: u4) bool {
+        const b = tv.browser orelse return false;
+        const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();
+        if (!reserved and b.key(keyval, mods)) return true;
+        if (!b.visible() or (!reserved and !a.beginsBinding(keyval, mods))) return false;
+        return tv.handleKey(keyval, mods) != 0;
+    }
+
     fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, _: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {
-        switch (a.routeKey(keyval, keys.modsFromGdk(@bitCast(state)))) {
+        const mods = keys.modsFromGdk(@bitCast(state));
+        switch (a.routeKey(keyval, mods)) {
             .taken => return 1,
             .left => return 0,
             .to_pane => {
-                const pane = ((a.workspace orelse return 0).focusedView() orelse return 0).widget();
+                const tv = (a.workspace orelse return 0).focusedView() orelse return 0;
+                if (a.browserKey(tv, keyval, mods)) return 1;
+                const pane = tv.focusTarget();
                 _ = pane.grabFocus();
                 return ctl.forward(pane);
             },
@@ -1401,10 +1464,19 @@ pub const App = struct {
             if (!chord and a.board.handleKey(keyval, mods)) return .taken;
             if (!keys.isModifier(keyval) and !chord and !a.beginsBinding(keyval, mods)) return .taken;
         }
+        if (tv.browser) |b| if (!a.board.shown() and !a.overview.shown()) {
+            if (a.window.as(gtk.Root).getFocus()) |f| if (f == pane or f.isAncestor(b.root) != 0) {
+                if (a.browserKey(tv, keyval, mods)) return .taken;
+                if (b.visible()) {
+                    if (f == pane) _ = b.focusTarget().grabFocus();
+                    return .left;
+                }
+            };
+        };
         // Find in the pane: Command+F on a Mac, Ctrl+Shift+F elsewhere, as terminals have it.
         const find_mods: u4 = if (builtin.os.tag == .macos) keys.super else keys.ctrl | keys.shift;
         if ((keyval == 'f' or keyval == 'F') and mods == find_mods) {
-            if (tv.document) |doc| doc.search.open(false) else a.openFind();
+            a.openFind();
             return .taken;
         }
         const focus = a.window.as(gtk.Root).getFocus();
@@ -1538,13 +1610,16 @@ pub const App = struct {
         defer gpa.free(url);
         settings.addHost(settings.labelFor(url), url);
         if (a.addHost(settings.labelFor(url), url)) |h| a.selectHost(h);
+        a.warnUnencrypted(url);
+    }
+
+    fn warnUnencrypted(a: *App, url: []const u8) void {
+        if (@import("../rex/ssh.zig").unencrypted(url)) a.toast("This connection isn't encrypted. Use https:// or ssh:// unless you trust the network.");
     }
 
     /// Connects to another Rex server. Its sessions join the sidebar under its name.
     pub fn addHost(a: *App, label: []const u8, url: []const u8) ?*Host {
-        if (a.hasHostUrl(url)) {
-            for (a.hosts.items) |x| if (std.mem.eql(u8, x.server.url, std.mem.trimEnd(u8, url, "/"))) return x;
-        }
+        if (a.hostByUrl(url)) |known| return known;
         // Everything is made before any of it is wired up, so running out of memory part way
         // leaves nothing behind but the workspace's few widgets.
         a.hosts.ensureUnusedCapacity(gpa, 1) catch return null;
@@ -1673,7 +1748,7 @@ pub const App = struct {
         gpa.free(h.label);
         gpa.free(h.page);
         gpa.destroy(h);
-        a.awakeChanged();
+        a.panesChanged();
         a.rebuildSidebar();
     }
 
@@ -1707,12 +1782,12 @@ pub const App = struct {
         return true;
     }
 
-    fn refHost(h: *Host) HostRef {
+    pub fn refHost(h: *Host) HostRef {
         return .{ .host = h, .serial = h.serial };
     }
 
     /// The host a dialog was opened for, unless it has been removed since.
-    fn liveHost(a: *App, ref: HostRef) ?*Host {
+    pub fn liveHost(a: *App, ref: HostRef) ?*Host {
         for (a.hosts.items) |h| if (h == ref.host and h.serial == ref.serial) return h;
         return null;
     }
@@ -1739,10 +1814,7 @@ pub const App = struct {
         const a = h.app;
         const here = a.current == h;
         // Runs even for background hosts and a closed block's final notification.
-        if (what == .block or what == .view or what == .sessions or what == .state) {
-            a.awakeChanged();
-            if (a.single == null and !h.remote()) a.agent_tracker.sync(a);
-        }
+        if (what == .block or what == .view or what == .sessions or what == .state) a.panesChanged();
         if (a.single != null) switch (what) {
             .hosts => return,
             .alert => if (!h.workspace.isShown(h.server.alert_block.items)) return,
@@ -1788,7 +1860,6 @@ pub const App = struct {
                 a.activity.changed();
                 a.board.changed();
                 a.overview.changed();
-                a.updateEye();
                 if (here) if (a.session_id) |sel| if (session_id) |sid| if (std.mem.eql(u8, sel, sid)) {
                     if (!shown) a.showSelected();
                     a.finishMinimize();
@@ -1804,11 +1875,9 @@ pub const App = struct {
                 a.refreshRows(.{ .host = h, .block = block }, .all);
                 a.activity.changed();
                 a.board.changed();
-                a.updateEye();
-                a.updateBadge();
                 if (h.server.blockInfo(block)) |info| if (info.folder) |f| {
                     var pbuf: [1024]u8 = undefined;
-                    const path = folderPath(&pbuf, f);
+                    const path = h.server.ownFolder(&pbuf, f) orelse return;
                     // Block details change often; a folder is only recent when a pane moves to it.
                     if (path.len > 1 and a.folderMoved(h, block, path)) settings.addRecentPath(path);
                 };
@@ -1817,11 +1886,7 @@ pub const App = struct {
             .keymap => {},
             .hosts => a.importListedHosts(h),
             .bell => if (here) if (session_id) |b| if (h.workspace.paneOf(b)) |p| p.term.flash(),
-            .clipboard => {
-                const z = gpa.dupeSentinel(u8, h.server.clipboard_text.items, 0) catch return;
-                defer gpa.free(z);
-                a.window.as(gtk.Widget).getClipboard().setText(z.ptr);
-            },
+            .clipboard => a.programCopied(h, session_id orelse return),
             .message => {
                 const s = h.server;
                 const text = gpa.dupeSentinel(u8, s.message.items, 0) catch return;
@@ -1829,6 +1894,40 @@ pub const App = struct {
                 a.toast(text);
             },
         }
+    }
+
+    /// A program wrote to the clipboard with OSC 52. Only one in the pane the person is using
+    /// may do that by itself: from any other pane or host it could change what they paste next
+    /// without a word, so its text waits behind a button.
+    fn programCopied(a: *App, h: *Host, block: []const u8) void {
+        const text = gpa.dupeSentinel(u8, h.server.clipboard_text.items, 0) catch return;
+        defer gpa.free(text);
+        if (a.lookingAt(h, block) or h.server.justUsed(block)) return a.window.as(gtk.Widget).getClipboard().setText(text.ptr);
+        if (text.len == 0) return;
+        a.offered_copy.clearRetainingCapacity();
+        a.offered_copy.appendSlice(gpa, text[0 .. text.len + 1]) catch return a.offered_copy.clearRetainingCapacity();
+        var name_buf: [256]u8 = undefined;
+        const message = std.fmt.allocPrintSentinel(gpa, "“{s}” on {s} wants to copy text", .{ paneName(h, &name_buf, block), h.label }, 0) catch return;
+        defer gpa.free(message);
+        a.toast(message);
+        const shown = a.toast_now orelse return;
+        // The same message again is the same toast, which has its button already.
+        if (shown.getButtonLabel() != null) return;
+        shown.setButtonLabel("Copy");
+        _ = adw.Toast.signals.button_clicked.connect(shown, *App, &takeOfferedCopy, a, .{});
+    }
+
+    fn takeOfferedCopy(_: *adw.Toast, a: *App) callconv(.c) void {
+        if (a.offered_copy.items.len == 0) return;
+        a.window.as(gtk.Widget).getClipboard().setText(@ptrCast(a.offered_copy.items.ptr));
+    }
+
+    /// What to call a pane that may not be on screen: its own title, or its window's.
+    fn paneName(h: *Host, buf: []u8, block: []const u8) []const u8 {
+        if (h.workspace.paneOf(block)) |p| return p.term.title(buf);
+        var it = h.server.views.valueIterator();
+        while (it.next()) |v| if (v.*.windowOf(block)) |w| return rowTitle(h, buf, w, v.*);
+        return "A pane";
     }
 
     /// Colors the whole window from the host's terminal theme, once it is known.
@@ -1853,14 +1952,10 @@ pub const App = struct {
             },
         }
         const palette = theme.Palette.from(source);
-        const cv = palette.canvas;
-        termview.theme_bg = (@as(u32, @intFromFloat(@round(cv.r * 255))) << 16) | (@as(u32, @intFromFloat(@round(cv.g * 255))) << 8) | @as(u32, @intFromFloat(@round(cv.b * 255)));
-        const ac = palette.accent;
-        termview.cursor_accent = (@as(u32, @intFromFloat(@round(ac.r * 255))) << 16) | (@as(u32, @intFromFloat(@round(ac.g * 255))) << 8) | @as(u32, @intFromFloat(@round(ac.b * 255)));
-        const st = palette.stroke_subtle;
-        termview.card_stroke = (@as(u32, @intFromFloat(@round(st.r * 255))) << 16) | (@as(u32, @intFromFloat(@round(st.g * 255))) << 8) | @as(u32, @intFromFloat(@round(st.b * 255)));
-        const ok = palette.success;
-        termview.theme_green = (@as(u32, @intFromFloat(@round(ok.r * 255))) << 16) | (@as(u32, @intFromFloat(@round(ok.g * 255))) << 8) | @as(u32, @intFromFloat(@round(ok.b * 255)));
+        termview.theme_bg = palette.canvas.pack();
+        termview.cursor_accent = palette.accent.pack();
+        termview.card_stroke = palette.stroke_subtle.pack();
+        termview.theme_green = palette.success.pack();
         a.redrawAll();
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
@@ -2099,6 +2194,14 @@ pub const App = struct {
         a.queueRefresh();
     }
 
+    /// Something about a pane, or which panes there are, changed. What goes over every pane of
+    /// every host does so once before the next frame, not for each change: agents at work
+    /// report many in that time.
+    fn panesChanged(a: *App) void {
+        a.panes_stale = true;
+        a.queueRefresh();
+    }
+
     fn queueRefresh(a: *App) void {
         // Ahead of GTK's layout and drawing, so the frame that shows a change shows all of it.
         if (a.refresh_idle == 0) a.refresh_idle = glib.idleAddFull(glib.PRIORITY_HIGH_IDLE, &refreshIdle, a, null);
@@ -2115,6 +2218,15 @@ pub const App = struct {
         if (a.refresh_idle != 0) {
             _ = glib.Source.remove(a.refresh_idle);
             a.refresh_idle = 0;
+        }
+        if (a.panes_stale) {
+            a.panes_stale = false;
+            a.awakeChanged();
+            if (a.single == null) {
+                a.agent_tracker.sync(a);
+                a.updateEye();
+                a.updateBadge();
+            }
         }
         if (a.tabs_stale) a.noteVisit();
         const sidebar = a.sidebar_stale;
@@ -2233,7 +2345,7 @@ pub const App = struct {
             var abuf: [600]u8 = undefined;
             // A tab that can't be named is left out, and the marks then differ from the windows,
             // so the next change builds the strip again.
-            const ids = std.fmt.bufPrintSentinel(&abuf, "{s} {s}", .{ sid.?, w.id }, 0) catch continue;
+            const ids = std.fmt.bufPrintSentinel(&abuf, "{s} {s} {s}", .{ host.page, sid.?, w.id }, 0) catch continue;
             const close = icons.button(.close, "Close tab", "app.close-window");
             close.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(ids.ptr));
             close.as(gtk.Widget).addCssClass("tab-close");
@@ -2283,10 +2395,9 @@ pub const App = struct {
         return buf[0..n :0];
     }
 
-    fn showWindowAction(a: *App, session_id: []const u8, window_id: []const u8) void {
-        a.showBoard(false);
-        a.openTab(a.current orelse return, session_id, window_id);
-        if (a.workspace) |w| w.grabFocus();
+    fn showWindowAction(a: *App, session: []const u8, window_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        a.openWindow(t.host, t.id, window_id);
     }
 
     /// Applies where tabs go: the sidebar's side, and the strip above the panes.
@@ -2341,7 +2452,7 @@ pub const App = struct {
         try std.testing.expectEqualStrings("a", plan.items[1].block_id);
         try std.testing.expectEqualStrings("b", plan.items[2].block_id);
         try std.testing.expect(plan.items[1].key != plan.items[2].key);
-        try a.collapsed.put(gpa, v.session_id, {});
+        try a.collapsed.put(gpa, "local s", {});
         defer a.collapsed.deinit(gpa);
         plan.clearRetainingCapacity();
         a.planSidebar(&plan);
@@ -2372,7 +2483,8 @@ pub const App = struct {
                         if (hasAgent(s, w)) break;
                     } else continue;
                 }
-                const collapsed = a.collapsed.contains(session.id);
+                var kbuf: [256]u8 = undefined;
+                const collapsed = a.collapsed.contains(sessionKey(&kbuf, h, session.id));
                 plan.append(gpa, .{
                     .kind = .session,
                     .host = h,
@@ -2825,8 +2937,8 @@ pub const App = struct {
             .session => {
                 const session = want.session.?;
                 const above = settings.current.tab_position == .above and !a.agents_only;
-                const sid_z = gpa.dupeSentinel(u8, session.id, 0) catch return;
-                defer gpa.free(sid_z);
+                var kbuf: [256]u8 = undefined;
+                const target_key = sessionKey(&kbuf, h, session.id);
                 // Tabs above the panes hold the windows; the sidebar picks the session.
                 const picked: ?Row = if (above) pick: {
                     const session_id = gpa.dupe(u8, session.id) catch return;
@@ -2843,16 +2955,16 @@ pub const App = struct {
                 tools.append(label.as(gtk.Widget));
                 // On hover, like Rex: a new window in this session, and folding its windows away.
                 const add = icons.button(.plus, "New window here", "app.new-window-in");
-                add.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(sid_z.ptr));
+                add.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(target_key.ptr));
                 add.as(gtk.Widget).addCssClass("session-tool");
                 tools.append(add.as(gtk.Widget));
                 const fold = icons.button(if (want.collapsed) .right else .down, if (want.collapsed) "Show windows" else "Hide windows", "app.toggle-session");
-                fold.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(sid_z.ptr));
+                fold.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(target_key.ptr));
                 fold.as(gtk.Widget).addCssClass("session-tool");
                 if (want.collapsed) fold.as(gtk.Widget).addCssClass("folded");
                 fold.as(gtk.Widget).setVisible(@intFromBool(!above));
                 tools.append(fold.as(gtk.Widget));
-                const model = sessionMenu(session.id);
+                const model = sessionMenu(target_key);
                 defer model.unref();
                 const session_more = menuButton(model, "Session");
                 session_more.as(gtk.Widget).addCssClass("session-tool");
@@ -2988,18 +3100,14 @@ pub const App = struct {
     /// A new session on the host whose heading's plus was clicked, with a name the server
     /// picks, shown at once.
     fn newSessionOn(a: *App, page_name: []const u8) void {
-        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, page_name)) {
-            a.selectHost(h);
-            return h.server.createSession("");
-        };
+        const h = a.hostByPage(page_name) orelse return;
+        a.selectHost(h);
+        h.server.createSession("");
     }
 
     fn filterAction(a: *App, page_name: []const u8) void {
-        a.filter = null;
-        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, page_name)) {
-            a.filter = h;
-            a.selectHost(h);
-        };
+        a.filter = a.hostByPage(page_name);
+        if (a.filter) |h| a.selectHost(h);
         a.rebuildSidebar();
     }
 
@@ -3007,23 +3115,75 @@ pub const App = struct {
     pub fn importListedHosts(a: *App, h: *Host) void {
         var added: usize = 0;
         for (h.server.listed_hosts) |lh| {
-            if (a.hasHostUrl(lh.url)) continue;
+            if (a.hostByUrl(lh.url) != null) continue;
             settings.addHost(lh.label, lh.url);
             _ = a.addHost(lh.label, lh.url);
             added += 1;
         }
-        var buf: [96]u8 = undefined;
-        const text = if (added == 0)
-            std.fmt.bufPrintSentinel(&buf, "No new hosts on {s}", .{h.label}, 0) catch return
+        const text = (if (added == 0)
+            std.fmt.allocPrintSentinel(gpa, "No new hosts on {s}", .{h.label}, 0)
         else
-            std.fmt.bufPrintSentinel(&buf, "Added {d} host{s} from {s}", .{ added, if (added == 1) "" else "s", h.label }, 0) catch return;
+            std.fmt.allocPrintSentinel(gpa, "Added {d} host{s} from {s}", .{ added, if (added == 1) "" else "s", h.label }, 0)) catch return;
+        defer gpa.free(text);
         a.toast(text);
     }
 
-    pub fn hasHostUrl(a: *App, url: []const u8) bool {
+    pub fn hostByUrl(a: *App, url: []const u8) ?*Host {
         const want = std.mem.trimEnd(u8, url, "/");
-        for (a.hosts.items) |x| if (std.mem.eql(u8, x.server.url, want)) return true;
-        return false;
+        for (a.hosts.items) |h| if (std.mem.eql(u8, h.server.url, want)) return h;
+        return null;
+    }
+
+    fn hostByPage(a: *App, page: []const u8) ?*Host {
+        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, page)) return h;
+        return null;
+    }
+
+    /// A session as the actions on its row and its fold name it: its host's page and its own
+    /// id. Two hosts can have a session of the same id, and either may be the one not shown.
+    fn sessionKey(buf: []u8, h: *const Host, session_id: []const u8) [:0]const u8 {
+        return std.fmt.bufPrintSentinel(buf, "{s} {s}", .{ h.page, session_id }, 0) catch "";
+    }
+
+    /// The host and session a `sessionKey` names, or null when either is gone. Every action on
+    /// a row, a tab or a notification goes through this, so none lands on the shown host
+    /// instead. The id points into `key`.
+    fn sessionTarget(a: *App, key: []const u8) ?struct { host: *Host, id: []const u8 } {
+        const space = std.mem.indexOfScalar(u8, key, ' ') orelse return null;
+        const h = a.hostByPage(key[0..space]) orelse return null;
+        const id = key[space + 1 ..];
+        for (h.server.sessions.items) |session| if (std.mem.eql(u8, session.id, id)) return .{ .host = h, .id = id };
+        return null;
+    }
+
+    test "an action on a row reaches the row's own host, and nothing once that is gone" {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa,
+            \\{"session_id":"s","windows":[{"window_id":"w"}]}
+        , .{});
+        defer parsed.deinit();
+        var servers: [2]Server = @splat(.{ .url = &.{}, .client_label = &.{} });
+        var hosts: [2]Host = undefined;
+        var a: App = .{ .app = undefined, .refresh_idle = 1 };
+        defer a.hosts.deinit(gpa);
+        for (&servers, &hosts, [_][:0]const u8{ "host-0", "host-1" }) |*s, *h, page| {
+            const v = (try view.parse(parsed.value)).?;
+            try s.views.put(gpa, v.session_id, v);
+            try s.sessions.append(gpa, .{ .id = @constCast("s"), .label = &.{} });
+            h.* = .{ .app = &a, .server = s, .page = @constCast(page), .workspace = undefined, .label = &.{}, .shot = undefined };
+            try a.hosts.append(gpa, h);
+        }
+        defer for (&servers) |*s| {
+            s.views.get("s").?.destroy();
+            s.views.deinit(gpa);
+            s.sessions.deinit(gpa);
+        };
+        a.current = &hosts[0];
+        a.toggleUnread("host-1 s", "w");
+        try std.testing.expect(!servers[0].views.get("s").?.windows[0].unread);
+        try std.testing.expect(servers[1].views.get("s").?.windows[0].unread);
+        for ([_][]const u8{ "host-2 s", "host-1 gone", "s", "" }) |key| try std.testing.expect(a.sessionTarget(key) == null);
+        a.showBlockAction("host-2 s", "b");
+        try std.testing.expect(a.current == &hosts[0] and a.session_id == null);
     }
 
     /// Asks for a Rex server's address, saves it, and connects. Rex devices on this computer's
@@ -3054,10 +3214,20 @@ pub const App = struct {
         dialog.addResponse("add", "Add");
         dialog.setResponseAppearance("add", .suggested);
         dialog.setDefaultResponse("add");
+        // Add waits for an address that can be used, so a slip in one doesn't cost what was
+        // typed. The field can outlive the dialog, and then no longer calls this.
+        dialog.setResponseEnabled("add", 0);
+        _ = gobject.signalConnectObject(@ptrCast(url), "changed", @ptrCast(&addressTyped), dialog.as(gobject.Object), .{});
         const ctx = gpa.create(AddHostCtx) catch return;
         ctx.* = .{ .app = a, .url = url, .name = name };
         _ = adw.AlertDialog.signals.response.connect(dialog, *AddHostCtx, &hostAdded, ctx, .{});
         dialog.as(adw.Dialog).present(a.window.as(gtk.Widget));
+    }
+
+    fn addressTyped(entry: *gtk.Entry, dialog: *adw.AlertDialog) callconv(.c) void {
+        const url = normalizeUrl(std.mem.span(entry.as(gtk.Editable).getText()));
+        if (url) |u| gpa.free(u);
+        dialog.setResponseEnabled("add", @intFromBool(url != null));
     }
 
     const AddHostCtx = struct { app: *App, url: *gtk.Entry, name: *gtk.Entry };
@@ -3073,7 +3243,7 @@ pub const App = struct {
         }
         var offered: usize = 0;
         for (ts.rex_hosts.items) |peer| {
-            if (list.app.hasHostUrl(peer.url)) continue;
+            if (list.app.hostByUrl(peer.url) != null) continue;
             if (offered == 0) {
                 const heading = gtk.Label.new("On your tailnet");
                 heading.setXalign(0);
@@ -3146,6 +3316,7 @@ pub const App = struct {
         const label = if (typed.len > 0) typed else settings.labelFor(url);
         settings.addHost(label, url);
         if (ctx.app.addHost(label, url)) |h| ctx.app.selectHost(h);
+        ctx.app.warnUnencrypted(url);
     }
 
     /// A window's row shows its explicit label, or the focused pane's title.
@@ -3217,21 +3388,13 @@ pub const App = struct {
         if (st.sound) gdk.Display.getDefault().?.beep();
     }
 
-    fn showBlockAction(a: *App, where: []const u8, block_id: []const u8) void {
-        // `where` is "page session"; the action splits off the last part as the block.
-        const space = std.mem.indexOfScalar(u8, where, ' ') orelse return;
-        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, where[0..space])) a.selectHost(h);
-        const session_id = where[space + 1 ..];
-        const s = a.server orelse return;
-        a.auto_picked = false;
-        setSlot(&a.session_id, session_id);
-        if (s.sessionView(session_id)) |v| if (v.windowOf(block_id)) |w| {
-            setSlot(&a.window_id, w.id);
-            s.focusWindow(session_id, w.id);
-        };
-        s.focusBlock(session_id, block_id);
-        a.showSelected();
-        a.rebuildSidebar();
+    /// A notification was clicked. It can outlast its host, its session and its pane, and even
+    /// the run of Renux whose hosts it names.
+    fn showBlockAction(a: *App, session: []const u8, block_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        const w = if (t.host.server.sessionView(t.id)) |v| v.windowOf(block_id) else null;
+        // A standalone window keeps to its own Rex window when the pane is gone.
+        if (w) |window| a.jumpTo(t.host, t.id, window.id, block_id) else if (a.single == null) a.openSession(t.host, t.id);
         a.window.as(gtk.Window).present();
     }
 
@@ -3266,8 +3429,9 @@ pub const App = struct {
     }
 
     pub fn openWindow(a: *App, h: *Host, session_id: []const u8, window_id: []const u8) void {
-        a.selectHost(h);
-        a.showWindowAction(session_id, window_id);
+        a.showBoard(false);
+        a.openTab(h, session_id, window_id);
+        if (a.workspace) |w| w.grabFocus();
     }
 
     /// Puts a detached pane back, beside the focused pane of its session's shown tab.
@@ -3558,39 +3722,41 @@ pub const App = struct {
         h.server.moveSession(ids[from], before);
     }
 
-    /// Moves the shown session one place up or down the sidebar.
-    fn moveSessionStep(a: *App, session_id: []const u8, down: bool) void {
-        const s = a.server orelse return;
-        for (s.sessions.items, 0..) |session, i| if (std.mem.eql(u8, session.id, session_id)) {
+    /// Moves a session one place up or down among its host's.
+    fn moveSessionStep(a: *App, key: []const u8, down: bool) void {
+        const t = a.sessionTarget(key) orelse return;
+        const s = t.host.server;
+        for (s.sessions.items, 0..) |session, i| if (std.mem.eql(u8, session.id, t.id)) {
             if (down) {
                 if (i + 1 >= s.sessions.items.len) return;
-                s.moveSession(session_id, if (i + 2 < s.sessions.items.len) s.sessions.items[i + 2].id else null);
+                s.moveSession(t.id, if (i + 2 < s.sessions.items.len) s.sessions.items[i + 2].id else null);
             } else {
                 if (i == 0) return;
-                s.moveSession(session_id, s.sessions.items[i - 1].id);
+                s.moveSession(t.id, s.sessions.items[i - 1].id);
             }
             return;
         };
     }
 
-    fn moveSessionUp(a: *App, session_id: []const u8) void {
-        a.moveSessionStep(session_id, false);
+    fn moveSessionUp(a: *App, session: []const u8) void {
+        a.moveSessionStep(session, false);
     }
 
-    fn moveSessionDown(a: *App, session_id: []const u8) void {
-        a.moveSessionStep(session_id, true);
+    fn moveSessionDown(a: *App, session: []const u8) void {
+        a.moveSessionStep(session, true);
     }
 
-    fn renameSessionFromMenu(a: *App, session_id: []const u8) void {
-        a.renameSessionAction(session_id);
+    fn renameSessionFromMenu(a: *App, session: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        a.renameSession(t.host, t.id);
     }
 
     /// The number of panes that need you, as a badge on the Dock or the desktop's launcher.
     pub fn updateBadge(a: *App) void {
         var n: u32 = 0;
         if (settings.current.unread_badge) for (a.hosts.items) |h| {
-            var it = h.server.blocks.iterator();
-            while (it.next()) |b| if (b.value_ptr.attention and !@import("small_actions.zig").muted(h, b.key_ptr.*)) {
+            var it = h.liveBlocks();
+            while (it.next()) |b| if (b.info.attention and !h.muted_tabs.contains(b.window.id)) {
                 n += 1;
             };
         };
@@ -3658,11 +3824,11 @@ pub const App = struct {
     }
 
     /// The focused pane's folder as a plain path, from the file:// address its shell reports.
+    /// Empty when there is none, or when it is on a computer the pane has logged in to.
     fn focusedFolder(a: *App, buf: []u8) []const u8 {
         const t = a.target() orelse return "";
         const info = t[0].blockInfo(t[2]) orelse return "";
-        const uri = info.folder orelse return "";
-        return folderPath(buf, uri);
+        return t[0].ownFolder(buf, info.folder orelse return "") orelse "";
     }
 
     fn browse(a: *App, mode: @import("../ui/goto.zig").BrowseMode) bool {
@@ -4071,7 +4237,7 @@ pub const App = struct {
         if (std.mem.eql(u8, action, "client.tab.rename")) {
             const sid = a.session_id orelse return false;
             const w = a.shownWindow() orelse return false;
-            a.renameWindowAction(sid, w.id);
+            a.renameWindow(h, sid, w.id);
             return true;
         }
         if (std.mem.eql(u8, action, "client.config.reload")) {
@@ -4097,10 +4263,10 @@ pub const App = struct {
         if (std.mem.eql(u8, action, "session.previous")) return a.stepSession(-1);
         if (std.mem.eql(u8, action, "session.rename")) {
             const sid = a.session_id orelse return false;
-            a.renameSessionAction(sid);
+            a.renameSession(h, sid);
             return true;
         }
-        if (std.mem.eql(u8, action, "session.switch")) return a.did(switchSession);
+        if (std.mem.eql(u8, action, "session.switch")) return a.did(@import("small_actions.zig").switchSession);
         return a.moreActions(action, args);
     }
 
@@ -4126,12 +4292,9 @@ pub const App = struct {
         if (is(action, "client.scroll.page_up")) return a.scrollPage(true);
         if (is(action, "client.scroll.page_down")) return a.scrollPage(false);
         if (is(action, "client.tab.close_others")) return a.closeOtherWindows();
-        if (is(action, "client.tab.move.forward")) return a.moveWindowStep(true);
-        if (is(action, "client.tab.move.backward")) return a.moveWindowStep(false);
-        if (is(action, "client.tab.move")) {
-            const by = J.int(args, "offset") orelse J.int(args, "delta") orelse 1;
-            return a.moveWindowStep(by > 0);
-        }
+        if (is(action, "client.tab.move.forward")) return a.moveWindowBy(1);
+        if (is(action, "client.tab.move.backward")) return a.moveWindowBy(-1);
+        if (is(action, "client.tab.move")) return a.moveWindowBy(J.int(args, "offset") orelse J.int(args, "delta") orelse 1);
         if (is(action, "client.window.fullscreen.toggle")) {
             if (a.window.as(gtk.Window).isFullscreen() != 0) a.window.as(gtk.Window).unfullscreen() else a.window.as(gtk.Window).fullscreen();
             return true;
@@ -4203,7 +4366,7 @@ pub const App = struct {
             return true;
         }
         if (is(action, "client.version.copy")) {
-            a.window.as(gtk.Widget).getClipboard().setText("Renux for Linux " ++ build_options.version);
+            a.window.as(gtk.Widget).getClipboard().setText(@import("manage.zig").about);
             a.toast("Version copied");
             return true;
         }
@@ -4255,7 +4418,9 @@ pub const App = struct {
             }
         }
         const fresh = adw.Toast.new(text.ptr);
-        // Ahead of a download's progress, which stays up for as long as the download takes.
+        // Messages name files, hosts and tabs, and a name may hold an & or a <.
+        fresh.setUseMarkup(0);
+        // Ahead of how a transfer ended, which stays up for longer.
         fresh.setPriority(.high);
         a.toast_text.clearRetainingCapacity();
         a.toast_text.appendSlice(gpa, text) catch {};
@@ -4280,7 +4445,8 @@ pub const App = struct {
         const s = a.server orelse return false;
         const n: i64 = @intCast(s.sessions.items.len);
         if (n == 0) return false;
-        var i: i64 = 0;
+        // With none of them shown, next is the first and previous the last.
+        var i: i64 = if (delta > 0) -1 else 0;
         for (s.sessions.items, 0..) |session, k| if (eqlOpt(a.session_id, session.id)) {
             i = @intCast(k);
         };
@@ -4297,55 +4463,12 @@ pub const App = struct {
         if (a.workspace) |w| w.grabFocus();
     }
 
-    /// A list of this host's sessions to jump to, filtered by typing.
-    fn switchSession(a: *App) void {
-        const s = a.server orelse return;
-        const dialog = adw.Dialog.new();
-        dialog.setTitle("Switch Session");
-        dialog.setContentWidth(420);
-        dialog.setContentHeight(360);
-        const list = gtk.ListBox.new();
-        list.as(gtk.Widget).addCssClass("navigation-sidebar");
-        list.setActivateOnSingleClick(1);
-        for (s.sessions.items) |session| {
-            const z = gpa.dupeSentinel(u8, if (session.label.len > 0) session.label else session.id, 0) catch continue;
-            defer gpa.free(z);
-            const label = gtk.Label.new(z.ptr);
-            label.setXalign(0);
-            const row = gtk.ListBoxRow.new();
-            row.setChild(label.as(gtk.Widget));
-            const id = gpa.dupeSentinel(u8, session.id, 0) catch continue;
-            gobject.Object.setDataFull(row.as(gobject.Object), "session", id.ptr, &freeData);
-            list.append(row.as(gtk.Widget));
-            if (eqlOpt(a.session_id, session.id)) list.selectRow(row);
-        }
-        const Picked = struct {
-            fn run(_: *gtk.ListBox, row: *gtk.ListBoxRow, d: *adw.Dialog) callconv(.c) void {
-                const app = mode_app orelse return;
-                const id = gobject.Object.getData(row.as(gobject.Object), "session") orelse return;
-                const sid: [*:0]const u8 = @ptrCast(id);
-                app.showSession(std.mem.span(sid));
-                _ = d.close();
-            }
-        };
-        _ = gtk.ListBox.signals.row_activated.connect(list, *adw.Dialog, &Picked.run, dialog, .{});
-        const scroller = gtk.ScrolledWindow.new();
-        // It scrolls, with no bar drawn: nothing in Renux shows one but a terminal's history.
-        scroller.setPolicy(.external, .external);
-        scroller.setChild(list.as(gtk.Widget));
-        scroller.as(gtk.Widget).addCssClass("palette");
-        dialog.setChild(scroller.as(gtk.Widget));
-        dialog.present(a.window.as(gtk.Widget));
-        if (list.getSelectedRow()) |row| _ = row.as(gtk.Widget).grabFocus();
-    }
-
-    fn renameSessionAction(a: *App, session_id: []const u8) void {
-        const s = a.server orelse return;
+    fn renameSession(a: *App, h: *Host, session_id: []const u8) void {
         var current: []const u8 = "";
-        for (s.sessions.items) |session| if (std.mem.eql(u8, session.id, session_id)) {
+        for (h.server.sessions.items) |session| if (std.mem.eql(u8, session.id, session_id)) {
             current = session.label;
         };
-        const ctx = a.renameCtx(session_id, "", "") orelse return;
+        const ctx = a.renameCtxOn(h, session_id, "", "") orelse return;
         a.askName("Rename session", current, null, "Rename", ctx);
     }
 
@@ -4372,7 +4495,7 @@ pub const App = struct {
             return true;
         }
         if (eql(u8, name, "move_to_tab")) {
-            const index = J.int(args, "index") orelse return a.pickTabFor();
+            const index = J.int(args, "index") orelse return @import("small_actions.zig").pickTab(a);
             return a.moveFocusedToTab(index - 1);
         }
         if (eql(u8, name, "go_to")) {
@@ -4453,7 +4576,7 @@ pub const App = struct {
             horizontal = tv.widget().getWidth() >= tv.widget().getHeight() * 2;
         } else if (!horizontal and !eql(u8, dir, "down") and !eql(u8, dir, "up")) return false;
         const before = eql(u8, dir, "left") or eql(u8, dir, "up");
-        if (settings.current.split_picker and block_picker.enabled()) {
+        if (settings.current.split_picker and block_picker.enabled(t[0])) {
             a.workspace.?.pickSplit(horizontal, before);
         } else t[0].newSplit(t[1], t[2], horizontal, before);
         return true;
@@ -4502,18 +4625,16 @@ pub const App = struct {
         return true;
     }
 
-    /// The whole font a step bigger or smaller, or back to where it started.
-    fn fontStep(a: *App, delta: i32) bool {
+    /// Every pane's text a point bigger or smaller, or back to the size in Settings. That
+    /// size is left alone, so a zoom lasts no longer than the window.
+    fn fontStep(a: *App, delta: c_int) bool {
         const z = gpa.dupeSentinel(u8, settings.current.font, 0) catch return false;
         defer gpa.free(z);
         const desc = pango.FontDescription.fromString(z.ptr);
         defer desc.free();
-        if (start_font_size == 0) start_font_size = desc.getSize();
-        const size = if (delta == 0) start_font_size else std.math.clamp(desc.getSize() + delta * pango.SCALE, 6 * pango.SCALE, 40 * pango.SCALE);
-        desc.setSize(size);
-        const text = desc.toString();
-        defer glib.free(text);
-        settings.setString(&settings.current.font, std.mem.span(text));
+        const size = desc.getSize();
+        // Only what fits counts, so pressing on at the largest size leaves nothing to undo.
+        a.font_zoom = if (delta == 0) 0 else @divTrunc(zoomedSize(size, a.font_zoom + delta) - size, pango.SCALE);
         a.fontChanged();
         return true;
     }
@@ -4535,7 +4656,7 @@ pub const App = struct {
     }
 
     /// Puts a pane beside the first other tiled pane of a tab.
-    fn moveBlockToTab(a: *App, s: *Server, session_id: []const u8, block_id: []const u8, w: *const view.Window) bool {
+    pub fn moveBlockToTab(a: *App, s: *Server, session_id: []const u8, block_id: []const u8, w: *const view.Window) bool {
         const layer = w.tiled() orelse return false;
         for (layer.blocks) |b| if (!std.mem.eql(u8, b.id, block_id)) {
             s.moveBlock(session_id, block_id, b.id, true, false);
@@ -4545,51 +4666,15 @@ pub const App = struct {
         return true;
     }
 
-    /// Asks which tab to move the focused pane to.
-    fn pickTabFor(a: *App) bool {
-        const t = a.target() orelse return false;
-        const h = a.current orelse return false;
-        const v = t[0].sessionView(t[1]) orelse return false;
-        const dialog = adw.AlertDialog.new("Move pane to tab", null);
-        dialog.addResponse("cancel", "Cancel");
-        var buf: [256]u8 = undefined;
-        var idbuf: [300]u8 = undefined;
-        // Each choice is named by its tab, so the answer still means that tab if tabs have come
-        // or gone meanwhile, and it moves the pane that was focused when the question was asked.
-        for (v.windows) |*w| {
-            const title = rowTitle(h, &buf, w, v);
-            const id = std.fmt.bufPrintSentinel(&idbuf, "tab:{s}", .{w.id}, 0) catch continue;
-            dialog.addResponse(id.ptr, title.ptr);
-        }
-        const ctx = a.renameCtx(t[1], "", t[2]) orelse return false;
-        const Done = struct {
-            fn run(_: *adw.AlertDialog, response: [*:0]const u8, c: *RenameCtx) callconv(.c) void {
-                defer c.free();
-                const answer = std.mem.span(response);
-                if (!std.mem.startsWith(u8, answer, "tab:")) return;
-                const host = c.app.liveHost(c.host) orelse return;
-                const view_now = host.server.sessionView(c.session_id) orelse return;
-                const w = view_now.window(answer[4..]) orelse return;
-                _ = c.app.moveBlockToTab(host.server, c.session_id, c.block_id, w);
-            }
-        };
-        _ = adw.AlertDialog.signals.response.connect(dialog, *RenameCtx, &Done.run, ctx, .{});
-        dialog.as(adw.Dialog).present(a.window.as(gtk.Widget));
-        return true;
-    }
-
     fn openSingle(a: *App) void {
         const tab = a.shownTab() orelse return;
         if (!openAppWindow(.{ .single = tab })) a.toast("Couldn’t open a single window");
     }
 
-    fn openSingleRow(a: *App, where: []const u8, window_id: []const u8) void {
-        const space = std.mem.indexOfScalar(u8, where, ' ') orelse return;
-        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, where[0..space])) {
-            const tab: Tab = .{ .host = h, .session_id = where[space + 1 ..], .window_id = window_id };
-            if (!openAppWindow(.{ .single = tab })) a.toast("Couldn’t open a single window");
-            return;
-        };
+    fn openSingleRow(a: *App, session: []const u8, window_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        const tab: Tab = .{ .host = t.host, .session_id = t.id, .window_id = window_id };
+        if (!openAppWindow(.{ .single = tab })) a.toast("Couldn’t open a single window");
     }
 
     /// Opens another Renux window, a process of its own, optionally showing one tab.
@@ -4661,39 +4746,40 @@ pub const App = struct {
         return true;
     }
 
-    /// Moves the shown window one place earlier or later in the session.
-    fn moveWindowStep(a: *App, forward: bool) bool {
+    /// Moves the shown window `by` places later in the session, or earlier when negative, no
+    /// further than either end.
+    fn moveWindowBy(a: *App, by: i64) bool {
         const s = a.server orelse return false;
         const sid = a.session_id orelse return false;
         const v = s.sessionView(sid) orelse return false;
         const w = a.shownWindow() orelse return false;
+        const last: i64 = @intCast(v.windows.len - 1);
         for (v.windows, 0..) |*other, i| if (other == w) {
-            if (forward) {
-                if (i + 1 >= v.windows.len) return true;
-                s.moveWindow(sid, w.id, if (i + 2 < v.windows.len) v.windows[i + 2].id else null);
-            } else {
-                if (i == 0) return true;
-                s.moveWindow(sid, w.id, v.windows[i - 1].id);
-            }
+            const to: usize = @intCast(std.math.clamp(@as(i64, @intCast(i)) +| by, 0, last));
+            if (to == i) return true;
+            // It goes before the window whose place it takes, or, moved later, before the next.
+            const next = if (to < i) to else to + 1;
+            s.moveWindow(sid, w.id, if (next < v.windows.len) v.windows[next].id else null);
             return true;
         };
         return false;
     }
 
-    fn setCollapsed(a: *App, session_id: []const u8, fold: bool) void {
+    fn setCollapsed(a: *App, session: []const u8, fold: bool) void {
         if (fold) {
-            if (a.collapsed.contains(session_id)) return;
-            const key = gpa.dupe(u8, session_id) catch return;
+            if (a.collapsed.contains(session)) return;
+            const key = gpa.dupe(u8, session) catch return;
             a.collapsed.put(gpa, key, {}) catch gpa.free(key);
-        } else if (a.collapsed.fetchRemove(session_id)) |e| gpa.free(e.key);
+        } else if (a.collapsed.fetchRemove(session)) |e| gpa.free(e.key);
     }
 
     fn foldSessions(a: *App, which: enum { current, others }, fold: bool) bool {
-        const s = a.server orelse return false;
+        const h = a.current orelse return false;
         const sid = a.session_id orelse return false;
-        for (s.sessions.items) |session| {
+        for (h.server.sessions.items) |session| {
             const is_current = std.mem.eql(u8, session.id, sid);
-            if ((which == .current) == is_current) a.setCollapsed(session.id, fold);
+            var buf: [256]u8 = undefined;
+            if ((which == .current) == is_current) a.setCollapsed(sessionKey(&buf, h, session.id), fold);
         }
         a.rebuildSidebar();
         return true;
@@ -4704,21 +4790,18 @@ pub const App = struct {
         return a.confirmCloseSessionOn(a.current orelse return false, sid);
     }
 
-    /// The host a session is on, whichever host is shown.
-    fn hostOfSession(a: *App, session_id: []const u8) ?*Host {
-        for (a.hosts.items) |h| for (h.server.sessions.items) |session| {
-            if (std.mem.eql(u8, session.id, session_id)) return h;
-        };
-        return null;
+    /// The host of the session a `sessionKey` names, whichever host is shown.
+    fn hostOfSession(a: *App, session: []const u8) ?*Host {
+        return (a.sessionTarget(session) orelse return null).host;
     }
 
     /// "Delete Session" in a session's menu. A session with nothing in it just goes; one with
     /// programs running asks first.
-    fn deleteSessionFromMenu(a: *App, session_id: []const u8) void {
-        const h = a.hostOfSession(session_id) orelse return;
-        const empty = if (h.server.sessionView(session_id)) |v| v.windows.len == 0 else false;
-        if (empty) return h.server.destroySession(session_id);
-        _ = a.confirmCloseSessionOn(h, session_id);
+    fn deleteSessionFromMenu(a: *App, session: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        const empty = if (t.host.server.sessionView(t.id)) |v| v.windows.len == 0 else false;
+        if (empty) return t.host.server.destroySession(t.id);
+        _ = a.confirmCloseSessionOn(t.host, t.id);
     }
 
     fn confirmCloseSessionOn(a: *App, host: *Host, sid: []const u8) bool {
@@ -4755,7 +4838,7 @@ pub const App = struct {
         };
         const next = ws.panes.items[@intCast(@mod(i + delta, n))];
         ws.focus(next.block_id);
-        _ = next.term.widget().grabFocus();
+        _ = next.term.focusTarget().grabFocus();
         return true;
     }
 
@@ -4950,7 +5033,7 @@ pub const App = struct {
         }
     }
 
-    fn target(a: *App) ?struct { *Server, []const u8, []const u8 } {
+    pub fn target(a: *App) ?struct { *Server, []const u8, []const u8 } {
         const s = a.server orelse return null;
         const ws = a.workspace orelse return null;
         const sid = a.session_id orelse return null;
@@ -4985,6 +5068,8 @@ pub const App = struct {
     /// Floats a tiled pane in the middle of the window, or puts a floating one back in the tiles.
     fn floatPane(a: *App) void {
         const t = a.target() orelse return;
+        // Rex may have refused the float an earlier minimize waited for. This one is no part of it.
+        setSlot(&a.minimize_next, null);
         const ws = a.workspace orelse return;
         const p = ws.paneOf(t[2]) orelse return;
         if (!p.floating) {
@@ -5052,11 +5137,11 @@ pub const App = struct {
             gpa.destroy(p);
         }
 
-        fn chosen(ctx: *anyopaque, index: ?usize) void {
+        fn chosen(ctx: *anyopaque, block: ?Server.SplitBlock) void {
             const p: *WindowPicker = @ptrCast(@alignCast(ctx));
             if (p.done) return;
             p.done = true;
-            if (index) |i| p.app.createWindowBlock(p.origin, @fromBackingInt(@intCast(i)));
+            if (block) |kind| p.app.createWindowBlock(p.origin, kind);
             _ = p.dialog.close();
         }
     };
@@ -5064,7 +5149,12 @@ pub const App = struct {
     /// Decide before asking Rex for a window. Cancel never starts a placeholder
     /// shell or changes the selected host, session or overview tile.
     pub fn chooseWindow(a: *App, origin: WindowOrigin) void {
-        if (!settings.current.window_picker or !block_picker.enabled()) return a.createWindowBlock(origin, .terminal);
+        const server = switch (origin) {
+            .current => a.server,
+            .sidebar => |id| if (a.hostOfSession(id)) |h| h.server else null,
+            .overview => a.overview.chosenServer(),
+        } orelse return;
+        if (!settings.current.window_picker or !block_picker.enabled(server)) return a.createWindowBlock(origin, .terminal);
         const p = gpa.create(WindowPicker) catch return;
         var owned = origin;
         if (origin == .sidebar) owned.sidebar = gpa.dupe(u8, origin.sidebar) catch return gpa.destroy(p);
@@ -5073,10 +5163,10 @@ pub const App = struct {
         dialog.as(gobject.Object).setDataFull("renux-new-window", p, &WindowPicker.destroy);
         dialog.setTitle("New Window");
         dialog.setContentWidth(464);
-        dialog.setContentHeight(block_picker.windowHeight());
+        dialog.setContentHeight(block_picker.windowHeight(server));
         const toolbar = adw.ToolbarView.new();
         toolbar.addTopBar(adw.HeaderBar.new().as(gtk.Widget));
-        const picker = block_picker.create(p, WindowPicker.chosen);
+        const picker = block_picker.create(p, WindowPicker.chosen, server);
         picker.removeCssClass("pane-card");
         toolbar.setContent(picker);
         dialog.setChild(toolbar.as(gtk.Widget));
@@ -5087,11 +5177,11 @@ pub const App = struct {
     fn createWindowBlock(a: *App, origin: WindowOrigin, block: Server.SplitBlock) void {
         switch (origin) {
             .overview => return a.overview.newTab(block),
-            .sidebar => |id| {
-                const host = a.hostOfSession(id) orelse return;
-                a.selectHost(host);
+            .sidebar => |session| {
+                const t = a.sessionTarget(session) orelse return;
+                a.selectHost(t.host);
                 a.auto_picked = false;
-                setSlot(&a.session_id, id);
+                setSlot(&a.session_id, t.id);
             },
             .current => {},
         }
@@ -5123,29 +5213,32 @@ pub const App = struct {
         if (a.server) |s| s.retry();
     }
 
-    fn toggleUnread(a: *App, where: []const u8, window_id: []const u8) void {
-        // A background window's menu must not select its host or session.
-        const space = std.mem.indexOfScalar(u8, where, ' ') orelse return;
-        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, where[0..space])) {
-            const v = h.server.sessionView(where[space + 1 ..]) orelse return;
-            const w = v.window(window_id) orelse return;
-            w.unread = !w.unread;
-            a.rebuildSidebar();
-            return;
-        };
+    // The menus on rows act on the row's own host, and don't select it or its session.
+
+    fn toggleUnread(a: *App, session: []const u8, window_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        const v = t.host.server.sessionView(t.id) orelse return;
+        const w = v.window(window_id) orelse return;
+        w.unread = !w.unread;
+        a.rebuildSidebar();
     }
 
-    fn closeWindowAction(a: *App, session_id: []const u8, window_id: []const u8) void {
-        if (a.server) |s| s.closeWindow(session_id, window_id);
+    fn closeWindowAction(a: *App, session: []const u8, window_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        t.host.server.closeWindow(t.id, window_id);
     }
 
-    fn renameWindowAction(a: *App, session_id: []const u8, window_id: []const u8) void {
-        const s = a.server orelse return;
-        const v = s.sessionView(session_id) orelse return;
+    fn renameWindowAction(a: *App, session: []const u8, window_id: []const u8) void {
+        const t = a.sessionTarget(session) orelse return;
+        a.renameWindow(t.host, t.id, window_id);
+    }
+
+    fn renameWindow(a: *App, h: *Host, session_id: []const u8, window_id: []const u8) void {
+        const v = h.server.sessionView(session_id) orelse return;
         const w = v.window(window_id) orelse return;
         var buf: [256]u8 = undefined;
         const current = windowTitle(&buf, w, v);
-        const ctx = a.renameCtx(session_id, window_id, "") orelse return;
+        const ctx = a.renameCtxOn(h, session_id, window_id, "") orelse return;
         a.askName("Rename window", current, null, "Rename", ctx);
     }
 
@@ -5284,7 +5377,10 @@ pub const App = struct {
     }
 
     fn openFind(a: *App) void {
-        if (a.workspace) |ws| _ = ws.cancelPicker();
+        if (a.workspace) |ws| {
+            _ = ws.cancelPicker();
+            if (ws.focusedView()) |tv| if (@import("../blocks/blocks.zig").View.of(tv)) |b| if (b.openFind()) return;
+        }
         if (a.focusedFind()) |f| f.open();
     }
 
@@ -5322,7 +5418,7 @@ pub const App = struct {
 
     /// Applies the terminal font from the settings to every pane.
     pub fn fontChanged(a: *App) void {
-        const name = gpa.dupeSentinel(u8, settings.current.font, 0) catch return;
+        const name = zoomedFont(settings.current.font, a.font_zoom) orelse return;
         defer gpa.free(name);
         // The new font is in place before the old one is freed, and every pane then drops what
         // it drew with the old one.
@@ -5654,12 +5750,12 @@ pub const App = struct {
         a.refreshRows(null, .all);
     }
 
-    fn newWindowIn(a: *App, session_id: []const u8) void {
-        a.chooseWindow(.{ .sidebar = session_id });
+    fn newWindowIn(a: *App, session: []const u8) void {
+        a.chooseWindow(.{ .sidebar = session });
     }
 
-    fn toggleSession(a: *App, session_id: []const u8) void {
-        a.toggleFold(.session, session_id);
+    fn toggleSession(a: *App, session: []const u8) void {
+        a.toggleFold(.session, session);
     }
 
     /// Folds a host's sessions away under its heading, or brings them back.
@@ -5674,7 +5770,8 @@ pub const App = struct {
     }
 
     /// What folds: a host's sessions, a session's windows, or the windows opened from a
-    /// window. For a window, the id is its session's and its own, with a space between.
+    /// window. A host's id is its page and a session's its `sessionKey`. For a window, the id
+    /// is its session's and its own, with a space between.
     const Fold = enum { host, session, window };
 
     fn isFoldedAway(a: *App, kind: Fold, id: []const u8) bool {
@@ -5709,8 +5806,8 @@ pub const App = struct {
         } else if (a.folded_hosts.fetchRemove(page)) |e| gpa.free(e.key);
     }
 
-    /// Folds or unfolds a session's windows, a host's sessions, whose `id` is the host's page,
-    /// or the windows opened from a window.
+    /// Folds or unfolds a session's windows, a host's sessions, or the windows opened from a
+    /// window.
     fn toggleFold(a: *App, kind: Fold, id: []const u8) void {
         // A fold still sliding shut is finished first, so two in a row both happen.
         if (a.fold_timer != 0) {
@@ -5758,12 +5855,13 @@ pub const App = struct {
     }
 
     /// Where a session's window rows are in the sidebar: the first, and one past the last.
-    fn sessionRows(a: *App, session_id: []const u8) [2]usize {
+    fn sessionRows(a: *App, session: []const u8) [2]usize {
+        const t = a.sessionTarget(session) orelse return .{ 0, 0 };
         var first: ?usize = null;
         var end: usize = 0;
         for (a.rows.items, 0..) |r, i| {
             const row = r orelse continue;
-            if (row.window_id.len == 0 or !std.mem.eql(u8, row.session_id, session_id)) continue;
+            if (row.window_id.len == 0 or row.host != t.host or !std.mem.eql(u8, row.session_id, t.id)) continue;
             if (first == null) first = i;
             end = i + 1;
         }
@@ -6036,8 +6134,33 @@ fn shaderError(message: []const u8) void {
 
 /// Whether $RENUX_OPEN's tab has been shown.
 var open_done = false;
-/// The font size Renux started with, which client.font.reset goes back to.
-var start_font_size: c_int = 0;
+
+/// A font size, in Pango's units, with `points` added, within the sizes Settings offers. A
+/// bigger one set by hand in the settings file stays allowed.
+fn zoomedSize(size: c_int, points: c_int) c_int {
+    return std.math.clamp(size + points * pango.SCALE, 6 * pango.SCALE, @max(size, 40 * pango.SCALE));
+}
+
+/// The font `points` bigger, or smaller when negative. The caller frees it.
+fn zoomedFont(font: []const u8, points: c_int) ?[:0]u8 {
+    const z = gpa.dupeSentinel(u8, font, 0) catch return null;
+    if (points == 0) return z;
+    defer gpa.free(z);
+    const desc = pango.FontDescription.fromString(z.ptr);
+    defer desc.free();
+    desc.setSize(zoomedSize(desc.getSize(), points));
+    const text = desc.toString();
+    defer glib.free(text);
+    return gpa.dupeSentinel(u8, std.mem.span(text), 0) catch null;
+}
+
+test "zooming the font keeps its family and stops at the smallest and largest sizes" {
+    for ([_]struct { c_int, []const u8 }{ .{ 0, "Monospace 11" }, .{ 3, "Monospace 14" }, .{ -20, "Monospace 6" }, .{ 90, "Monospace 40" } }) |want| {
+        const font = zoomedFont("Monospace 11", want[0]).?;
+        defer gpa.free(font);
+        try std.testing.expectEqualStrings(want[1], font);
+    }
+}
 
 /// Shows the start of a key sequence, such as "ctrl+a …", until it's finished.
 /// Fills the hint panel with what each key does next, in columns, or hides it.
@@ -6233,11 +6356,6 @@ fn chordChanged(pending: []const u8) void {
     a.mode_chip.as(gtk.Widget).addCssClass("shown");
 }
 
-fn freeData(data: ?*anyopaque) callconv(.c) void {
-    const p: [*:0]u8 = @ptrCast(data orelse return);
-    gpa.free(std.mem.span(p));
-}
-
 fn modeChanged() void {
     const a = mode_app orelse return;
     if (a.workspace) |ws| if (ws.focusedView()) |tv| {
@@ -6339,29 +6457,27 @@ fn unreadDot(line: *gtk.Box, unread: bool) *gtk.Widget {
 fn fillWindowMenu(menu: *gio.Menu, want: RowPlan) void {
     const w = want.window.?;
     var buf: [600]u8 = undefined;
-    const full = std.fmt.bufPrintSentinel(&buf, "{s} {s} {s}", .{ want.host.page, want.session.?.id, w.id }, 0) catch return;
-    const ids = full[want.host.page.len + 1 ..];
+    const ids = std.fmt.bufPrintSentinel(&buf, "{s} {s} {s}", .{ want.host.page, want.session.?.id, w.id }, 0) catch return;
     menu.removeAll();
     inline for (.{
-        .{ "Open in Single Window", "app.open-single-row", full },
-        .{ "Rename…", "app.rename-window", ids },
-        .{ if (w.unread) "Mark as Read" else "Mark as Unread", "app.toggle-unread", full },
-        .{ "Close window", "app.close-window", ids },
+        .{ "Open in Single Window", "app.open-single-row" },
+        .{ "Rename…", "app.rename-window" },
+        .{ if (w.unread) "Mark as Read" else "Mark as Unread", "app.toggle-unread" },
+        .{ "Close window", "app.close-window" },
     }) |e| {
         const item = gio.MenuItem.new(e[0], null);
-        item.setActionAndTargetValue(e[1], glib.Variant.newString(e[2].ptr));
+        item.setActionAndTargetValue(e[1], glib.Variant.newString(ids.ptr));
         menu.appendItem(item);
         item.unref();
     }
 }
 
-fn sessionMenu(session_id: []const u8) *gio.MenuModel {
-    const z = gpa.dupeSentinel(u8, session_id, 0) catch return gio.Menu.new().as(gio.MenuModel);
-    defer gpa.free(z);
+/// The "•••" menu on a session's row, which is named by its `sessionKey`.
+fn sessionMenu(session: [:0]const u8) *gio.MenuModel {
     const menu = gio.Menu.new();
     inline for (.{ .{ "New Window Here", "app.new-window-in" }, .{ "Show or Hide Windows", "app.toggle-session" }, .{ "Rename…", "app.rename-session" }, .{ "Move Up", "app.move-session-up" }, .{ "Move Down", "app.move-session-down" }, .{ "Delete Session", "app.delete-session" } }) |e| {
         const item = gio.MenuItem.new(e[0], null);
-        item.setActionAndTargetValue(e[1], glib.Variant.newString(z.ptr));
+        item.setActionAndTargetValue(e[1], glib.Variant.newString(session.ptr));
         menu.appendItem(item);
         item.unref();
     }
@@ -6414,26 +6530,6 @@ fn rowTile(s: *Server, w: *const view.Window) *gtk.Widget {
 /// A window's name as its row and tab show it.
 pub fn windowLabel(h: *Host, buf: []u8, w: *const view.Window, v: *const view.SessionView) [:0]const u8 {
     return App.rowTitle(h, buf, w, v);
-}
-
-/// "file://host/Users/me/My%20Code" as "/Users/me/My Code".
-fn folderPath(buf: []u8, uri: []const u8) []const u8 {
-    if (!std.mem.startsWith(u8, uri, "file://")) return uri;
-    const rest = uri["file://".len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return "";
-    const encoded = rest[slash..];
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < encoded.len and n < buf.len) : (n += 1) {
-        if (encoded[i] == '%' and i + 2 < encoded.len) {
-            buf[n] = std.fmt.parseInt(u8, encoded[i + 1 .. i + 3], 16) catch encoded[i];
-            i += 3;
-        } else {
-            buf[n] = encoded[i];
-            i += 1;
-        }
-    }
-    return buf[0..n];
 }
 
 fn windowTitle(buf: []u8, w: *const view.Window, v: *const view.SessionView) [:0]const u8 {
@@ -6684,7 +6780,7 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
                         _ = target.handleKey(keyval, mods);
                     },
                     .to_pane => {
-                        _ = target.widget().grabFocus();
+                        _ = target.focusTarget().grabFocus();
                         _ = target.handleKey(keyval, mods);
                     },
                 }

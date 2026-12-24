@@ -12,7 +12,9 @@
   outputs = { self, nixpkgs, ghostty }:
     let
       forLinux = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
-      version = builtins.head (builtins.match ".*\n    \\.version = \"([^\"]+)\".*" (builtins.readFile ./build.zig.zon));
+      version =
+        let found = builtins.match ".*[[:space:]]\\.version[[:space:]]*=[[:space:]]*\"([^\"]+)\".*" (builtins.readFile ./build.zig.zon);
+        in if found == null then throw "flake.nix can't find .version in build.zig.zon" else builtins.head found;
     in {
       packages = forLinux (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in rec {
@@ -38,6 +40,22 @@
               mainProgram = "renux";
             };
           };
+        });
+      # The unit tests, apart from the package so that installing Renux never waits for them.
+      checks = forLinux (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          tests = self.packages.${system}.renux.overrideAttrs (old: {
+            pname = "renux-tests";
+            dontBuild = true;
+            doCheck = true;
+            # Not the package's ReleaseFast, which leaves out the safety checks.
+            zigCheckFlags = pkgs.lib.remove "-Doptimize=ReleaseFast" old.zigBuildFlags;
+            # Settings and fonts need a home folder and a font in the build sandbox.
+            preCheck = "export HOME=$TMPDIR";
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+            installPhase = "touch $out";
+            dontFixup = true;
+          });
         });
       devShells = forLinux (system: {
         default = nixpkgs.legacyPackages.${system}.mkShell {

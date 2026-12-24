@@ -69,7 +69,9 @@ _LUA = r'''(function()
          or api.nvim_buf_get_offset(0,total) > 131072 then
         return {error="Choose a Markdown buffer up to 128 KiB"}
       end
-      return {path=path, markdown=table.concat(api.nvim_buf_get_lines(0,0,-1,true),"\n")}
+      local buf, tick = api.nvim_get_current_buf(), api.nvim_buf_get_changedtick(0)
+      if a.buffer == buf and a.tick == tick and a.path == path then return {path=path, unchanged=true} end
+      return {path=path, buffer=buf, tick=tick, markdown=table.concat(api.nvim_buf_get_lines(0,0,-1,true),"\n")}
     end
     if method == "state" or method == "open" then
       local s = info(api.nvim_get_current_buf())
@@ -129,6 +131,8 @@ class Integration:
         self.views = {}
         self.terminal_only = False
         self.gui_deadline = None
+        self.gui_lock = asyncio.Lock()
+        self.image_hold = 0
 
     async def close(self):
         for view in self.views.values():
@@ -137,16 +141,19 @@ class Integration:
 
     async def call(self, method, args):
         if method == 'gui' and method in METHODS:
-            return await ui.poll(self, args)
+            async with self.gui_lock:
+                return await ui.poll(self, args)
         return await call(self.socket, method, args)
 
-    async def preview(self, cwd):
-        snapshot = await _rpc(self.socket, 'preview', {})
+    async def preview(self, cwd, seen=None):
+        """Read the Markdown buffer, or return None if it still is what the caller has seen."""
+        known = {key: seen[key] for key in ('path', 'buffer', 'tick')} if seen else {}
+        snapshot = await _rpc(self.socket, 'preview', known)
         root = os.path.realpath(cwd)
         path = snapshot['path']
         if not path or os.path.commonpath([root, os.path.realpath(path)]) != root:
             raise ValueError('Choose a named Markdown buffer under the preview directory')
-        return snapshot
+        return None if 'unchanged' in snapshot else snapshot
 
 
 async def call(socket_path: str, method: str, args: dict) -> dict:
@@ -167,6 +174,35 @@ async def call(socket_path: str, method: str, args: dict) -> dict:
     return await _rpc(socket_path, method, args)
 
 
+async def _eval(socket_path, expr):
+    if ui.msgpack is None:
+        proc = await asyncio.create_subprocess_exec(
+            'nvim', '--server', socket_path, '--remote-expr', expr,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            raw, _ = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return raw
+    # The same request as --remote-expr, without starting another Neovim to send it.
+    reader, writer = await asyncio.open_unix_connection(socket_path)
+    try:
+        writer.write(ui.msgpack.packb([0, 1, 'nvim_eval', [expr]]))
+        unpacker = ui.msgpack.Unpacker(strict_map_key=False)
+        while data := await reader.read(65536):
+            unpacker.feed(data)
+            for msg in unpacker:
+                if msg[:2] == [1, 1]:
+                    if msg[2] is not None:
+                        raise RuntimeError(f'Neovim request failed: {msg[2][1]}'[:300])
+                    return msg[3]
+        raise OSError('Neovim closed the connection')
+    finally:
+        writer.transport.abort()
+
+
 async def _rpc(socket_path, method, args):
     data = json.dumps([method, args]).replace("'", "''")
     expr = f"luaeval('{_LUA}', '{data}')"
@@ -178,16 +214,7 @@ async def _rpc(socket_path, method, args):
                 if not os.path.exists(socket_path):
                     await asyncio.sleep(.03)
                     continue
-                proc = await asyncio.create_subprocess_exec(
-                    'nvim', '--server', socket_path, '--remote-expr', expr,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-                try:
-                    raw, _ = await proc.communicate()
-                finally:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
-                result = json.loads(raw)
+                result = json.loads(await _eval(socket_path, expr))
                 if result != {'starting': True}:
                     break
                 await asyncio.sleep(.05)

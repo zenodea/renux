@@ -20,6 +20,8 @@ const Entry = struct {
     args: [:0]u8,
     row: *adw.ActionRow,
     keys_label: *gtk.Label,
+    /// Shown while the action's keys and another's get in each other's way.
+    conflict: *gtk.Image,
     restore: *gtk.Button,
     title_lower: []u8,
 };
@@ -70,11 +72,64 @@ fn keysText(s: *Server, buf: []u8, action: []const u8, args: []const u8) [:0]con
     return buf[0..n :0];
 }
 
+/// How two key sequences get in each other's way.
+const Clash = enum {
+    /// They are the same keys.
+    same,
+    /// The first is how the second starts, and it runs before the second is finished.
+    hides,
+    /// The second is how the first starts, so the first never gets to run.
+    hidden,
+};
+
+fn clash(a: []const []const u8, b: []const []const u8) ?Clash {
+    const n = @min(a.len, b.len);
+    if (n == 0) return null;
+    for (a[0..n], b[0..n]) |x, y| if (!keys.sameKey(x, y)) return null;
+    if (a.len == b.len) return .same;
+    return if (a.len < b.len) .hides else .hidden;
+}
+
+/// Says which other shortcuts `seq` and an action's get in each other's way, or null if none.
+fn conflictText(a: *App, buf: []u8, seq: []const []const u8, action: []const u8, args: []const u8) ?[:0]const u8 {
+    const s = a.server orelse return null;
+    var count: [3]usize = @splat(0);
+    var first: [3]@import("../rex/server.zig").Binding = undefined;
+    for (s.keyBindings()) |b| {
+        if (std.mem.eql(u8, b.action, action) and std.mem.eql(u8, b.args orelse "", args)) continue;
+        const i: usize = @backingInt(clash(seq, b.keys) orelse continue);
+        if (count[i] == 0) first[i] = b;
+        count[i] += 1;
+    }
+    for ([_]Clash{ .hidden, .hides, .same }) |kind| {
+        const i: usize = @backingInt(kind);
+        if (count[i] == 0) continue;
+        var dbuf: [128]u8 = undefined;
+        const name = app_mod.describeAction(a, &dbuf, first[i].action, first[i].args, false);
+        return switch (kind) {
+            .hidden => std.fmt.bufPrintSentinel(buf, "This never runs: it starts with the keys of “{s}”, which runs first.", .{name}, 0),
+            .hides => if (count[i] == 1)
+                std.fmt.bufPrintSentinel(buf, "“{s}” starts with these keys, so it stops working.", .{name}, 0)
+            else
+                std.fmt.bufPrintSentinel(buf, "{d} longer shortcuts start with these keys, so they stop working. “{s}” is one.", .{ count[i], name }, 0),
+            .same => std.fmt.bufPrintSentinel(buf, "“{s}” has these keys too. The one recorded last runs.", .{name}, 0),
+        } catch null;
+    }
+    return null;
+}
+
 fn refresh(e: *Entry) void {
     const s = e.app.server orelse return;
     var buf: [256]u8 = undefined;
     e.keys_label.setText(keysText(s, &buf, e.action, e.args).ptr);
     e.restore.as(gtk.Widget).setVisible(@intFromBool(overridden(e.action, e.args) != null));
+    var cbuf: [320]u8 = undefined;
+    const conflict = for (s.keyBindings()) |b| {
+        if (!std.mem.eql(u8, b.action, e.action) or !std.mem.eql(u8, b.args orelse "", e.args)) continue;
+        if (conflictText(e.app, &cbuf, b.keys, e.action, e.args)) |text| break text;
+    } else null;
+    e.conflict.as(gtk.Widget).setVisible(@intFromBool(conflict != null));
+    if (conflict) |text| e.conflict.as(gtk.Widget).setTooltipText(text.ptr);
 }
 
 /// Adds the shortcut groups to the Shortcuts page. `page` and its allocator outlive the rows.
@@ -128,6 +183,10 @@ fn addRow(a: *App, page: *Page, group: *adw.PreferencesGroup, action: []const u8
     const sub = gpa.dupeSentinel(u8, action, 0) catch return;
     defer gpa.free(sub);
     row.setSubtitle(sub.ptr);
+    const conflict = gtk.Image.newFromIconName("dialog-warning-symbolic");
+    conflict.as(gtk.Widget).addCssClass("warning");
+    conflict.as(gtk.Widget).setVisible(0);
+    row.addSuffix(conflict.as(gtk.Widget));
     const label = gtk.Label.new("");
     label.as(gtk.Widget).addCssClass("palette-keys");
     label.as(gtk.Widget).setValign(.center);
@@ -151,6 +210,7 @@ fn addRow(a: *App, page: *Page, group: *adw.PreferencesGroup, action: []const u8
         .args = page.al.dupeSentinel(u8, args, 0) catch return,
         .row = row,
         .keys_label = label,
+        .conflict = conflict,
         .restore = restore,
         .title_lower = lower,
     };
@@ -171,7 +231,8 @@ fn filterChanged(entry: *gtk.SearchEntry, page: *Page) callconv(.c) void {
     }
 }
 
-fn applied(a: *App) void {
+/// The recorded shortcuts changed: every host's panes and the page on screen follow.
+pub fn applied(a: *App) void {
     for (a.hosts.items) |h| h.server.applyShortcuts();
     if (live) |page| for (page.entries.items) |e| refresh(e);
 }
@@ -210,11 +271,17 @@ const Recording = struct {
     args: []u8,
     dialog: *adw.Dialog,
     shown: *gtk.Label,
+    /// Says what else the keys are for. They can be saved all the same.
+    conflict: *gtk.Label,
     seq: std.ArrayList([]u8) = .empty,
 
     fn update(r: *Recording) void {
         var buf: [256]u8 = undefined;
         r.shown.setText(sequenceText(&buf, r.seq.items).ptr);
+        var cbuf: [320]u8 = undefined;
+        const text = conflictText(r.app, &cbuf, r.seq.items, r.action, r.args);
+        if (text) |t| r.conflict.setText(t.ptr);
+        r.conflict.as(gtk.Widget).setVisible(@intFromBool(text != null));
     }
 
     fn clear(r: *Recording) void {
@@ -255,6 +322,11 @@ fn startRecord(_: *gtk.Button, e: *Entry) callconv(.c) void {
     const shown = gtk.Label.new("");
     shown.as(gtk.Widget).addCssClass("record-keys");
     box.append(shown.as(gtk.Widget));
+    const conflict = gtk.Label.new("");
+    conflict.setWrap(1);
+    conflict.setJustify(.center);
+    conflict.as(gtk.Widget).addCssClass("warning");
+    box.append(conflict.as(gtk.Widget));
     const note = gtk.Label.new("Keys one after another make a sequence, like ctrl+a then x. Backspace starts over, and Escape cancels before the first key.");
     note.setWrap(1);
     note.setJustify(.center);
@@ -272,7 +344,7 @@ fn startRecord(_: *gtk.Button, e: *Entry) callconv(.c) void {
     buttons.append(save.as(gtk.Widget));
     box.append(buttons.as(gtk.Widget));
     dialog.setChild(box.as(gtk.Widget));
-    r.* = .{ .app = e.app, .action = action, .args = args, .dialog = dialog, .shown = shown };
+    r.* = .{ .app = e.app, .action = action, .args = args, .dialog = dialog, .shown = shown, .conflict = conflict };
     r.update();
 
     const H = struct {
@@ -338,22 +410,34 @@ fn startRecord(_: *gtk.Button, e: *Entry) callconv(.c) void {
 
 // Copy as Lua.
 
+/// Text as a Lua string that reads back the same whatever is in it.
+fn luaString(out: *std.ArrayList(u8), text: []const u8) !void {
+    try out.append(gpa, '"');
+    for (text) |c| switch (c) {
+        '"', '\\' => try out.appendSlice(gpa, &.{ '\\', c }),
+        '\n' => try out.appendSlice(gpa, "\\n"),
+        0...9, 11...0x1f, 0x7f => try out.print(gpa, "\\{d:0>3}", .{c}),
+        else => try out.append(gpa, c),
+    };
+    try out.append(gpa, '"');
+}
+
+const lua_words = [_][]const u8{ "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while" };
+
+/// Whether Lua takes this as a table's key without brackets and quotes.
+fn isLuaName(text: []const u8) bool {
+    if (text.len == 0 or std.ascii.isDigit(text[0])) return false;
+    for (text) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    for (lua_words) |word| if (std.mem.eql(u8, word, text)) return false;
+    return true;
+}
+
 fn luaValue(out: *std.ArrayList(u8), v: std.json.Value) !void {
     switch (v) {
-        .string => |t| {
-            try out.append(gpa, '"');
-            for (t) |c| switch (c) {
-                '"', '\\' => {
-                    try out.append(gpa, '\\');
-                    try out.append(gpa, c);
-                },
-                '\n' => try out.appendSlice(gpa, "\\n"),
-                else => try out.append(gpa, c),
-            };
-            try out.append(gpa, '"');
-        },
+        .string => |t| try luaString(out, t),
         .integer => |i| try out.print(gpa, "{d}", .{i}),
         .float => |f| try out.print(gpa, "{d}", .{f}),
+        .number_string => |t| try out.appendSlice(gpa, t),
         .bool => |b| try out.appendSlice(gpa, if (b) "true" else "false"),
         .array => |arr| {
             try out.appendSlice(gpa, "{ ");
@@ -370,13 +454,47 @@ fn luaValue(out: *std.ArrayList(u8), v: std.json.Value) !void {
             while (it.next()) |kv| {
                 if (!first) try out.appendSlice(gpa, ", ");
                 first = false;
-                try out.print(gpa, "{s} = ", .{kv.key_ptr.*});
+                if (isLuaName(kv.key_ptr.*)) {
+                    try out.appendSlice(gpa, kv.key_ptr.*);
+                } else {
+                    try out.append(gpa, '[');
+                    try luaString(out, kv.key_ptr.*);
+                    try out.append(gpa, ']');
+                }
+                try out.appendSlice(gpa, " = ");
                 try luaValue(out, kv.value_ptr.*);
             }
             try out.appendSlice(gpa, " }");
         },
-        else => try out.appendSlice(gpa, "nil"),
+        .null => try out.appendSlice(gpa, "nil"),
     }
+}
+
+/// One shortcut as a rex.bind line, or as a comment when it has no keys.
+fn luaLine(out: *std.ArrayList(u8), seq: []const u8, action: []const u8, args: []const u8) !void {
+    if (seq.len == 0) return out.print(gpa, "-- {s} has no keys in Renux\n", .{action});
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(gpa);
+    var it = std.mem.tokenizeScalar(u8, seq, ' ');
+    while (it.next()) |k| {
+        if (joined.items.len > 0) try joined.append(gpa, '>');
+        try joined.appendSlice(gpa, k);
+    }
+    try out.appendSlice(gpa, "rex.bind(");
+    try luaString(out, joined.items);
+    try out.appendSlice(gpa, ", ");
+    try luaString(out, action);
+    if (args.len == 0) return out.appendSlice(gpa, ")\n");
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, args, .{}) catch {
+        try out.appendSlice(gpa, ") -- could not convert args: ");
+        // Quoted, so it stays on this line.
+        try luaString(out, args);
+        return out.append(gpa, '\n');
+    };
+    defer parsed.deinit();
+    try out.appendSlice(gpa, ", ");
+    try luaValue(out, parsed.value);
+    try out.appendSlice(gpa, ")\n");
 }
 
 /// The shortcuts recorded in Renux, as rex.bind lines for init.lua, onto the clipboard.
@@ -384,32 +502,34 @@ fn copyLua(_: *gtk.Button, a: *App) callconv(.c) void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     out.appendSlice(gpa, "-- Shortcuts recorded in Renux\n") catch return;
-    for (settings.current.shortcuts.items) |sc| {
-        if (sc.keys.len == 0) {
-            out.print(gpa, "-- {s} has no keys in Renux\n", .{sc.action}) catch return;
-            continue;
-        }
-        out.appendSlice(gpa, "rex.bind(\"") catch return;
-        var it = std.mem.tokenizeScalar(u8, sc.keys, ' ');
-        var first = true;
-        while (it.next()) |k| {
-            if (!first) out.append(gpa, '>') catch return;
-            first = false;
-            out.appendSlice(gpa, k) catch return;
-        }
-        out.print(gpa, "\", \"{s}\"", .{sc.action}) catch return;
-        if (sc.args.len > 0) {
-            if (std.json.parseFromSlice(std.json.Value, gpa, sc.args, .{})) |parsed| {
-                defer parsed.deinit();
-                out.appendSlice(gpa, ", ") catch return;
-                luaValue(&out, parsed.value) catch return;
-            } else |_| {}
-        }
-        out.appendSlice(gpa, ")\n") catch return;
-    }
+    for (settings.current.shortcuts.items) |sc| luaLine(&out, sc.keys, sc.action, sc.args) catch return;
     out.append(gpa, 0) catch return;
     a.window.as(gtk.Widget).getClipboard().setText(@ptrCast(out.items.ptr));
     a.toastText("Shortcuts copied as Lua");
+}
+
+test "copied shortcuts are Lua that loads and keep their arguments" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try luaLine(&out, "ctrl+a \\", "pane.split", "{\"pane-id\":\"a\\u0007\\\"b\",\"end\":[1,null],\"size\":0.5}");
+    try luaLine(&out, "f5", "client.tab.goto", "{oops\n");
+    try luaLine(&out, "", "pane.close", "");
+    try std.testing.expectEqualStrings(
+        \\rex.bind("ctrl+a>\\", "pane.split", { ["pane-id"] = "a\007\"b", ["end"] = { 1, nil }, size = 0.5 })
+        \\rex.bind("f5", "client.tab.goto") -- could not convert args: "{oops\n"
+        \\-- pane.close has no keys in Renux
+        \\
+    , out.items);
+}
+
+test "a recorded sequence is compared with the ones there are" {
+    const prefix = [_][]const u8{"ctrl+a"};
+    const long = [_][]const u8{ "ctrl+a", "c" };
+    try std.testing.expectEqual(@as(?Clash, .same), clash(&long, &long));
+    try std.testing.expectEqual(@as(?Clash, .hides), clash(&prefix, &long));
+    try std.testing.expectEqual(@as(?Clash, .hidden), clash(&long, &prefix));
+    try std.testing.expectEqual(@as(?Clash, null), clash(&long, &.{ "ctrl+a", "x" }));
+    try std.testing.expectEqual(@as(?Clash, null), clash(&.{}, &prefix));
 }
 
 test "the recorded keys fit their buffer, two spaces apart" {

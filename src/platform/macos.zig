@@ -2,29 +2,35 @@
 //! be frosted glass behind see-through panes. Linux desktops take the icon from the desktop
 //! entry and blur see-through windows themselves.
 const std = @import("std");
+const builtin = @import("builtin");
 
 const Id = ?*anyopaque;
 const Sel = ?*anyopaque;
 extern fn objc_getClass(name: [*:0]const u8) Id;
 extern fn sel_registerName(name: [*:0]const u8) Sel;
 extern fn objc_msgSend() void;
+extern fn objc_msgSend_stret() void;
 extern fn gdk_macos_surface_get_native_window(surface: *anyopaque) Id;
 
 const Rect = extern struct { x: f64, y: f64, w: f64, h: f64 };
 
 fn send(comptime R: type, target: Id, sel: [*:0]const u8, args: anytype) R {
+    // Intel returns a struct over 16 bytes, such as a rectangle, through memory, which has a
+    // call of its own. Apple silicon has only the one.
+    const by_memory = comptime builtin.cpu.arch == .x86_64 and @typeInfo(R) == .@"struct" and @sizeOf(R) > 16;
+    const msg_send = if (by_memory) &objc_msgSend_stret else &objc_msgSend;
     const s = sel_registerName(sel);
     switch (args.len) {
         0 => {
-            const f: *const fn (Id, Sel) callconv(.c) R = @ptrCast(&objc_msgSend);
+            const f: *const fn (Id, Sel) callconv(.c) R = @ptrCast(msg_send);
             return f(target, s);
         },
         1 => {
-            const f: *const fn (Id, Sel, @TypeOf(args[0])) callconv(.c) R = @ptrCast(&objc_msgSend);
+            const f: *const fn (Id, Sel, @TypeOf(args[0])) callconv(.c) R = @ptrCast(msg_send);
             return f(target, s, args[0]);
         },
         3 => {
-            const f: *const fn (Id, Sel, @TypeOf(args[0]), @TypeOf(args[1]), @TypeOf(args[2])) callconv(.c) R = @ptrCast(&objc_msgSend);
+            const f: *const fn (Id, Sel, @TypeOf(args[0]), @TypeOf(args[1]), @TypeOf(args[2])) callconv(.c) R = @ptrCast(msg_send);
             return f(target, s, args[0], args[1], args[2]);
         },
         else => @compileError("unsupported argument count"),

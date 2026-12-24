@@ -22,7 +22,7 @@ pub fn markup(a: std.mem.Allocator, line: []const u8, lang: Lang, colors: Colors
     var i: usize = 0;
     while (i < line.len) {
         const c = line[i];
-        if (comment) |mark| if (std.mem.startsWith(u8, line[i..], mark)) {
+        if (comment) |mark| if (std.mem.startsWith(u8, line[i..], mark) and (mark[0] != '#' or lang == .python or startsWord(line, i))) {
             try out.appendSlice(a, "<span alpha=\"55%\">");
             try escape(a, &out, line[i..]);
             try out.appendSlice(a, "</span>");
@@ -63,6 +63,12 @@ pub fn markup(a: std.mem.Allocator, line: []const u8, lang: Lang, colors: Colors
         }
     }
     return out.toOwnedSliceSentinel(a, 0);
+}
+
+/// Whether a `#` at `i` begins a word. Inside one, such as `$#`, `${#list[@]}` or a web address,
+/// it is not a comment.
+fn startsWord(line: []const u8, i: usize) bool {
+    return i == 0 or std.ascii.isWhitespace(line[i - 1]) or std.mem.indexOfScalar(u8, ";(|&", line[i - 1]) != null;
 }
 
 fn word(c: u8) bool {
@@ -158,6 +164,9 @@ test "words, strings, numbers and comments get their colors" {
     const py = try markup(a, "s = 'it''s' # x", .python, colors);
     defer a.free(py);
     try std.testing.expectEqualStrings("s = <span foreground=\"#00aa00\">'it'</span><span foreground=\"#00aa00\">'s'</span> <span alpha=\"55%\"># x</span>", py);
+    const shell = try markup(a, "[ $# -eq ${#a[@]} ] || curl http://x/#top # \"x", .shell, colors);
+    defer a.free(shell);
+    try std.testing.expectEqualStrings("[ $# -eq ${#a[@]} ] || curl http://x/#top <span alpha=\"55%\"># \"x</span>", shell);
     const life = try markup(a, "fn f<'a>(x: &'a str)", .rust, colors);
     defer a.free(life);
     try std.testing.expectEqualStrings("<span foreground=\"#aa00aa\">fn</span> f&lt;'a&gt;(x: &amp;'a str)", life);

@@ -16,6 +16,8 @@ const welcome_byte = 0x81;
 const reject_byte = 0x82;
 const reject_unavailable = 0x03;
 const close_block_closed = 4000;
+/// More columns, rows or pixels to a cell than any screen has.
+const max_grid = 4096;
 
 pub const State = enum { connecting, live, reconnecting, closed };
 
@@ -353,9 +355,11 @@ pub const Stream = struct {
         if (std.mem.eql(u8, kind, "resize")) {
             const cols = json.int(msg, "cols") orelse return;
             const rows = json.int(msg, "rows") orelse return;
-            s.cols = @intCast(std.math.clamp(cols, 1, 65535));
-            s.rows = @intCast(std.math.clamp(rows, 1, 65535));
-            if (s.term) |t| t.resize(s.cols, s.rows, @intCast(@max(0, json.int(msg, "cell_width_px") orelse 0)), @intCast(@max(0, json.int(msg, "cell_height_px") orelse 0)));
+            s.cols = @intCast(std.math.clamp(cols, 1, max_grid));
+            s.rows = @intCast(std.math.clamp(rows, 1, max_grid));
+            const cell_w: u32 = @intCast(std.math.clamp(json.int(msg, "cell_width_px") orelse 0, 0, max_grid));
+            const cell_h: u32 = @intCast(std.math.clamp(json.int(msg, "cell_height_px") orelse 0, 0, max_grid));
+            if (s.term) |t| t.resize(s.cols, s.rows, cell_w, cell_h);
         } else if (std.mem.eql(u8, kind, "theme")) {
             s.theme = Colors.fromTheme(msg);
             s.server.gotHostColors(s.theme.?);
@@ -386,10 +390,13 @@ pub const Parser = struct {
     marker_len: usize,
     snapshot: std.ArrayList(u8) = .empty,
     in_snapshot: bool = true,
+    /// The snapshot was larger than any real one, so it is passed on as empty.
+    too_large: bool = false,
     pending: std.ArrayList(u8) = .empty,
     searched_to: usize = 0,
 
     const max_message = 1 << 20;
+    const max_snapshot = 128 * 1024 * 1024;
 
     pub fn init(nonce: u64) Parser {
         var p: Parser = .{ .marker_buf = undefined, .marker_len = 0 };
@@ -414,10 +421,11 @@ pub const Parser = struct {
             const start = p.searched_to -| p.marker_len;
             const at = std.mem.indexOfPos(u8, bytes, start, p.marker()) orelse {
                 p.searched_to = bytes.len;
+                if (bytes.len > max_snapshot) p.dropSnapshot();
                 return;
             };
             p.in_snapshot = false;
-            sink.handleSnapshot(bytes[0..at]);
+            sink.handleSnapshot(if (p.too_large) "" else bytes[0..at]);
             const rest = gpa.dupe(u8, bytes[at..]) catch return;
             defer gpa.free(rest);
             p.snapshot.clearAndFree(gpa);
@@ -425,6 +433,16 @@ pub const Parser = struct {
             return;
         }
         p.scan(sink, data);
+    }
+
+    /// Lets go of the snapshot so far, all but its last bytes, which may begin the marker. Its
+    /// end is still found, and the screen is then read another way.
+    fn dropSnapshot(p: *Parser) void {
+        const bytes = p.snapshot.items;
+        std.mem.copyForwards(u8, bytes[0..p.marker_len], bytes[bytes.len - p.marker_len ..]);
+        p.snapshot.shrinkAndFree(gpa, p.marker_len);
+        p.searched_to = p.marker_len;
+        p.too_large = true;
     }
 
     fn scan(p: *Parser, sink: anytype, chunk: []const u8) void {
@@ -519,6 +537,18 @@ test "parser splits snapshot, output and messages across chunks" {
     try std.testing.expectEqualStrings("hello \x1b[1mworld!", sink.output.items);
     try std.testing.expectEqual(@as(usize, 2), sink.messages);
     try std.testing.expectEqualStrings("theme", sink.last_type[0..5]);
+
+    // A snapshot let go of part way, inside the marker, still ends where it should.
+    sink.output.clearRetainingCapacity();
+    sink.snapshot.clearRetainingCapacity();
+    var cut = Parser.init(42);
+    defer cut.deinit();
+    cut.feed(&sink, "a snapshot far too large\x1b_rex1");
+    cut.dropSnapshot();
+    cut.feed(&sink, ";42;{\"type\":\"theme\"}\x1b\\hello");
+    try std.testing.expectEqualStrings("", sink.snapshot.items);
+    try std.testing.expectEqualStrings("hello", sink.output.items);
+    try std.testing.expectEqual(@as(usize, 3), sink.messages);
 }
 
 test "a host's own colors come first only where asked for" {

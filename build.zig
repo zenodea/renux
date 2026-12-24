@@ -14,7 +14,10 @@ pub fn build(b: *std.Build) void {
     // The version, from build.zig.zon, and whether the development hooks are built in:
     // `-Ddev` adds the test script, screenshots and the frame log, which releases leave out.
     const dev = b.option(bool, "dev", "Build in the development hooks (RENUX_SCRIPT, RENUX_SHOT, RENUX_PERF)") orelse false;
+    const chromium = b.option(bool, "chromium", "Build the local Chromium pane (Linux only, requires wlroots 0.20)") orelse false;
+    if (chromium and target.result.os.tag != .linux) std.process.fatal("-Dchromium=true only works on Linux; leave it out to build for {t}", .{target.result.os.tag});
     const options = b.addOptions();
+    options.addOption(bool, "chromium", chromium);
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption(bool, "dev", dev);
     options.addOption([]const u8, "cursor_smear", @embedFile("data/shaders/cursor-smear.glsl"));
@@ -84,6 +87,29 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (target.result.os.tag == .linux) {
+        if (chromium) {
+            const pane = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+            pane.addCSourceFiles(.{
+                .root = b.path("src/blocks/web"),
+                .files = &.{ "pane.c", "input.c", "clipboard.c", "surface.c" },
+                .flags = &.{ "-std=gnu17", "-DWLR_USE_UNSTABLE" },
+            });
+            pane.linkSystemLibrary("wlroots-0.20", .{ .use_pkg_config = .force });
+            for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" }) |lib|
+                pane.linkSystemLibrary(lib, .{});
+            const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
+            const dir = "lib/renux/browser-v6/";
+            b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
+            inline for (.{
+                "tabs.py",                    "native.py",           "downloads.py",          "mirror.py",                "surface.py",
+                "extension/manifest.json",    "extension/worker.js", "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
+                "extension/devtools_page.js",
+            }) |name|
+                b.installFile("src/blocks/web/" ++ name, dir ++ name);
+            inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|
+                b.installFile("scripts/rex_blocks/web/" ++ name, dir ++ "web/" ++ name);
+        }
+
         const launcher = b.createModule(.{
             .root_source_file = b.path("src/single_launch.zig"),
             .target = target,
@@ -118,6 +144,11 @@ pub fn build(b: *std.Build) void {
     b.installFile("data/fonts/SymbolsNerdFont-LICENSE.txt", "share/renux/fonts/SymbolsNerdFont-LICENSE.txt");
     // The shaders that come with Renux, chosen by name in Settings.
     b.installDirectory(.{ .source_dir = b.path("data/shaders"), .install_dir = .prefix, .install_subdir = "share/renux/shaders", .include_extensions = &.{".glsl"} });
+    // The Rex plugin behind the graphical blocks, for a Rex config to name. By suffix, so that
+    // a checkout's node_modules stays out.
+    b.installDirectory(.{ .source_dir = b.path("scripts/rex_blocks"), .install_dir = .prefix, .install_subdir = "share/renux/rex_blocks", .include_extensions = &.{ ".py", "render.mjs", "SKILL.md" } });
+    inline for (.{ "package.json", "package-lock.json" }) |name|
+        b.installFile("scripts/rex_blocks/" ++ name, "share/renux/rex_blocks/" ++ name);
     // Fontconfig takes the bundled font on Linux.
     if (target.result.os.tag != .macos) mod.linkSystemLibrary("fontconfig", .{});
     // Draws PDF pages for the file peek.

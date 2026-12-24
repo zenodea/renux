@@ -33,7 +33,9 @@ pub fn candidate(text: []const u8) bool {
 }
 
 fn space(c: u21) bool {
-    return c == ' ' or c == '\t' or c == 0;
+    // A path is often written straight after Chinese or Japanese text, so a wide character
+    // ends a path unless quotes hold it together.
+    return c == ' ' or c == '\t' or c == 0 or c == links.spacer;
 }
 fn quote(c: u21) bool {
     return c == '\'' or c == '"' or c == '`';
@@ -87,6 +89,7 @@ pub fn at(a: std.mem.Allocator, rows: []const []const u21, wraps: []const bool, 
             var text: std.ArrayList(u8) = .empty;
             defer text.deinit(a);
             for (line[start..end]) |cp| {
+                if (cp == links.spacer) continue;
                 var buf: [4]u8 = undefined;
                 const len = std.unicode.utf8Encode(cp, &buf) catch return null;
                 try text.appendSlice(a, buf[0..len]);

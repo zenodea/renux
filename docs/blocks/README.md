@@ -73,16 +73,24 @@ A second test used `rex.plugin{ name = 'notes', command = { '/usr/bin/python3', 
 
 This is opt-in. Use only on a trusted Rex server: clients with block access can read unsaved text, paths, selections and diagnostics and can open files. This is a new block creator, not a way to add methods to existing shells. Plugin restart and server snapshot restoration of editor contents are **not** implemented. Save changes before restarting the plugin or server. Prefer a disposable session for evaluation.
 
-To try it, point the test server's `init.lua` at a stable, trusted checkout on the Rex host. Replace the absolute path below, keep all `scripts/rex_blocks/` modules together, and use a Python 3.11+ interpreter:
+To try it, point the test server's `init.lua` at `plugin.py` on the Rex host. Installing Renux puts it in `share/renux/rex_blocks/` under the install prefix, such as `~/.local/share/renux/rex_blocks/plugin.py`. On a host without Renux, use `scripts/rex_blocks/plugin.py` in a stable, trusted checkout. Replace the absolute path below, keep the plugin's files together, and use a Python 3.11+ interpreter:
 
 ```lua
 rex.plugin {
   name = 'renux',
-  command = { '/usr/bin/python3', '-B', '/absolute/path/to/renux/scripts/rex_blocks/plugin.py' },
+  command = { '/usr/bin/python3', '-B', '/home/you/.local/share/renux/rex_blocks/plugin.py' },
 }
 ```
 
-`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. The picker checks for the requested flavor. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while Markdown reports the missing plugin. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+On most Linux systems the interpreter is `/usr/bin/python3`. On macOS don't use `/usr/bin/python3`: it is Python 3.9, and the plugin stops with "Python 3.11 or newer required". Use Homebrew's `/opt/homebrew/bin/python3`, for example.
+
+The plugin offers a block only if it finds the block's programs on its `PATH`. For each block it leaves out, it writes the reason and that `PATH` to its standard error. A Rex server started by launchd usually has a short `PATH` without Homebrew. Set it in the declaration:
+
+```lua
+  command = { '/usr/bin/env', 'PATH=/opt/homebrew/bin:/usr/bin:/bin', 'python3', '-B', '/home/you/.local/share/renux/rex_blocks/plugin.py' },
+```
+
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while the picker leaves out Browser and Markdown. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
 
 The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
 
@@ -100,8 +108,22 @@ rex -S "$url" block call -b "$bid" highlight '{"line":42,"count":3}'
 
 `selection` is the active Visual selection. `open` accepts existing regular files up to 8 MiB under the editor's current directory. `read` returns unsaved lines, not a disk read. A timeout does not mean Neovim cancelled a command; check `state` before retrying.
 
+An error from the plugin has a `code` that stays the same and a `message` that can change. Match on the code:
+
+| Code | Meaning |
+|---|---|
+| `invalid_input` | The arguments are wrong, or don't fit the current state of the block |
+| `not_found` | The plugin has no block with this ID |
+| `file_unreadable` | The Markdown file is missing or can't be read |
+| `unavailable` | A program, page or permission is missing, the program exited, or the block closed during the call |
+| `timeout` | System, Lazygit or Yazi did not answer in time |
+| `internal` | Anything else |
+
+A call that Rex cancels gets no reply. A call that is still running when its block closes gets `unavailable`. Calls to one block run in order, except graphical Nvim updates, Markdown images and figures, and Browser actions, which don't wait for other calls.
+
 For `dev.renux.yazi.browser`, use `selected` for the visible selection and `cd`, `reveal` or `select` for navigation. For `dev.renux.lazygit.repository`, `status`, `staged` and `diff` use Git in the launch repository. `open_diff` uses Lazygit's private socket to request a **commit** diff for a specific line. No method stages, discards or commits changes.
 
+- [Browser: embedded Chromium tabs](browser.md)
 - [Graphical Neovim](nvim.md)
 - [Markdown](markdown.md)
 

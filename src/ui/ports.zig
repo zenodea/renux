@@ -15,13 +15,20 @@ const gpa = std.heap.c_allocator;
 var dialogs: std.ArrayList(*Ports) = .empty;
 
 pub fn serverGone(server: *Server) void {
-    for (dialogs.items) |p| if (p.server == server) {
+    // From the end, since a dialog may leave the list as soon as it is closed.
+    var i = dialogs.items.len;
+    while (i > 0) {
+        i -= 1;
+        const p = dialogs.items[i];
+        if (p.server != server) continue;
         p.server = null;
         _ = p.dialog.close();
-    };
+    }
 }
 
 pub fn show(parent: *gtk.Widget, server: *Server, sid: []const u8, bid: ?[]const u8) void {
+    // A dialog that isn't in the list would outlive its server.
+    dialogs.ensureUnusedCapacity(gpa, 1) catch return;
     const p = gpa.create(Ports) catch return;
     const session = gpa.dupe(u8, sid) catch {
         gpa.destroy(p);
@@ -67,7 +74,7 @@ pub fn show(parent: *gtk.Widget, server: *Server, sid: []const u8, bid: ?[]const
     parts.box.append(close.as(gtk.Widget));
     p.* = .{ .dialog = parts.dialog, .entry = parts.entry, .list = parts.list, .status = status, .forwards = forwards, .server = server, .sid = session, .bid = if (bid) |b| gpa.dupe(u8, b) catch null else null };
     _ = p.dialog.as(gobject.Object).ref();
-    dialogs.append(gpa, p) catch {};
+    dialogs.appendAssumeCapacity(p);
     const typed = gtk.ListBoxRow.new();
     const title = gtk.Label.new("Forward and Open");
     title.setXalign(0);
@@ -87,8 +94,8 @@ pub fn show(parent: *gtk.Widget, server: *Server, sid: []const u8, bid: ?[]const
     p.timer = glib.timeoutAdd(250, &Ports.tick, p);
     p.dialog.present(parent);
     _ = p.entry.as(gtk.Widget).grabFocus();
-    // Discovery needs API 15; the pane's existing connection stays at its own revision.
-    if (p.bid != null) p.ctl = control.Control.open(server.connectionUrl(), "Renux port discovery", @import("../rex/server.zig").version, null, 15, .{
+    // Only for as long as discovery takes; the pane's existing connection stays at its own revision.
+    if (p.bid != null) p.ctl = control.Control.open(server.connectionUrl(), "Renux port discovery", @import("../rex/server.zig").version, null, discovery_revision, .{
         .ctx = p,
         .on_welcome = Ports.welcome,
         .on_event = Ports.event,
@@ -96,6 +103,9 @@ pub fn show(parent: *gtk.Widget, server: *Server, sid: []const u8, bid: ?[]const
     }) catch null;
     if (p.bid != null and p.ctl == null) status.setText("Couldn't connect for port discovery; type a port above.");
 }
+
+/// The API revision that added the list of ports.
+const discovery_revision = 15;
 
 const Item = struct { row: *gtk.ListBoxRow, target: []u8, haystack: []u8 };
 const Close = struct { id: usize };
@@ -135,21 +145,32 @@ const Ports = struct {
         gpa.destroy(p);
     }
 
-    fn welcome(ctx: *anyopaque, ctl: *control.Control, _: control.Welcome) void {
+    fn welcome(ctx: *anyopaque, ctl: *control.Control, w: control.Welcome) void {
         const p: *Ports = @ptrCast(@alignCast(ctx));
+        if (w.api_revision < discovery_revision) return p.discovered("Port discovery needs Rex API 15; type a port above.");
         ctl.call("session.attach", .{ .session_id = p.sid }, control.Callback.of(Ports, p, attached));
     }
     fn event(_: *anyopaque, _: *control.Control, _: []const u8, _: ?json.Value) void {}
-    fn disconnected(ctx: *anyopaque, ctl: *control.Control, _: []const u8, _: u16) void {
+    fn disconnected(ctx: *anyopaque, _: *control.Control, _: []const u8, _: u16) void {
         const p: *Ports = @ptrCast(@alignCast(ctx));
-        p.ctl = null;
-        ctl.close();
-        if (!p.gone) p.status.setText("Port discovery needs Rex API 15; type a port above.");
+        // Only before the welcome: from then on a call is waiting, and its failure ends discovery.
+        // A server too old for this may just hang up, as one that can't be reached does.
+        p.discovered("Couldn't connect for port discovery, which needs Rex API 15; type a port above.");
     }
+
+    /// Discovery is over, one way or another: its connection closes and `text` says how it went.
+    fn discovered(p: *Ports, text: [:0]const u8) void {
+        if (p.ctl) |ctl| {
+            p.ctl = null;
+            ctl.close();
+        }
+        if (!p.gone) p.status.setText(text.ptr);
+    }
+
     fn attached(p: *Ports, result: control.Result) void {
         if (p.gone) return;
         switch (result) {
-            .err => return p.status.setText("Couldn't attach for port discovery; type a port above."),
+            .err => return p.discovered("Couldn't attach for port discovery; type a port above."),
             .ok => {},
         }
         p.refs += 1;
@@ -163,17 +184,14 @@ const Ports = struct {
             .ok => |v| v,
             .err => |err| {
                 std.log.warn("port discovery: {s}: {s}", .{ err.code, err.message });
-                p.status.setText("This Rex server couldn't list ports. You can still type a port above.");
-                return;
+                return p.discovered("This Rex server couldn't list ports. You can still type a port above.");
             },
         };
-        const status = json.str(payload, "status") orelse "partial";
-        const truncated = json.boolean(payload, "truncated") orelse false;
-        p.status.setText(if (truncated) "Port list truncated; type a missing port above." else if (std.mem.eql(u8, status, "unsupported")) "Port discovery isn't supported here; type a port above." else if (!std.mem.eql(u8, status, "ok")) "Some programs couldn't be inspected; this list may be incomplete." else if (json.array(payload, "ports").len == 0) "No listening TCP ports found. You can type a port above." else "Choose a listening port to forward and open in your browser.");
+        p.discovered(statusText(payload));
         for (json.array(payload, "ports")) |port| {
             if (!std.mem.eql(u8, json.str(port, "protocol") orelse "", "tcp")) continue;
             const n = json.int(port, "port") orelse continue;
-            if (n < 1 or n > 65535) continue;
+            if (n < 1 or n > 65535 or alsoOnIpv4(json.array(payload, "ports"), port)) continue;
             const address = json.str(port, "address") orelse continue;
             const host = if (std.mem.eql(u8, address, "0.0.0.0")) "127.0.0.1" else if (std.mem.eql(u8, address, "::")) "::1" else address;
             const ipv6 = std.mem.indexOfScalar(u8, host, ':') != null;
@@ -194,11 +212,10 @@ const Ports = struct {
         const detail = gpa.dupeSentinel(u8, program, 0) catch return;
         defer gpa.free(detail);
         const owned = gpa.dupe(u8, target) catch return;
-        const haystack = std.fmt.allocPrint(gpa, "{s} {s}", .{ target, program }) catch {
+        const haystack = filterdialog.searchText(gpa, &.{ target, program }) catch {
             gpa.free(owned);
             return;
         };
-        for (haystack) |*c| c.* = std.ascii.toLower(c.*);
         p.items.ensureUnusedCapacity(gpa, 1) catch {
             gpa.free(owned);
             gpa.free(haystack);
@@ -230,13 +247,8 @@ const Ports = struct {
             p.typed_label.setText(title.ptr);
             p.typed_label.setEllipsize(.end);
         }
-        var first: ?*gtk.ListBoxRow = if (valid) p.typed else null;
-        for (p.items.items) |it| {
-            const match = filterdialog.matchesWords(it.haystack, query);
-            it.row.as(gtk.Widget).setVisible(@intFromBool(match));
-            if (match and first == null) first = it.row;
-        }
-        p.list.selectRow(first);
+        filterdialog.filter(p.list, p.items.items, query);
+        if (valid) p.list.selectRow(p.typed);
     }
 
     fn changed(_: *gtk.SearchEntry, p: *Ports) callconv(.c) void {
@@ -332,3 +344,30 @@ const Ports = struct {
         };
     }
 };
+
+/// What to say about a list of ports: every reason it may not be all of them.
+fn statusText(payload: ?json.Value) [:0]const u8 {
+    const status = json.str(payload, "status") orelse "partial";
+    if (std.mem.eql(u8, status, "unsupported")) return "Port discovery isn't supported here; type a port above.";
+    const partial = !std.mem.eql(u8, status, "ok");
+    const truncated = json.boolean(payload, "truncated") orelse false;
+    if (truncated and partial) return "Port list truncated, and some programs couldn't be inspected; type a missing port above.";
+    if (truncated) return "Port list truncated; type a missing port above.";
+    if (partial) return "Some programs couldn't be inspected; this list may be incomplete.";
+    if (json.array(payload, "ports").len == 0) return "No listening TCP ports found. You can type a port above.";
+    return "Choose a listening port to forward and open in your browser.";
+}
+
+/// Whether `port` is the IPv6 side of a program that listens on the same port over IPv4 too. One
+/// row is enough for both.
+fn alsoOnIpv4(ports: []const json.Value, port: json.Value) bool {
+    const address = json.str(port, "address") orelse return false;
+    if (!std.mem.eql(u8, address, "::") and !std.mem.eql(u8, address, "::1")) return false;
+    const pid = json.int(port, "pid") orelse return false;
+    for (ports) |other| {
+        const at = json.str(other, "address") orelse continue;
+        if (!std.mem.eql(u8, at, "0.0.0.0") and !std.mem.eql(u8, at, "127.0.0.1")) continue;
+        if (json.int(other, "pid") == pid and json.int(other, "port") == json.int(port, "port")) return true;
+    }
+    return false;
+}
