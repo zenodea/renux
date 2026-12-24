@@ -85,7 +85,23 @@ static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) 
         return held;
     focus_in(ctl, in);
     if (!held) clipboard_key(gtk_event_controller_get_widget(ctl), in->seat, event);
-    send_key(in, gtk_event_controller_get_current_event_time(ctl), code, !held);
+    uint32_t time = gtk_event_controller_get_current_event_time(ctl);
+    // When GTK forwards a shortcut from the sidebar, Ctrl/Shift/Alt may have
+    // gone down before this seat had focus. Scope missing modifiers to this
+    // keystroke so an intercepted release cannot leave them held in Chromium.
+    GdkModifierType state = gdk_event_get_modifier_state(event);
+    uint32_t mods = wlr_keyboard_get_modifiers(&in->keyboard);
+    bool forwarded = !held && !gdk_key_event_is_modifier(event);
+    bool ctrl = forwarded && (state & GDK_CONTROL_MASK) && !(mods & WLR_MODIFIER_CTRL);
+    bool shift = forwarded && (state & GDK_SHIFT_MASK) && !(mods & WLR_MODIFIER_SHIFT);
+    bool alt = forwarded && (state & GDK_ALT_MASK) && !(mods & WLR_MODIFIER_ALT);
+    if (ctrl) send_key(in, time, KEY_LEFTCTRL, true);
+    if (shift) send_key(in, time, KEY_LEFTSHIFT, true);
+    if (alt) send_key(in, time, KEY_LEFTALT, true);
+    send_key(in, time, code, !held);
+    if (alt) send_key(in, time, KEY_LEFTALT, false);
+    if (shift) send_key(in, time, KEY_LEFTSHIFT, false);
+    if (ctrl) send_key(in, time, KEY_LEFTCTRL, false);
     return TRUE;
 }
 

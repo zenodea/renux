@@ -1,4 +1,4 @@
-//! Native GTK controls for a local Chromium surface. Other hosts stay in the terminal.
+//! Native browser controls. The Chromium surface and tabs live with the Rex block.
 const std = @import("std");
 const gtk = @import("gtk");
 const adw = @import("adw");
@@ -6,18 +6,16 @@ const gdk = @import("gdk");
 const gobject = @import("gobject");
 const keys = @import("../../terminal/keys.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
-const control = @import("../../rex/control.zig");
-const json = @import("../../util/json.zig");
 const Page = @import("page.zig").Page;
 const webLink = @import("../web_link.zig").valid;
 const gpa = std.heap.c_allocator;
-const start_hint = "Press Ctrl+L for an address or ?search. Enter opens it here. Ctrl+Shift+Enter opens desktop Chromium. Anyone attached to this block can join the inline page.";
+const start_hint = "Press Ctrl+L to enter a web address or type ? followed by a search.";
 
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
-    if (tv.server.ssh != null or !std.mem.startsWith(u8, tv.server.url, "unix://")) return;
+    if (!tv.server.supportsBrowser()) return;
     const info = tv.server.blockInfo(tv.block_id) orelse return;
     const session = if (info.web_view) |w| Page.fromWidget(w) else Page.create(tv.block_id) orelse {
-        tv.server.notifyMessage("Local browser unavailable. Use the Kitty browser in this terminal.");
+        tv.server.notifyMessage("Could not load the Chromium pane. Check the Renux installation and Python 3.");
         return;
     };
     if (info.web_view == null) {
@@ -57,42 +55,9 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     _ = gtk.Entry.signals.activate.connect(b.address, *Browser, &navigate, b, .{});
     b.find.as(gtk.Widget).setVisible(0);
     _ = gtk.Editable.signals.changed.connect(b.find, *Browser, &search, b, .{});
-    _ = gtk.Entry.signals.activate.connect(b.find, *Browser, &nextMatch, b, .{});
-    b.address.setIconFromIconName(.secondary, "adw-external-link-symbolic");
-    b.address.setIconTooltipText(.secondary, "Open in default browser · Ctrl+Shift+Enter for Chromium");
-    _ = gtk.Entry.signals.icon_release.connect(b.address, *Browser, &external, b, .{});
-    _ = gtk.Editable.signals.changed.connect(b.address, *Browser, &syncExternal, b, .{});
+    _ = gtk.Entry.signals.activate.connect(b.find, *Browser, &search, b, .{});
     b.find.setMaxLength(4096);
     box.append(bar.as(gtk.Widget));
-    b.decision = gtk.Box.new(.vertical, 6);
-    const prompt = b.decision.as(gtk.Widget);
-    prompt.addCssClass("card");
-    prompt.addCssClass("toolbar");
-    prompt.setValign(.start);
-    prompt.setMarginTop(12);
-    prompt.setMarginStart(12);
-    prompt.setMarginEnd(12);
-    b.summary = gtk.Label.new(null);
-    b.summary.setWrap(1);
-    b.summary.setWrapMode(.word_char);
-    b.summary.setXalign(0);
-    b.summary.as(gtk.Widget).setHexpand(1);
-    const details = gtk.ScrolledWindow.new();
-    details.setPolicy(.never, .automatic);
-    details.setMaxContentHeight(100);
-    details.setPropagateNaturalHeight(1);
-    details.setChild(b.summary.as(gtk.Widget));
-    b.decision.append(details.as(gtk.Widget));
-    const choices = gtk.Box.new(.horizontal, 6);
-    choices.as(gtk.Widget).setHalign(.end);
-    b.decision.append(choices.as(gtk.Widget));
-    const deny = gtk.Button.newWithLabel("Deny");
-    b.approve = gtk.Button.newWithLabel("Approve once");
-    for ([_]*gtk.Button{ deny, b.approve }) |btn| {
-        btn.as(gtk.Widget).setValign(.center);
-        _ = gtk.Button.signals.clicked.connect(btn, *Browser, &decide, b, .{});
-        choices.append(btn.as(gtk.Widget));
-    }
     b.transfer = gtk.Box.new(.horizontal, 4);
     b.transfer.as(gtk.Widget).addCssClass("toolbar");
     b.filename = gtk.Label.new(null);
@@ -121,13 +86,10 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     start.setTitle("Browser");
     start.setDescription(start_hint);
     b.start = start.as(gtk.Widget);
-    b.start.setCanTarget(0);
     b.start.addCssClass("background");
     page.addOverlay(b.start);
-    page.addOverlay(prompt);
     b.attachAgent();
     box.append(page.as(gtk.Widget));
-    b.root.setVisible(@intFromBool(session.active));
     body.addOverlay(b.root);
     const click = gtk.GestureClick.new();
     click.as(gtk.EventController).setPropagationPhase(.capture);
@@ -152,14 +114,8 @@ fn forward(_: *gtk.Button, b: *Browser) callconv(.c) void {
     b.page.send(.{ .op = "forward" });
 }
 fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
-    if (b.page.failed) return b.retry();
+    if (b.page.stopped) return b.retry();
     if (b.page.loading) b.page.send(.{ .op = "stop" }) else b.page.send(.{ .op = "reload" });
-}
-fn syncExternal(_: *gtk.Entry, b: *Browser) callconv(.c) void {
-    if (!b.retired) b.address.setIconSensitive(.secondary, @intFromBool(b.canOpenExternal()));
-}
-fn external(_: *gtk.Entry, pos: gtk.EntryIconPosition, b: *Browser) callconv(.c) void {
-    if (!b.retired and pos == .secondary and b.canOpenExternal()) b.openExternal();
 }
 fn addressPressed(click: *gtk.GestureClick, count: c_int, x: f64, y: f64, b: *Browser) callconv(.c) void {
     // Claim only the first click. Subsequent clicks position the caret or select a word.
@@ -237,44 +193,24 @@ fn selectAccess(btn: *gtk.Button, b: *Browser) callconv(.c) void {
     _ = b.agent.as(gtk.Widget).grabFocus();
     for (std.enums.values(Page.Access), b.options) |mode, option| {
         if (btn != option) continue;
-        if (mode == .private) return b.page.revoke();
-        // A pending grant might differ from the last acknowledged mode.
-        b.page.send(.{ .op = "agentAccess", .mode = @tagName(mode), .scope = "pane" });
+        b.page.send(.{ .op = "agentAccess", .mode = @tagName(mode), .tabId = b.page.active });
     }
 }
-fn decide(btn: *gtk.Button, b: *Browser) callconv(.c) void {
-    if (!b.visible() or b.page.access != .observe or b.page.decision_id.len == 0) return;
-    b.page.send(.{ .op = "agentDecision", .id = b.page.decision_id, .allow = btn == b.approve });
-}
 fn saveDownload(_: *gtk.Button, b: *Browser) callconv(.c) void {
-    b.page.send(.{ .op = "saveDownload", .guid = b.page.guid });
+    b.page.send(.{ .op = "save", .guid = b.page.guid });
 }
 fn discardDownload(_: *gtk.Button, b: *Browser) callconv(.c) void {
-    b.page.send(.{ .op = "cancelDownload", .guid = b.page.guid });
+    b.page.send(.{ .op = "discard", .guid = b.page.guid });
 }
-fn requestAddress(b: *Browser) void {
-    if (b.pending) return;
-    const c = b.term.server.control orelse return b.term.server.notifyMessage("Rex is disconnected");
-    b.pending = true;
-    c.call("block.method", .{ .session_id = b.term.session_id, .block_id = b.term.block_id, .method = "state", .args = struct {}{} }, control.Callback.of(Browser, b, received));
+fn search(_: *gtk.Entry, b: *Browser) callconv(.c) void {
+    if (!b.retired) b.findMatch(false);
 }
-fn received(b: *Browser, result: control.Result) void {
-    b.pending = false;
-    if (b.dead) return gpa.destroy(b);
-    if (!b.visible() or !b.term.active_pane) return;
-    const url = if (result == .ok) json.str(result.ok, "url") orelse "" else "";
-    if (!webLink(url)) return b.term.server.notifyMessage("No web address set in the Rex terminal");
-    var buf: [4097]u8 = undefined;
-    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{url}, 0) catch return;
+fn newTab(b: *Browser) void {
+    // Route typing to GTK immediately, even before Chromium acknowledges the tab.
     b.location();
-    b.address.as(gtk.Editable).setText(z.ptr);
-    b.address.as(gtk.Editable).selectRegion(0, -1);
-}
-fn search(entry: *gtk.Entry, b: *Browser) callconv(.c) void {
-    b.page.send(.{ .op = "find", .text = std.mem.span(entry.as(gtk.Editable).getText()) });
-}
-fn nextMatch(_: *gtk.Entry, b: *Browser) callconv(.c) void {
-    b.page.send(.{ .op = "find", .text = std.mem.span(b.find.as(gtk.Editable).getText()), .next = true });
+    b.address.as(gtk.Editable).setText("");
+    b.opening = true;
+    b.page.send(.{ .op = "newTab" });
 }
 
 pub const Browser = struct {
@@ -294,24 +230,39 @@ pub const Browser = struct {
     access: *gtk.Label = undefined,
     options: [modes.len]*gtk.Button = undefined,
     checks: [modes.len]*gtk.Widget = undefined,
-    decision: *gtk.Box = undefined,
-    summary: *gtk.Label = undefined,
-    approve: *gtk.Button = undefined,
     transfer: *gtk.Box = undefined,
     filename: *gtk.Label = undefined,
     save: *gtk.Button = undefined,
     canvas: *gtk.Overlay = undefined,
-    pending: bool = false,
-    dead: bool = false,
+    selected: ?i64 = null,
+    opening: bool = false,
     retired: bool = false,
 
     fn button(b: *Browser, bar: *gtk.Box, icon: [*:0]const u8, tip: [*:0]const u8, comptime callback: *const fn (*gtk.Button, *Browser) callconv(.c) void) *gtk.Button {
         const btn = gtk.Button.newFromIconName(icon);
         btn.as(gtk.Widget).setTooltipText(tip);
+        btn.as(gtk.Widget).as(gtk.Accessible).updateProperty(.label, tip, @as(c_int, -1));
         btn.as(gtk.Widget).setFocusOnClick(0);
         _ = gtk.Button.signals.clicked.connect(btn, *Browser, callback, b, .{});
         bar.append(btn.as(gtk.Widget));
         return btn;
+    }
+    fn syncActiveTab(b: *Browser) void {
+        if (b.selected == b.page.active) return;
+        if (b.selected != null) {
+            const refocus = b.hasFocus();
+            b.agent.setActive(0);
+            b.find.as(gtk.Widget).setVisible(0);
+            b.address.as(gtk.Widget).setVisible(1);
+            b.find.as(gtk.Editable).setText("");
+            if (!b.opening or !b.page.blank) b.address.as(gtk.Editable).setText(b.page.url.ptr);
+            if (refocus) _ = b.focusTarget().grabFocus();
+            b.opening = false;
+        }
+        b.selected = b.page.active;
+    }
+    fn cycle(b: *Browser, reverse: bool) void {
+        if (b.page.adjacent(reverse)) |id| b.page.send(.{ .op = "selectTab", .id = id });
     }
     fn attachAgent(b: *Browser) void {
         // Reveal inside the overlay so the tab and menu share a width,
@@ -389,20 +340,20 @@ pub const Browser = struct {
         b.canvas.setChild(null);
     }
     pub fn destroy(b: *Browser) void {
-        b.dead = true;
         b.retire();
         b.root.as(gobject.Object).unref();
-        if (!b.pending) gpa.destroy(b);
+        gpa.destroy(b);
     }
     pub fn visible(b: *Browser) bool {
         return !b.retired and b.root.getMapped() != 0;
     }
     pub fn title(b: *Browser) [*:0]const u8 {
-        return if (b.page.failed) "Browser closed" else if (b.page.inspector) "Chromium DevTools" else if (b.page.title.len != 0) b.page.title.ptr else "Browser";
+        if (b.page.stopped) return if (b.page.failed) "Browser unavailable" else "Browser closed";
+        return if (b.page.title.len != 0) b.page.title.ptr else "Browser";
     }
     fn syncAgent(b: *Browser) void {
-        const reason: ?[*:0]const u8 = if (b.page.failed) "Restart Chromium first" else if (!b.page.shareable) "Agent access unavailable in this view" else if (b.page.mirrored) "Leave the Kitty view first" else null;
-        const access: Page.Access = if (b.page.failed) .private else b.page.access;
+        const reason: ?[*:0]const u8 = if (b.page.stopped) "Restart Chromium first" else if (!b.page.available) "Agent access is active in another window" else null;
+        const access: Page.Access = if (b.page.stopped) .private else b.page.access;
         const mode = modes[@backingInt(access)];
         if (access == .private) b.access.as(gtk.Widget).removeCssClass("accent") else b.access.as(gtk.Widget).addCssClass("accent");
         b.access.setText(mode.name);
@@ -418,60 +369,65 @@ pub const Browser = struct {
             if (option == access and option != .private) row.addCssClass("accent") else row.removeCssClass("accent");
             check.setOpacity(if (option == access) 1 else 0);
         }
-        b.decision.as(gtk.Widget).setVisible(@intFromBool(access == .observe and b.page.decision_id.len != 0 and b.page.summary.len != 0));
-        b.summary.setText(b.page.summary.ptr);
     }
     pub fn sync(b: *Browser) void {
-        b.back.as(gtk.Widget).setSensitive(@intFromBool(b.page.back));
-        b.next.as(gtk.Widget).setSensitive(@intFromBool(b.page.forward));
-        const loading = b.page.loading;
-        const blank = b.page.failed or (b.page.blank and !b.page.inspector);
+        const running = !b.page.stopped;
+        const refocus = !running and b.hasFocus();
+        const blank = !running or b.page.blank;
+        const loading = running and b.page.loading;
+        b.back.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.back));
+        b.next.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.forward));
+        b.agent.as(gtk.Widget).setSensitive(@intFromBool(running));
+        b.syncActiveTab();
         b.syncAgent();
-        b.transfer.as(gtk.Widget).setVisible(@intFromBool(b.page.download.len != 0 and !b.page.failed));
+        b.transfer.as(gtk.Widget).setVisible(@intFromBool(b.page.download.len != 0 and running));
         if (b.page.download.len != 0) {
             var buf: [1024]u8 = undefined;
             const label = std.fmt.bufPrintSentinel(&buf, "{s} · {d} KiB", .{ b.page.download, @divTrunc(b.page.received_bytes, 1024) }, 0) catch b.page.download;
             b.filename.setText(label.ptr);
-            b.save.as(gtk.Widget).setSensitive(@intFromBool(b.page.ready and !b.page.mirrored));
+            b.save.as(gtk.Widget).setSensitive(@intFromBool(b.page.ready));
         }
-        if (b.page.failed) {
+        if (!running) {
             const start: *adw.StatusPage = @ptrCast(b.start);
-            start.setTitle("Chromium stopped");
-            start.setDescription("Press Ctrl+R to restart Chromium or Ctrl+Shift+U for the terminal. Check that Chromium is installed on this computer.");
+            start.setTitle(b.title());
+            start.setDescription(if (b.page.failed) "Check that Chromium is installed, then press Ctrl+R to retry." else "Press Ctrl+R to start a new session.");
+            b.find.as(gtk.Widget).setVisible(0);
+            b.address.as(gtk.Widget).setVisible(1);
             b.address.as(gtk.Widget).setSensitive(0);
+            b.agent.setActive(0);
         }
-        syncExternal(b.address, b);
-        if (b.page.mirrored) b.agent.as(gtk.Widget).addCssClass("accent") else b.agent.as(gtk.Widget).removeCssClass("accent");
         b.start.setVisible(@intFromBool(blank));
-        b.reload.as(gtk.Widget).setSensitive(@intFromBool(!blank or loading or b.page.failed));
+        b.reload.as(gtk.Widget).setSensitive(@intFromBool(!running or !blank or loading));
         b.reload.setIconName(if (loading) "process-stop-symbolic" else "view-refresh-symbolic");
-        b.reload.as(gtk.Widget).setTooltipText(if (loading) "Stop loading" else "Reload (Ctrl+R)");
-        if (!b.editing() and !std.mem.eql(u8, std.mem.span(b.address.as(gtk.Editable).getText()), b.page.url)) b.address.as(gtk.Editable).setText(b.page.url.ptr);
+        const hint: [*:0]const u8 = if (!running) "Reopen browser (Ctrl+R)" else if (loading) "Stop loading" else "Reload (Ctrl+R)";
+        b.reload.as(gtk.Widget).setTooltipText(hint);
+        b.reload.as(gtk.Widget).as(gtk.Accessible).updateProperty(.label, hint, @as(c_int, -1));
+        if (refocus) _ = b.reload.as(gtk.Widget).grabFocus();
+        const field = b.address.as(gtk.Editable);
+        const text = std.mem.span(field.getText());
+        if ((!b.editing() or (text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.page.url)) field.setText(b.page.url.ptr);
         b.term.updateTitle();
+    }
+    fn hasFocus(b: *Browser) bool {
+        if (!b.visible()) return false;
+        const root = b.root.getRoot() orelse return false;
+        const focus = root.getFocus() orelse return false;
+        return focus.isAncestor(b.root) != 0;
     }
     fn editing(b: *Browser) bool {
         const root = b.root.getRoot() orelse return false;
         const f = root.getFocus() orelse return false;
         return f.isAncestor(b.address.as(gtk.Widget)) != 0;
     }
-    pub fn toggle(b: *Browser) void {
-        const show = !b.page.active;
-        // The terminal process owns the PTY. Never inject a command into a
-        // page, shell or Lynx session to switch display modes.
-        b.page.switchView(show);
-        b.root.setVisible(@intFromBool(show));
-        if (show) {
-            _ = b.focusTarget().grabFocus();
-        } else {
-            if (!b.page.shareable) b.term.server.notifyMessage("This page isn't available to Kitty. The terminal may join a different Renux window.");
-            b.term.widget().queueDraw();
-            _ = b.term.widget().grabFocus();
-        }
-        b.term.updateTitle();
+    fn findFocused(b: *Browser) bool {
+        const root = b.root.getRoot() orelse return false;
+        const f = root.getFocus() orelse return false;
+        return f.isAncestor(b.find.as(gtk.Widget)) != 0;
     }
     pub fn focusTarget(b: *Browser) *gtk.Widget {
-        if (b.page.failed) return b.reload.as(gtk.Widget);
-        return if (b.page.blank and !b.page.inspector) b.address.as(gtk.Widget) else b.view;
+        if (b.page.stopped) return b.reload.as(gtk.Widget);
+        if (b.find.as(gtk.Widget).getVisible() != 0) return b.find.as(gtk.Widget);
+        return if (b.page.blank) b.address.as(gtk.Widget) else b.view;
     }
     fn retry(b: *Browser) void {
         const info = b.term.server.blockInfo(b.term.block_id) orelse return;
@@ -482,6 +438,7 @@ pub const Browser = struct {
         old.owner = null;
         info.web_view = fresh.root;
         b.page = fresh;
+        b.opening = false;
         fresh.owner = b;
         b.view = fresh.root.getFirstChild().?;
         b.canvas.setChild(fresh.root);
@@ -493,32 +450,6 @@ pub const Browser = struct {
         b.sync();
         b.location();
     }
-    fn canOpenExternal(b: *Browser) bool {
-        // The address field can contain uncommitted edits or a Rex suggestion.
-        return !b.page.blank and !b.page.failed and !b.page.loading and completeAddress(b.page.url) and
-            std.mem.eql(u8, std.mem.span(b.address.as(gtk.Editable).getText()), b.page.url);
-    }
-    // A desktop handoff is a local keyboard action, never a Rex method. Leave
-    // routing, profile selection and the process lifetime entirely to Chromium.
-    fn openChromium(b: *Browser) void {
-        var buf: [4097]u8 = undefined;
-        const url = if (b.editing())
-            address(&buf, std.mem.span(b.address.as(gtk.Editable).getText())) orelse return b.term.server.notifyMessage("Enter a web address or start a DuckDuckGo search with ?")
-        else if (b.canOpenExternal())
-            b.page.url
-        else
-            return b.term.server.notifyMessage("Enter an address with Ctrl+L first");
-        for ([_][:0]const u8{ "chromium", "chromium-browser" }) |program| {
-            if (@import("../../util/proc.zig").start(&.{ program, url })) return;
-        }
-        b.term.server.notifyMessage("Could not start the system Chromium browser");
-    }
-    fn openExternal(b: *Browser) void {
-        const url = b.page.url;
-        const launcher = gtk.UriLauncher.new(url.ptr);
-        defer launcher.unref();
-        launcher.launch(@ptrCast(@alignCast(b.root.getRoot())), null, null, null);
-    }
     pub fn openUrl(b: *Browser, input: []const u8) void {
         if (b.retired) return;
         var buf: [4097]u8 = undefined;
@@ -526,6 +457,9 @@ pub const Browser = struct {
         _ = b.view.grabFocus();
         b.page.send(.{ .op = "navigate", .url = url });
         b.address.as(gtk.Editable).setText(url.ptr);
+    }
+    fn findMatch(b: *Browser, backward_match: bool) void {
+        b.page.send(.{ .op = "find", .text = std.mem.span(b.find.as(gtk.Editable).getText()), .backward = backward_match });
     }
     pub fn findResult(b: *Browser, text: []const u8, matched: bool) void {
         if (!std.mem.eql(u8, text, std.mem.span(b.find.as(gtk.Editable).getText()))) return;
@@ -544,23 +478,24 @@ pub const Browser = struct {
             b.find.as(gtk.Editable).selectRegion(0, -1);
         } else {
             b.find.as(gtk.Editable).setText("");
-            _ = b.view.grabFocus();
+            _ = b.focusTarget().grabFocus();
         }
     }
     pub fn zoom(b: *Browser, step: f64) void {
-        b.page.zoom(if (step > 0) 1 else if (step < 0) -1 else 0);
+        if (!b.page.stopped) b.page.zoom(if (step > 0) 1 else if (step < 0) -1 else 0);
     }
     pub fn key(b: *Browser, keyval: c_uint, mods: u4) bool {
+        if (!b.visible()) return false;
         const k = gdk.keyvalToLower(keyval);
-        if (b.term.copy_mode != null) return false;
-        if (mods == keys.ctrl | keys.shift and k == 'u') {
-            b.toggle();
+        const ctrl_shift = keys.ctrl | keys.shift;
+        if (k == gdk.KEY_F11 or k == gdk.KEY_F12 or ((mods == keys.ctrl or mods == ctrl_shift) and k == 'n')) return true;
+        if (b.page.stopped) {
+            if (mods == keys.ctrl and k == 'r') b.retry() else return false;
             return true;
         }
-        if (!b.visible()) return false;
         // The asynchronous clipboard bridge can be cancelled after Chromium
         // deletes a selection. Don't send a destructive cut it cannot commit.
-        if (b.view.hasFocus() != 0 and ((mods == keys.ctrl and k == 'x') or
+        if (!b.editing() and !b.findFocused() and ((mods == keys.ctrl and k == 'x') or
             (mods == keys.shift and (k == gdk.KEY_Delete or k == gdk.KEY_KP_Delete))))
         {
             b.term.server.notifyMessage("Cut is unavailable here. Copy the text before deleting it.");
@@ -571,45 +506,46 @@ pub const Browser = struct {
             _ = b.agent.as(gtk.Widget).grabFocus();
             return true;
         }
-        if (mods == keys.ctrl | keys.shift and (k == gdk.KEY_Return or k == gdk.KEY_KP_Enter)) {
-            b.openChromium();
+        if ((mods == keys.ctrl or mods == ctrl_shift) and (k == gdk.KEY_Tab or k == gdk.KEY_ISO_Left_Tab)) {
+            b.cycle(mods == ctrl_shift or k == gdk.KEY_ISO_Left_Tab);
             return true;
         }
-        if (b.page.failed) {
-            if (mods == keys.ctrl and k == 'r') b.retry() else return false;
-            return true;
-        }
-        if (mods == 0 and k == gdk.KEY_F12) {
-            b.view.as(gobject.Object).setData("renux-inspector", if (b.page.inspector) null else @ptrFromInt(1));
-            b.page.send(.{ .op = "inspector" });
-            _ = b.view.grabFocus();
-            return true;
-        }
-        if (mods == keys.ctrl | keys.shift and k == 'l') {
-            requestAddress(b);
-            return true;
-        }
-        if (mods == keys.ctrl | keys.shift and k == '+') {
-            b.zoom(1);
-            return true;
-        }
-        if (mods == keys.ctrl) switch (k) {
-            'l' => b.location(),
+        if (mods == ctrl_shift) switch (k) {
+            '+' => b.zoom(1),
+            'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
+            'i', 'j', 'c', 't' => {},
+            else => return false,
+        } else if (mods == keys.ctrl) switch (k) {
+            't' => newTab(b),
+            'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
+            gdk.KEY_Page_Up, gdk.KEY_Page_Down => b.cycle(k == gdk.KEY_Page_Up),
+            '1'...'9' => {
+                const tabs = b.page.tabs.items;
+                const index = if (k == '9') tabs.len -| 1 else k - '1';
+                if (index < tabs.len) b.page.send(.{ .op = "selectTab", .id = tabs[index] });
+            },
+            'l', 'k' => b.location(),
             'r' => b.page.send(.{ .op = "reload" }),
             'f' => b.searching(true),
-            '0' => b.zoom(0),
-            '=', '+' => b.zoom(1),
-            '-' => b.zoom(-1),
+            '0', gdk.KEY_KP_0 => b.zoom(0),
+            '=', '+', gdk.KEY_KP_Add => b.zoom(1),
+            '-', gdk.KEY_KP_Subtract => b.zoom(-1),
             else => return false,
         } else if (mods == keys.alt and k == gdk.KEY_Left) {
             backward(b.back, b);
         } else if (mods == keys.alt and k == gdk.KEY_Right) {
             forward(b.next, b);
-        } else if (mods == keys.shift and k == gdk.KEY_Return and b.find.as(gtk.Widget).getVisible() != 0) {
-            b.page.send(.{ .op = "find", .text = std.mem.span(b.find.as(gtk.Editable).getText()), .next = true, .backward = true });
+        } else if (mods == keys.alt and k == 'd') {
+            b.location();
+        } else if (mods == 0 and k == gdk.KEY_F5) {
+            b.page.send(.{ .op = "reload" });
+        } else if (mods == keys.shift and (k == gdk.KEY_Return or k == gdk.KEY_KP_Enter) and b.find.as(gtk.Widget).getVisible() != 0) {
+            b.findMatch(true);
         } else if (mods == 0 and k == gdk.KEY_Escape and (b.editing() or b.find.as(gtk.Widget).getVisible() != 0)) {
             b.searching(false);
-            b.sync();
+            b.address.as(gtk.Editable).setText(b.page.url.ptr);
+        } else if (mods == 0 and k == gdk.KEY_Escape and b.page.loading) {
+            b.page.send(.{ .op = "stop" });
         } else return false;
         return true;
     }
@@ -617,11 +553,6 @@ pub const Browser = struct {
 
 fn completeAddress(url: []const u8) bool {
     return webLink(url) and !std.mem.endsWith(u8, url, "/…");
-}
-
-test "desktop handoff accepts complete public and local web addresses" {
-    for ([_][]const u8{ "https://en.wikipedia.org/wiki/Time#History", "http://localhost:8080/demo", "https://127.0.0.1", "http://[::1]:3000/" }) |url| try std.testing.expect(completeAddress(url));
-    for ([_][]const u8{ "", "file://localhost/path", "http://localhost@evil.test", "https://localhost/…", "http://localhost:", "https://[::1]:/path" }) |url| try std.testing.expect(!completeAddress(url));
 }
 
 fn address(buf: *[4097]u8, input: []const u8) ?[:0]const u8 {

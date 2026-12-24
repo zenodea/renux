@@ -25,7 +25,7 @@ pub const Session = struct {
 
 pub fn enter(v: *tv.TermView) bool {
     if (v.browser) |b| if (b.visible()) {
-        v.server.notifyMessage("Select text on the page and use Ctrl+C, or switch to the terminal view");
+        v.server.notifyMessage("Select text in Chromium and use Ctrl+C to copy");
         return true;
     };
     if (v.editor) |e| if (e.visible()) {

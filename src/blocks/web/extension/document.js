@@ -1,0 +1,154 @@
+// Called by the service worker, never registered as a content script.
+async function documentAction(tabId, method, args) {
+    const tab = await chrome.tabs.get(tabId);
+    if (!/^https?:\/\//.test(tab.url)) throw new Error('Expected an HTTP or HTTPS page');
+    const url = new URL(tab.url);
+    if (url.username || url.password) throw new Error('Unsupported page URL');
+    const [reply] = await chrome.scripting.executeScript({
+        target: {tabId, frameIds: [0]}, world: 'ISOLATED', injectImmediately: true,
+        func: runDocumentAction, args: [url.origin, method, args],
+    });
+    if (!reply?.result) throw new Error('Page unavailable');
+    if (reply.result.error) throw new Error(reply.result.error);
+    return reply.result;
+}
+
+// Chrome serializes this function without its surrounding scope.
+function runDocumentAction(origin, method, args) {
+    const fail = error => ({error});
+    const page = new URL(location.href);
+    if (window !== top || !['http:', 'https:'].includes(page.protocol) ||
+        page.origin !== origin || self.origin !== origin || page.username || page.password)
+        return fail('Page changed');
+
+    const validText = value => typeof value === 'string' && value.length <= 8192 && [...value].length <= 4096;
+    if (method === 'stop') {
+        window.stop();
+        return {ok: true};
+    }
+    if (method === 'find') {
+        if (!validText(args.text) || typeof args.backward !== 'boolean')
+            return fail('Invalid search');
+        if (!args.text) {
+            getSelection()?.removeAllRanges();
+            return {matched: false};
+        }
+        return {matched: window.find(args.text, false, args.backward, true, false, false, false)};
+    }
+    if (method === 'scroll') {
+        if (!Number.isInteger(args.dy) || !args.dy || Math.abs(args.dy) > 2000)
+            return fail('Invalid scroll distance');
+        window.scrollBy({top: args.dy, behavior: 'instant'});
+        return {y: scrollY};
+    }
+    if (!document.body) return fail('Page not ready');
+    if (method === 'viewport') {
+        const {scrollWidth, scrollHeight} = document.scrollingElement || document.body;
+        return {x: scrollX, y: scrollY, width: innerWidth, height: innerHeight, scrollWidth, scrollHeight};
+    }
+
+    function visible(el) {
+        return el?.getRootNode() === document && !el.isContentEditable &&
+            !el.closest('[hidden],[inert],[aria-hidden="true" i],iframe,object,embed,template,script,style,[contenteditable],[role="textbox"]') &&
+            el.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true}) &&
+            getComputedStyle(el).webkitTextSecurity === 'none';
+    }
+
+    // Walk text nodes even for selections: selection.toString() can include editor contents.
+    function text(root, limit, range = null) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let out = '', node;
+        for (let i = 0; i < 10000 && out.length < limit && (node = walker.nextNode()); i++) {
+            const parent = node.parentElement;
+            if ((range && !range.intersectsNode(node)) || !visible(parent) ||
+                parent.closest('input,textarea,select,option,output')) continue;
+            const start = range?.startContainer === node ? range.startOffset : 0;
+            const end = range?.endContainer === node ? range.endOffset : node.length;
+            out += ' ' + node.substringData(start, Math.min(end - start, limit - out.length));
+        }
+        return out.replace(/\s+/g, ' ').trim().slice(0, limit);
+    }
+    if (method === 'read') return {text: text(document.body, 6500)};
+    if (method === 'selection') {
+        const selection = getSelection();
+        if (!selection?.rangeCount || selection.isCollapsed ||
+            document.activeElement?.closest('input,textarea,select,[contenteditable],[role="textbox"]'))
+            return {text: ''};
+        return {text: text(document.body, 6500, selection.getRangeAt(0))};
+    }
+
+    const sensitive = /pass|pwd|secret|token|credential|user\b|user.?name|login|sign.?in|auth|otp|one.?time|verification|pin\b|credit|card|cvv|cvc|api.?key|e.?mail|security.?code|ssn/i;
+    function describe(el) {
+        if (!(el instanceof HTMLElement) || !visible(el) ||
+            el.matches(':disabled,[aria-disabled="true" i],[download],[formaction],[commandfor]') ||
+            el.parentElement?.closest('a,button,select')) return;
+        const control = el.closest('label')?.control;
+        if (control && control !== el) return;
+        let role, href;
+        if (el.matches('a[href]')) {
+            if (!URL.canParse(el.href)) return;
+            const url = new URL(el.href);
+            if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return;
+            role = 'link';
+            href = (url.origin + url.pathname).slice(0, 240);
+        } else if (el.matches('button')) {
+            if (el.type === 'reset' || (el.type === 'submit' && el.form)) return;
+            role = 'button';
+        } else {
+            if (el.autocomplete && !['on', 'off'].includes(el.autocomplete)) return;
+            if (el.matches('select')) role = 'combobox';
+            else if (el.type === 'checkbox') role = 'checkbox';
+            else if (['text', 'search', 'textarea'].includes(el.type)) role = 'textbox';
+            else return;
+        }
+        const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/, 9).filter(Boolean);
+        if (ids.length > 8 || el.labels?.length > 8) return;
+        const labels = [...ids.map(id => document.getElementById(id)), ...(el.labels || [])]
+            .filter(visible).map(label => text(label, 160)).join(' ');
+        const content = text(el, 160);
+        const name = (el.ariaLabel || labels || content || el.placeholder || el.title || '').slice(0, 160);
+        if (sensitive.test([el.id, el.name, el.placeholder, el.title, el.ariaLabel, ...ids, labels, content, href].join(' '))) return;
+        return {role, name, ...(href ? {href} : {})};
+    }
+
+    // Keep node identities in this document's isolated world. A new listing
+    // replaces all targets. No DOM markers, event listeners or observers are installed.
+    const slot = Symbol.for('renux.targets');
+    const entry = window.navigation?.currentEntry?.id;
+    if (['snapshot', 'links', 'forms'].includes(method)) {
+        const elements = [], nodes = new Map();
+        globalThis[slot] = {nodes, entry, url: location.href};
+        let budget = 40000, scanned = 0;
+        for (const el of document.querySelectorAll('a[href],button,input,textarea,select')) {
+            if (++scanned > 1000 || elements.length === 100) break;
+            const info = describe(el);
+            if (!info || (method === 'links' && info.role !== 'link') ||
+                (method === 'forms' && ['link', 'button'].includes(info.role))) continue;
+            const target = Array.from(crypto.getRandomValues(new Uint32Array(4)),
+                n => n.toString(16).padStart(8, '0')).join('');
+            const row = {target, ...info};
+            // Allow even a downstream JSON encoder escaping every non-ASCII code unit.
+            budget -= JSON.stringify(row).replace(/[^\x00-\x7f]/g, 'xxxxxx').length + 16;
+            if (budget < 0) break;
+            elements.push(row);
+            nodes.set(target, {el, info, href: el.href, type: el.type, id: el.id, name: el.name, form: el.form});
+        }
+        return {elements};
+    }
+    if (!['click', 'focus', 'fill'].includes(method)) return fail('Unsupported document action');
+    const state = globalThis[slot];
+    const item = state?.nodes.get(args.target), el = item?.el;
+    if (!el || state.entry !== entry || state.url !== location.href || el.href !== item.href ||
+        el.type !== item.type || el.id !== item.id || el.name !== item.name || el.form !== item.form ||
+        JSON.stringify(describe(el)) !== JSON.stringify(item.info))
+        return fail('Stale target; request a new snapshot');
+    if (method === 'click') el.click();
+    else if (method === 'focus') el.focus();
+    else {
+        if (item.info.role !== 'textbox' || el.readOnly || !validText(args.text))
+            return fail('Cannot fill this target');
+        el.value = args.text;
+        el.dispatchEvent(new Event('input', {bubbles: true}));
+    }
+    return {ok: true};
+}

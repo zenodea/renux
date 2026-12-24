@@ -102,7 +102,7 @@ rex -S "$url" block call -b "$bid" highlight '{"line":42,"count":3}'
 
 For `dev.renux.yazi.browser`, use `selected` for the visible selection and `cd`, `reveal` or `select` for navigation. For `dev.renux.lazygit.repository`, `status`, `staged` and `diff` use Git in the launch repository. `open_diff` uses Lazygit's private socket to request a **commit** diff for a specific line. No method stages, discards or commits changes.
 
-- [Browser and URL handoff](browser.md)
+- [Browser: embedded Chromium tabs](browser.md)
 - [Graphical Neovim](nvim.md)
 - [Markdown](markdown.md)
 

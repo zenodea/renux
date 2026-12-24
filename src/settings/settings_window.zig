@@ -618,7 +618,7 @@ fn blocksPage(ctx: *Ctx) *gtk.Widget {
     switchRow(ctx, blocks, "Viewer", &st.picker_viewer, null);
     switchRow(ctx, blocks, "Markdown", &st.picker_markdown, null);
     switchRow(ctx, blocks, "System", &st.picker_system, null);
-    switchRow(ctx, blocks, "Browser", &st.picker_web, null);
+    if (@import("build_options").chromium) switchRow(ctx, blocks, "Browser", &st.picker_web, null);
     return p.as(gtk.Widget);
 }
 

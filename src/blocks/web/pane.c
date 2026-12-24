@@ -20,9 +20,8 @@
 struct pane {
     struct wl_display *display;
     struct wlr_renderer *renderer;
-    struct wlr_xdg_toplevel *top, *page;
+    struct wlr_xdg_toplevel *top;
     struct wlr_xdg_decoration_manager_v1 *decorations;
-    struct wl_listener page_destroy;
     struct wlr_surface *target;
     struct wl_listener created, commit, destroy, maximize, fullscreen;
     unsigned layers;
@@ -198,23 +197,18 @@ static void detach_top(struct pane *p) {
     p->layers = 0;
     gtk_picture_set_paintable(GTK_PICTURE(p->pic), NULL);
 }
-static void show_top(struct pane *p, struct wlr_xdg_toplevel *top);
-static void page_gone(struct wl_listener *l, void *data) {
-    struct pane *p = wl_container_of(l, p, page_destroy);
-    wl_list_remove(&p->page_destroy.link);
-    p->page = NULL;
-}
 static void gone(struct wl_listener *l, void *data) {
     struct pane *p = wl_container_of(l, p, destroy);
     detach_top(p);
-    if (p->page) {
-        struct wlr_xdg_toplevel *page = p->page;
-        page_gone(&p->page_destroy, NULL);
-        show_top(p, page);
-    }
 }
-static void show_top(struct pane *p, struct wlr_xdg_toplevel *top) {
-    p->top = top;
+static void on_top(struct wl_listener *l, void *data) {
+    struct pane *p = wl_container_of(l, p, created);
+    // One Chromium window per pane. Tabs and menus live inside that window.
+    if (p->top) {
+        wlr_xdg_toplevel_send_close(data);
+        return;
+    }
+    p->top = data;
     p->commit.notify = on_commit;
     p->destroy.notify = gone;
     p->maximize.notify = request_maximize;
@@ -223,29 +217,6 @@ static void show_top(struct pane *p, struct wlr_xdg_toplevel *top) {
     wl_signal_add(&p->top->events.request_fullscreen, &p->fullscreen);
     wl_signal_add(&p->top->base->surface->events.commit, &p->commit);
     wl_signal_add(&p->top->events.destroy, &p->destroy);
-    if (top->base->surface->mapped) {
-        p->width = 0;
-        configure(p);
-        p->target = top->base->surface;
-        sync_input(p->pic);
-    }
-}
-static void on_top(struct wl_listener *l, void *data) {
-    struct pane *p = wl_container_of(l, p, created);
-    if (p->top) {
-        if (p->page || !p->target ||
-            GPOINTER_TO_INT(g_object_get_data(G_OBJECT(p->pic), "renux-inspector")) != 1) {
-            wlr_xdg_toplevel_send_close(data);
-            return;
-        }
-        g_object_set_data(G_OBJECT(p->pic), "renux-inspector", NULL);
-        p->page = p->top;
-        p->page_destroy.notify = page_gone;
-        wl_signal_add(&p->page->events.destroy, &p->page_destroy);
-        wlr_xdg_toplevel_set_activated(p->page, false);
-        detach_top(p);
-    }
-    show_top(p, data);
 }
 static void finish_frame(struct wlr_surface *surface, int x, int y, void *data) {
     wlr_surface_send_frame_done(surface, data);
@@ -277,16 +248,11 @@ static gboolean dispatch(int fd, GIOCondition cond, gpointer data) {
     wl_display_flush_clients(p->display);
     return G_SOURCE_CONTINUE;
 }
-// GTK frame clocks stop when a card is hidden. An attached terminal can still
-// be looking at the page, and Chromium needs frame callbacks to make progress.
+// Chromium still needs occasional frame callbacks when the GTK card is hidden.
 static gboolean hidden_frame(gpointer data) {
     struct pane *p = data;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if (p->page && p->page->base->surface->mapped) {
-        wlr_xdg_surface_for_each_surface(p->page->base, finish_frame, &now);
-        wl_display_flush_clients(p->display);
-    }
     if (!gtk_widget_get_mapped(p->pic) && p->target) {
         configure_popups(p, p->top->base);
         wlr_xdg_surface_for_each_surface(p->top->base, finish_frame, &now);
@@ -322,7 +288,7 @@ static void close_pane(gpointer data) {
     g_free(p);
 }
 
-GtkWidget *renux_chromium_pane_v1(const char *script, const char *block, GSubprocess **child) {
+GtkWidget *renux_chromium_pane_v3(const char *script, const char *block, GSubprocess **child) {
     struct pane *p = g_new0(struct pane, 1);
     p->pic = g_object_ref_sink(gtk_picture_new());
     p->display = wl_display_create();
@@ -365,9 +331,8 @@ GtkWidget *renux_chromium_pane_v1(const char *script, const char *block, GSubpro
     }
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    g_subprocess_launcher_setenv(launcher, "RENUX_BROWSER_BLOCK", block, TRUE);
     g_subprocess_launcher_set_cwd(launcher, p->dir);
-    p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, NULL);
+    p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, block, NULL);
     g_object_unref(launcher);
     g_free(socket);
     if (!p->child)

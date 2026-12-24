@@ -97,13 +97,12 @@ pub fn build(b: *std.Build) void {
             for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1" }) |lib|
                 pane.linkSystemLibrary(lib, .{});
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
-            const dir = "lib/renux/chromium-pane/";
+            const dir = "lib/renux/browser-ui/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
-            b.installFile("src/blocks/web/child.py", dir ++ "child.py");
-            b.installFile("src/blocks/web/mirror.py", dir ++ "mirror.py");
-            b.installFile("src/blocks/web/downloads.py", dir ++ "downloads.py");
-            for ([_][]const u8{ "__init__.py", "runtime.py", "actions.py", "dom.py", "diagnostics.py" }) |name|
-                b.installFile(b.fmt("scripts/rex_blocks/web/{s}", .{name}), b.fmt("{s}web/{s}", .{ dir, name }));
+            inline for (.{ "tabs.py", "native.py", "downloads.py", "extension/manifest.json", "extension/worker.js", "extension/document.js" }) |name|
+                b.installFile("src/blocks/web/" ++ name, dir ++ name);
+            inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|
+                b.installFile("scripts/rex_blocks/web/" ++ name, dir ++ "web/" ++ name);
         }
 
         const launcher = b.createModule(.{

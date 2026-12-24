@@ -13,12 +13,13 @@ import sys
 import tempfile
 import termios
 
+import browser
 import lazygit
 import system
 import yazi
 from markdown import assets, document, threads
 from nvim import editor
-from web import actions, browser
+from web import actions
 
 APPS = {
     'dev.renux.nvim': (editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',)),
@@ -26,7 +27,7 @@ APPS = {
     'dev.renux.lazygit': (lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
     'dev.renux.markdown': (document, 'document', 'Markdown', 'Preview a live file or Markdown text.', ()),
     'dev.renux.system': (system, 'monitor', 'System', 'Monitor this host with Overtop, btop or top.', ()),
-    'dev.renux.web': (browser, 'browser', 'Browser', 'Browse in Chromium or work with an approved web page.', ()),
+    'dev.renux.web': (browser, 'browser', 'Browser', 'Open an embedded Chromium window in local Renux.', ()),
 }
 
 
@@ -42,9 +43,7 @@ def creators():
     for name, (module, flavor, title, description, programs) in APPS.items():
         if not all(shutil.which(program) for program in programs) or (module is system and not system.available()):
             continue
-        methods = module.METHODS
-        if module is browser:
-            methods = methods | actions.METHODS
+        methods = actions.METHODS if module is browser else module.METHODS
         if module is document:
             methods = dict(methods, **threads.METHODS, asset=document._method(
                 'Render math, Mermaid, or a project image; read in bounded base64 chunks.',
@@ -82,7 +81,7 @@ async def ready(fd, writing=False):
         remove(fd)
 
 
-async def input_frames(reader, fd):
+async def input_frames(reader, fd, read_only=False):
     # Rex -> plugin: type byte, big-endian payload length, then input or four dimensions.
     try:
         while True:
@@ -91,6 +90,8 @@ async def input_frames(reader, fd):
                 raise ValueError('Terminal input frame too large')
             payload = await reader.readexactly(length)
             if kind == 1:
+                if read_only:
+                    continue
                 data = memoryview(payload)
                 while data:
                     try:
@@ -122,8 +123,6 @@ class Block:
         self.tmp = tempfile.TemporaryDirectory(prefix='rex-block-', dir='/tmp')
         try:
             self.app = module.Integration(self.tmp.name, self.cwd)
-            if module is browser:
-                self.app.block_id = self.bid
             if module is document:
                 self.app.configure(options)
                 self.threads = threads.Threads(self.tmp.name, self.app.cwd)
@@ -179,11 +178,11 @@ class Block:
                 continue
 
     async def call(self, msg, blocks):
+        if isinstance(self.app, browser.Integration):
+            # Never start a browser or queue actions across a change of tab or access.
+            return await actions.request(self.bid, msg['method'], msg.get('args', {}))
         async with self.calls:
             method = msg['method']
-            if isinstance(self.app, browser.Integration) and method not in browser.METHODS:
-                # Live actions must never launch a terminal or create a page.
-                return await self.app.call(method, msg.get('args', {}))
             self.start({})
             if self.proc.poll() is not None:
                 raise RuntimeError('Application exited')
@@ -220,7 +219,7 @@ class Block:
         # Rex keeps a single stream across client reconnects. An agent can start
         # the app before its first client: drain the PTY while waiting for it.
         # Don't discard the start of a Kitty transfer before Rex attaches.
-        images = isinstance(self.app, (editor.Integration, browser.Integration))
+        images = isinstance(self.app, editor.Integration)
         while True:
             if images and len(self.pending) >= 1024 * 1024:
                 await self.attached.wait()
@@ -259,7 +258,7 @@ class Block:
         writer.write(self.pending)
         self.count = len(self.pending)
         self.pending.clear()
-        task = asyncio.create_task(input_frames(reader, self.master))
+        task = asyncio.create_task(input_frames(reader, self.master, isinstance(self.app, browser.Integration)))
         self.stream = msg['stream_id'], writer, task, send
         self.attached.set()
         if self.output.done():

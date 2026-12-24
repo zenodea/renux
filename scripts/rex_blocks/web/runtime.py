@@ -7,10 +7,17 @@ from pathlib import Path
 import re
 import socket
 import stat
+import struct
+
+
+def same_user(writer):
+    sock = writer.get_extra_info('socket')
+    _, uid, _ = struct.unpack('iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return uid == os.getuid()
 
 
 def endpoint(block, suffix):
-    if not re.fullmatch(r'block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', block):
+    if not isinstance(block, str) or not re.fullmatch(r'block:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', block):
         return
     root = Path(os.getenv('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
     if not root.is_absolute():

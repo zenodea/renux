@@ -43,10 +43,11 @@ const Choices = struct {
 
     fn current() Choices {
         const s = &settings.current;
+        const web = s.picker_web and @import("build_options").chromium;
         return filtered(.{
             s.picker_terminal, s.picker_yazi,   s.picker_nvim,     s.picker_lazygit,
             s.picker_browser,  s.picker_viewer, s.picker_markdown, s.picker_system,
-            s.picker_web,
+            web,
         });
     }
 };

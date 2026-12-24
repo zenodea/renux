@@ -1750,6 +1750,10 @@ pub const Server = struct {
     pub const markdown_flavor = "dev.renux.markdown.document";
     pub const web_flavor = "dev.renux.web.browser";
 
+    pub fn supportsBrowser(s: *const Server) bool {
+        return @import("build_options").chromium and s.ssh == null and std.mem.startsWith(u8, s.url, "unix://");
+    }
+
     const plugins = [_]struct { kind: SplitBlock, flavor: []const u8 }{
         .{ .kind = .nvim, .flavor = nvim_flavor },
         .{ .kind = .yazi, .flavor = "dev.renux.yazi.browser" },
@@ -2055,6 +2059,10 @@ pub const Server = struct {
         if (failure) |f| {
             defer p.fail();
             return s.showMessage(f.message);
+        }
+        if (p.kind() == .web and !s.supportsBrowser()) {
+            defer p.fail();
+            return s.showMessage("Browser needs a local Rex connection and a Renux build with Chromium support");
         }
         // Discover optional creators on the target server. Ordinary splits skip this call.
         if (pluginFlavor(p.kind()) != null) {
