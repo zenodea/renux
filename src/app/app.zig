@@ -5073,28 +5073,41 @@ pub const App = struct {
         a.closePaneOn(t[0], t[1], t[2]);
     }
 
-    fn unfinishedBrowser(s: *Server, id: []const u8) bool {
-        const info = s.blockInfo(id) orelse return false;
-        return BrowserPage.fromWidget(info.web_view orelse return false).unfinished();
-    }
-
     fn closePaneOn(a: *App, s: *Server, sid: []const u8, id: []const u8) void {
-        if (unfinishedBrowser(s, id)) return a.confirmBrowserClose(s, sid, "", id);
-        s.closeBlock(sid, id);
+        if (id.len == 0) return;
+        const v = s.sessionView(sid) orelse return;
+        const w = v.windowOf(id) orelse return;
+        a.requestClose(s, sid, w, id);
     }
 
     pub fn closeTabOn(a: *App, s: *Server, sid: []const u8, wid: []const u8) void {
-        if (s.sessionView(sid)) |v| if (v.window(wid)) |w| {
-            for (w.layers) |layer| for (layer.blocks) |block| {
-                if (unfinishedBrowser(s, block.id)) return a.confirmBrowserClose(s, sid, wid, "");
-            };
-        };
-        s.closeWindow(sid, wid);
+        const v = s.sessionView(sid) orelse return;
+        a.requestClose(s, sid, v.window(wid) orelse return, "");
     }
 
-    fn confirmBrowserClose(a: *App, s: *Server, sid: []const u8, wid: []const u8, bid: []const u8) void {
-        const ctx = a.renameCtxOn(a.hostOf(s) orelse return, sid, wid, bid) orelse return;
-        const dialog = discardDialog(if (bid.len != 0) "Close this browser pane?" else "Close this workspace tab and all its panes?");
+    fn requestClose(a: *App, s: *Server, sid: []const u8, w: *const view.Window, bid: []const u8) void {
+        // Local views can't rule out hidden edits in Neovim or work in another browser client.
+        var browser = false;
+        var nvim = false;
+        for (w.layers) |layer| for (layer.blocks) |block| {
+            if (bid.len != 0 and !std.mem.eql(u8, block.id, bid)) continue;
+            browser = browser or std.mem.eql(u8, block.flavor, Server.web_flavor);
+            nvim = nvim or std.mem.eql(u8, block.flavor, Server.nvim_flavor);
+        };
+        if (!browser and !nvim) {
+            if (bid.len != 0) s.closeBlock(sid, bid) else s.closeWindow(sid, w.id);
+            return;
+        }
+        const ctx = a.renameCtxOn(a.hostOf(s) orelse return, sid, w.id, bid) orelse return;
+        const dialog = discardDialog(if (bid.len == 0)
+            "Close this workspace tab and all its panes?"
+        else if (nvim) "Close this Neovim pane?" else "Close this browser pane?");
+        dialog.setBody(if (browser and nvim)
+            "This closes the tab for all clients. Unsaved Neovim changes, browser edits and downloads may be lost."
+        else if (nvim)
+            "This ends Neovim for all clients. Unsaved changes, including those in hidden buffers, may be lost."
+        else
+            "This closes the browser for all clients. Edits and downloads may be lost.");
         const Done = struct {
             fn run(_: *adw.AlertDialog, response: [*:0]const u8, c: *RenameCtx) callconv(.c) void {
                 defer c.free();

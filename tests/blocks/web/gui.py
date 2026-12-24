@@ -262,7 +262,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
         'rex.bind("ctrl+b>z", "pane.zoom")\n'
         'rex.bind("ctrl+k", "pane.zoom")\n'
-        'rex.bind("ctrl+b>p", "pane.close")\n')
+        'rex.bind("ctrl+b>p", "pane.close")\n'
+        'rex.bind("ctrl+b>w", "session.close_window")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text('[renux]\nwelcomed=true\n')
     Path('.config/mimeapps.list').write_text('[Default Applications]\nx-scheme-handler/http=fixture.desktop;\n')
@@ -493,6 +494,14 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
                 wait('live second client repaint', lambda: color('275bab'))
                 rex('block', 'send', '-b', block, 'g')
                 wait('second client restore', lambda: color('178167'))
+                # This client has no native Browser page to inspect. Closing
+                # either Rex target would also destroy the owner's session.
+                for shortcut in ('p', 'w'):
+                    key('Control_L', 'b')
+                    key(shortcut)
+                    wait('shared close warning', lambda: not color('178167'))
+                    key('Escape')
+                    wait('shared close cancelled', lambda: color('178167'))
                 assert helper() == pid and requests.count('/visual') == 1
             finally:
                 viewer.terminate()

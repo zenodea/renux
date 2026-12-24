@@ -60,7 +60,9 @@ with tempfile.TemporaryDirectory() as tmp:
     url = 'unix://' + tmp + '/server.sock'
     Path('init.lua').write_text('rex.plugin{ name="renux", command={' + ','.join(
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
-        'rex.bind("ctrl+shift+p", "client.palette.toggle")\n')
+        'rex.bind("ctrl+shift+p", "client.palette.toggle")\n'
+        'rex.bind("ctrl+shift+e", "pane.close")\n'
+        'rex.bind("ctrl+shift+w", "session.close_window")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text(
         '[renux]\npadding-x=10\npadding-y=1\ncursor-style=bar\ncursor-width=4\ncursor-blink=false\ncopy-on-select=false\n')
@@ -248,6 +250,18 @@ end})
             key('Escape')
             key('u')
             wait('undo local paste', lambda: query('getline(1)') == 'hifirst')
+
+            # A clean active buffer must not hide unsaved work from either close action.
+            Path('clean.md').write_text('click here\n' * 100)
+            query("execute('edit clean.md')")
+            assert query("[&modified, getbufvar('#', '&modified')]") == [0, 1]
+            for shortcut, target in (('e', 'pane'), ('w', 'workspace tab')):
+                key('Control_L', 'Shift_L', shortcut)
+                wait(target + ' close warning', lambda: query('g:focus') == 'FocusLost' and not painted('916342ff'))
+                key('Escape')
+                wait('cancel ' + target + ' close', lambda: query('g:focus') == 'FocusGained' and painted('916342ff'))
+            query("execute('buffer #')")
+            assert query("[&modified, getline(1)]") == [1, 'hifirst']
             query("execute('set mouse=a')")
 
             # A single lost channel shouldn't expose and resize the fallback TUI.
