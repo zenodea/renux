@@ -2,19 +2,11 @@
 import asyncio
 import json
 import os
-import re
 import shutil
-import signal
 import sys
 
-
-def _method(description, required=(), **properties):
-    return {
-        "description": description,
-        "input_schema": {"type": "object", "properties": properties,
-                         "required": list(required), "additionalProperties": False},
-        "output_schema": {"type": "object"},
-    }
+import common
+from common import method as _method
 
 
 _LIMIT = {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}
@@ -38,8 +30,10 @@ def _program():
     return shutil.which('btop') or shutil.which('top')
 
 
-def available() -> bool:
-    return bool(_program())
+def missing():
+    """Say what this host lacks, or return None."""
+    if not _program():
+        return 'overtop, btop or top not found' if sys.platform == 'linux' else 'overtop not found'
 
 
 def _name(text):
@@ -90,32 +84,20 @@ def _linux(method, pid, limit):
 
 
 async def _query(program, *args):
-    proc = await asyncio.create_subprocess_exec(
-        program, '--json', *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
-    try:
-        await proc.stdout.readexactly(512 * 1024 + 1)
+    raw, truncated = await common.run((program, '--json', *args), 512 * 1024,
+                                      'Overtop query failed or sample unavailable')
+    if truncated:
         raise RuntimeError('Overtop response too large')
-    except asyncio.IncompleteReadError as end:
-        if await proc.wait():
-            raise RuntimeError('Overtop query failed or sample unavailable') from None
-        reply = json.loads(end.partial)
-        # Older Overtop v1 builds omit the truncation marker. Ask for one
-        # extra row on list queries so a full page still reports it correctly.
-        if isinstance(reply, dict):
-            reply.setdefault('truncated', False)
-        if (not isinstance(reply, dict) or reply.get('schema_version') != 1 or reply.get('ok') is not True
-                or reply.get('command') != args[0] or not isinstance(reply.get('truncated'), bool)
-                or not isinstance(reply.get('data'), list if args[0] == 'processes' or '--since' in args else dict)):
-            raise RuntimeError('Unexpected Overtop response')
-        return reply
-    finally:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await proc.communicate()
+    reply = json.loads(raw)
+    # Older Overtop v1 builds omit the truncation marker. Ask for one
+    # extra row on list queries so a full page still reports it correctly.
+    if isinstance(reply, dict):
+        reply.setdefault('truncated', False)
+    if (not isinstance(reply, dict) or reply.get('schema_version') != 1 or reply.get('ok') is not True
+            or reply.get('command') != args[0] or not isinstance(reply.get('truncated'), bool)
+            or not isinstance(reply.get('data'), list if args[0] == 'processes' or '--since' in args else dict)):
+        raise RuntimeError('Unexpected Overtop response')
+    return reply
 
 
 def _number(n):
@@ -160,41 +142,31 @@ async def _overtop(program, method, args, limit):
             'truncated': reply['truncated'] or len(reply['data']) > limit}
 
 
-class Integration:
+class Integration(common.Integration):
     def __init__(self, directory: str, cwd: str):
         program = _program()
         if not program:
-            raise ValueError('No system monitor available')
+            raise common.BlockError('unavailable', 'No system monitor available')
+        super().__init__(os.path.abspath(program))
         self.cwd = cwd
         self.backend = os.path.basename(program)
-        self.argv = [os.path.abspath(program)]
-        self.env = {}
 
     async def call(self, method: str, args: dict) -> dict:
-        if not isinstance(method, str) or method not in METHODS or not isinstance(args, dict):
-            raise ValueError('Invalid system request')
-        schema = METHODS[method]['input_schema']
-        if not set(schema['required']) <= args.keys() <= schema['properties'].keys():
-            raise ValueError('Invalid system arguments')
+        common.check('system', METHODS, method, args)
         pid, limit = args.get('pid', 1), args.get('limit', _LIMIT['default'])
-        if type(pid) is not int or not 1 <= pid <= 2147483647 or type(limit) is not int or not 1 <= limit <= 50:
-            raise ValueError('Expected a positive PID and a limit of 1–50')
         if method == 'state':
             capabilities = ['hardware', 'processes', 'inspect']
             if self.backend == 'overtop':
                 capabilities.append('history')
             return {'cwd': self.cwd, 'backend': self.backend, 'capabilities': capabilities}
-        if method == 'history':
-            if self.backend != 'overtop':
-                raise ValueError('History requires Overtop')
-            if not isinstance(args['since'], str) or not re.fullmatch(_SINCE['pattern'], args['since']):
-                raise ValueError('Expected a positive duration such as 1h')
+        if method == 'history' and self.backend != 'overtop':
+            raise ValueError('History requires Overtop')
         try:
             async with asyncio.timeout(3):
                 if self.backend == 'overtop':
                     return await _overtop(self.argv[0], method, args, limit)
                 return await asyncio.to_thread(_linux, method, pid, limit)
         except TimeoutError:
-            raise RuntimeError('System query timed out') from None
+            raise common.BlockError('timeout', 'System query timed out') from None
         except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
             raise RuntimeError('System metrics unavailable or invalid') from None

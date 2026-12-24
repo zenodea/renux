@@ -15,6 +15,14 @@ pub const Listener = struct {
 };
 var active: std.ArrayList(*Download) = .empty;
 
+/// How many bytes make a download whole, from what Rex said when it began: the size the file
+/// had then. One that has grown since brings more. Files under /sys all claim a page and hold
+/// less, so nothing is known of theirs.
+pub fn expectedSize(begun: ?json.Value) u64 {
+    if (std.mem.startsWith(u8, json.str(begun, "path") orelse "", "/sys/")) return 0;
+    return @intCast(@max(0, json.int(begun, "size") orelse 0));
+}
+
 pub fn cancelForServer(server: *Server) void {
     var i: usize = 0;
     while (i < active.items.len) {
@@ -31,6 +39,7 @@ pub const Download = struct {
     ctl: ?*control.Control = null,
     socket: ?*ws.Socket = null,
     bytes: std.ArrayList(u8) = .empty,
+    expected: u64 = 0,
     welcomed: bool = false,
     done: bool = false,
     timer: c_uint = 0,
@@ -105,7 +114,7 @@ pub const Download = struct {
         defer glib.free(id);
         var buf: [48]u8 = undefined;
         const ref = std.fmt.bufPrint(&buf, "download:{s}", .{std.mem.span(id)}) catch unreachable;
-        d.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = d.sid, .block_id = d.bid, .args = .{ .ref = ref, .path = d.path } }, control.Callback.of(Download, d, reserved));
+        d.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = d.sid, .block_id = d.bid, .args = .{ .ref = ref, .path = json.Text{ .bytes = d.path } } }, control.Callback.of(Download, d, reserved));
     }
     fn reserved(d: *Download, result: control.Result) void {
         if (d.done) return;
@@ -115,6 +124,7 @@ pub const Download = struct {
         };
         if (d.listener.located) |tell| if (json.str(payload, "path")) |whole| tell(d.listener.ctx, whole);
         if (json.int(payload, "size")) |size| if (size > limit) return d.finish(false, "File is too large to preview (16 MiB limit)");
+        d.expected = expectedSize(payload);
         const ticket = json.str(payload, "ticket") orelse return d.finish(false, "Rex returned no download ticket");
         const hello = @import("stream.zig").helloFor(ticket) orelse return d.finish(false, "Invalid download ticket");
         d.socket = ws.Socket.open(.{ .url = d.server.connectionUrl(), .path = "/api/data", .protocol = "rex.data.bytes.v1", .first_message = &hello }, .{
@@ -139,7 +149,8 @@ pub const Download = struct {
     fn ended(ctx: *anyopaque, code: u16, _: []const u8) void {
         const d: *Download = @ptrCast(@alignCast(ctx));
         d.socket = null;
-        d.finish(d.welcomed and code == 1000, if (d.welcomed and code == 1000) "" else "Download ended before completion");
+        const whole = d.welcomed and code == 1000 and d.bytes.items.len >= d.expected;
+        d.finish(whole, if (whole) "" else "Download ended before completion");
     }
 };
 
@@ -154,7 +165,7 @@ test "download framing rejects incomplete transfers and bounds actual bytes" {
             if (bytes) |b| std.debug.assert(std.mem.eql(u8, b, "\x81payload"));
         }
     };
-    for (0..4) |scenario| {
+    for (0..5) |scenario| {
         var p: Probe = .{};
         const d = try gpa.create(Download);
         d.* = .{ .server = undefined, .sid = try gpa.dupe(u8, ""), .bid = try gpa.dupe(u8, ""), .path = try gpa.dupe(u8, ""), .listener = .{ .ctx = &p, .finished = Probe.finished } };
@@ -168,8 +179,10 @@ test "download framing rejects incomplete transfers and bounds actual bytes" {
                 try d.bytes.resize(gpa, limit);
                 Download.message(d, true, "x");
             } else {
+                // A normal close one byte short of the file is no better than a broken one.
+                d.expected = if (scenario == 4) 9 else 8;
                 Download.message(d, true, "\x81payload");
-                Download.ended(d, if (scenario == 0) 1000 else 1006, "");
+                Download.ended(d, if (scenario == 1) 1006 else 1000, "");
             }
         }
         try std.testing.expectEqual(@as(usize, 1), p.count);

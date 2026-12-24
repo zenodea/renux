@@ -31,7 +31,7 @@ copy-mode input is sent to the program.
 | `1`–`9`, then `0`–`9` | A count for the next motion, search or character find |
 | `v`, `V`, `Ctrl+V` | Character, whole-logical-line, rectangle selection |
 | `o` | Move the cursor to the selection's other end |
-| `/`, `?` | Type a forward/backward literal, case-sensitive search; Enter runs it |
+| `/`, `?` | Type a forward/backward literal search, which ignores the case of ASCII letters as find does; Enter runs it |
 | Backspace, Escape while typing a search | Edit the query, or cancel it without losing the previous query |
 | `n`, `N` | Repeat the last search in its original/opposite direction |
 | `f`, `F`, then a character | Find the character forward/backward in the logical line |
@@ -59,8 +59,8 @@ or alter selected text. Leaving discards that snapshot and returns to the live t
 original viewport (following its current bottom if that was the original position).
 
 - A wide character is one cursor stop; its spacer cell cannot become the cursor.
-- Combining marks remain attached when copied. Motions and search compare a cell's primary
-  codepoint; searches do not normalize Unicode or separately match combining marks.
+- Combining marks remain attached when copied. Motions compare a cell's primary codepoint.
+  Searches match the text as it was printed, marks included, and do not normalize Unicode.
 - `j/k`, arrows and page motions use physical rows. Word motions cross wrapped rows without
   a word break; an explicit newline is a word boundary.
 - `0/^/$`, line selections, `D`, and character finds use logical lines, including all their
@@ -113,6 +113,13 @@ rex.bind("copy/J", "pane.copy_mode.move", { motion = "half_down" })
 The built-in Vim keys are deliberately pane-local: a different pane still accepts normal
 terminal input. The existing mode chip shows copy status only for the focused pane. Escape
 or `q` leaves copy mode; generic Rex key-mode exit actions concern Rex's separate key modes.
+
+## With the mouse
+
+Drag to select, double-click for a word and triple-click for a whole line, over every row it
+wraps onto. Hold **Ctrl+Alt** on Linux, or **Option** on macOS, as you start the drag to select
+a rectangle. In a program that takes the mouse, hold **Shift** as well to select, or to scroll
+back through its output with the wheel.
 
 ## Checks
 

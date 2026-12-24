@@ -7,6 +7,7 @@ const gobject = @import("gobject");
 const Document = @import("block.zig").Document;
 const passages = @import("passages.zig");
 const control = @import("../../rex/control.zig");
+const Server = @import("../../rex/server.zig").Server;
 const json = @import("../../util/json.zig");
 const keys = @import("../../terminal/keys.zig");
 const gpa = std.heap.c_allocator;
@@ -20,13 +21,31 @@ const Thread = struct {
     quote: []const u8,
     context: []const u8 = "",
     text: []const u8,
+    occurrence: u32 = 1,
+    occurrences: u32 = 1,
     resolved: bool,
-    detached: bool,
-    replies: []const struct { text: []const u8 },
+    /// Unix seconds; null from a host that doesn't keep the time.
+    created: ?i64 = null,
+    replies: []const struct { text: []const u8, created: ?i64 = null },
 };
 const Shared = struct { version: []const u8, comments: []const Thread };
-const Action = enum { fetch, publish, reply, resolve };
+/// What the user asked for, named after the block's methods.
+const Action = enum { publish, reply, resolve };
 const Editor = private.Editor;
+
+/// A window with its own Renux process knows only its own session. A block that
+/// can be in one it hasn't read may be open there, with its drafts.
+const Blocks = struct {
+    server: *Server,
+
+    pub fn mayBeOpen(b: Blocks, id: []const u8) bool {
+        for (b.server.sessions.items) |session| {
+            const view = b.server.sessionView(session.id) orelse return true;
+            if (view.windowOf(id) != null) return true;
+        }
+        return false;
+    }
+};
 
 pub const Review = struct {
     doc: *Document,
@@ -51,11 +70,22 @@ pub const Review = struct {
     drafts: *private.Store,
     page: ?*private.Page = null,
     path: []const u8 = "",
+    // Shared threads on an inline document belong to its exact text.
+    inline_id: []const u8 = "",
     buffer: *gtk.TextBuffer,
     shared: ?std.json.Parsed(Shared) = null,
     showing_history: bool = false,
     pending: ?Action = null,
+    /// The notes in the pending request and the page they are on, by draft id.
+    sent: std.ArrayList(u64) = .empty,
+    sent_from: ?*private.Page = null,
+    save_timer: c_uint = 0,
+    /// Drafts whose passage was not in the text at the last refresh.
+    lost: usize = 0,
     stale: bool = false,
+    /// A background fetch is on its way. The user's own requests don't wait for it.
+    fetching: bool = false,
+    fetch_stale: bool = false,
     dead: bool = false,
     last_poll: i64 = 0,
     supported: bool = true,
@@ -107,6 +137,7 @@ pub const Review = struct {
         const ctl = gtk.EventControllerKey.new();
         ctl.as(gtk.EventController).setPropagationPhase(.capture);
         _ = gtk.TextView.signals.preedit_changed.connect(input, *Review, &preeditChanged, r, .{});
+        _ = gtk.TextBuffer.signals.changed.connect(input.getBuffer(), *Review, &typed, r, .{});
         _ = gtk.EventControllerKey.signals.key_pressed.connect(ctl, *Review, &editorKey, r, .{});
         input.as(gtk.Widget).addController(ctl.as(gtk.EventController));
         const batch = row(panel);
@@ -180,10 +211,6 @@ pub const Review = struct {
     fn root(r: *Review) *gtk.Widget {
         return r.doc.clamp.getChild().?;
     }
-    fn clearDrafts(d: *Drafts) void {
-        for (d.items) |note| note.free();
-        d.clearRetainingCapacity();
-    }
     pub fn retire(r: *Review) void {
         // A fading pane can outlive its replacement. Hand off the draft now,
         // not from a late widget-destroy signal or a stale RPC callback.
@@ -196,121 +223,238 @@ pub const Review = struct {
         if (r.shared) |s| s.deinit();
         r.buffer.as(gobject.Object).unref();
         r.panel.as(gobject.Object).unref();
+        if (r.page != null) {
+            gpa.free(r.path);
+            gpa.free(r.inline_id);
+        }
+        if (r.pending == null and !r.fetching) r.free();
+    }
+    // An answer still on its way settles which drafts were shared, so it keeps the store.
+    fn free(r: *Review) void {
+        r.sent.deinit(gpa);
         r.drafts.release();
-        if (r.page != null) gpa.free(r.path);
-        if (r.pending == null) gpa.destroy(r);
+        gpa.destroy(r);
     }
     fn discard(r: *Review) void {
-        if (r.editing) |e| {
-            e.note.free();
-            if (e.reply) |id| gpa.free(id);
-        }
+        if (r.editing) |e| e.free();
         r.editing = null;
+        r.leavePage();
+    }
+    // Another view of the same block can have opened its own editor since.
+    fn leavePage(r: *Review) void {
+        const page = r.page orelse return;
+        if (page.open == &r.editing) page.open = null;
     }
     fn park(r: *Review) void {
-        var editor = r.editing orelse return;
+        if (r.editing == null) return r.stopSaving();
+        r.readInput();
         const page = r.page.?;
+        if (page.editor) |old| old.free();
+        page.editor = r.editing;
+        r.editing = null;
+        r.leavePage();
+        r.save();
+    }
+    fn readInput(r: *Review) void {
+        const editor = if (r.editing) |*e| e else return;
         var start: gtk.TextIter = undefined;
         var end: gtk.TextIter = undefined;
         r.buffer.getBounds(&start, &end);
         const text = r.buffer.getText(&start, &end, 0);
         defer glib.free(text);
-        const owned = gpa.dupe(u8, std.mem.span(text)) catch return r.discard();
+        const owned = gpa.dupe(u8, std.mem.span(text)) catch return;
         gpa.free(editor.note.text);
         editor.note.text = owned;
-        if (page.editor) |old| old.free();
-        page.editor = editor;
-        r.editing = null;
+    }
+    fn typed(_: *gtk.TextBuffer, r: *Review) callconv(.c) void {
+        if (r.editing != null and r.save_timer == 0) r.save_timer = glib.timeoutAdd(1000, &saveTyped, r);
+    }
+    fn saveTyped(data: ?*anyopaque) callconv(.c) c_int {
+        const r: *Review = @ptrCast(@alignCast(data.?));
+        r.save_timer = 0;
+        r.save();
+        return 0;
+    }
+    fn stopSaving(r: *Review) void {
+        if (r.save_timer != 0) _ = glib.Source.remove(r.save_timer);
+        r.save_timer = 0;
+    }
+    /// Keep the drafts and the note being typed on disk, for a restart or a crash.
+    fn save(r: *Review) void {
+        r.stopSaving();
+        r.readInput();
+        if (r.page) |page| _ = page.save();
     }
     pub fn load(r: *Review, path: []const u8, inline_id: []const u8) void {
-        const page = r.drafts.page(if (path.len != 0) path else inline_id);
+        const page = r.drafts.page(path, Blocks{ .server = r.doc.term.server });
         const new_file = page != r.page;
-        if (new_file) {
+        const new_text = !new_file and !eql(u8, r.inline_id, inline_id);
+        if (new_file or new_text) {
             r.stale = r.pending != null;
+            r.fetch_stale = true;
             r.active = null;
+            if (r.shared) |s| s.deinit();
+            r.shared = null;
+        }
+        if (new_file) {
+            const unfinished = r.editing != null and r.buffer.getCharCount() != 0;
             r.park();
             r.doc.followFocus(true);
             r.panel.setVisible(0);
             r.editor.setVisible(0);
             r.reveal.setRevealChild(0);
-            if (r.shared) |s| s.deinit();
-            r.shared = null;
-            if (r.page != null) gpa.free(r.path);
+            if (r.page != null) {
+                gpa.free(r.path);
+                gpa.free(r.inline_id);
+            }
             r.path = gpa.dupe(u8, path) catch @panic("out of memory");
+            r.inline_id = gpa.dupe(u8, inline_id) catch @panic("out of memory");
             r.page = page;
             if (page.editor) |editor| {
                 page.editor = null;
+                // A note restored in a pane beside the one in use must not take its keys.
+                const window = r.doc.root.getRoot();
+                const focused = if (window) |w| w.getFocus() else null;
                 r.compose(editor);
-            }
+                if (!r.doc.term.active_pane) if (focused) |w| {
+                    _ = w.grabFocus();
+                };
+            } else if (unfinished) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
+        } else if (new_text) {
+            gpa.free(r.inline_id);
+            r.inline_id = gpa.dupe(u8, inline_id) catch @panic("out of memory");
         }
-        if (!new_file and r.panel.getVisible() != 0) r.insert(r.anchor());
+        if (!new_file and r.panel.getVisible() != 0) {
+            r.insert(r.anchor());
+            if (r.editing) |e| r.showQuote(e);
+        }
         passages.watch(r.root(), r, changed);
         const click = gtk.GestureClick.new();
         click.as(gtk.EventController).setPropagationPhase(.capture);
         _ = gtk.GestureClick.signals.released.connect(click, *Review, &passageClicked, r, .{});
         r.root().addController(click.as(gtk.EventController));
         r.tools.setVisible(0);
+        const lost = r.lost;
         r.refresh();
+        if (new_text and r.lost > lost) {
+            var buf: [96]u8 = undefined;
+            r.doc.term.server.notifyMessage(if (r.lost == 1)
+                "1 draft no longer matches this text. It is still in Notes."
+            else
+                std.fmt.bufPrint(&buf, "{d} drafts no longer match this text. They are still in Notes.", .{r.lost}) catch unreachable);
+        }
         r.last_poll = 0;
         r.poll();
     }
     pub fn poll(r: *Review) void {
-        if (!r.supported or r.pending != null or r.doc.len == 0 or r.doc.clamp.getChild() == null) return;
+        if (!r.supported or r.fetching or r.pending != null or r.doc.len == 0 or r.doc.clamp.getChild() == null) return;
         const now = glib.getMonotonicTime();
         if (now - r.last_poll < 2_000_000) return;
         r.last_poll = now;
+        // Nobody asked for this one, so it says nothing when there is no connection.
+        const tv = r.doc.term;
+        const c = tv.server.control orelse return;
         const version: []const u8 = if (r.shared) |s| s.value.version else "";
-        r.send(.fetch, "comments", .{ .version = version, .revision = r.revision() });
+        r.fetching = true;
+        r.fetch_stale = false;
+        c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = "comments", .args = .{ .version = version, .revision = r.revision() } }, control.Callback.of(Review, r, fetched));
+    }
+    fn fetched(r: *Review, result: control.Result) void {
+        r.fetching = false;
+        if (r.dead) return if (r.pending == null) r.free();
+        if (r.fetch_stale or r.doc.retired) return;
+        if (result == .err) {
+            if (std.mem.indexOf(u8, result.err.code, "not_found") != null) r.supported = false;
+            return;
+        }
+        if (!r.take(result.ok)) return;
+        if (r.active != null and r.mark(r.active.?) == null) r.leaveNote();
+        r.refresh();
+    }
+    fn take(r: *Review, value: ?json.Value) bool {
+        if (json.get(value, "comments") == null) return false;
+        const parsed = std.json.parseFromValue(Shared, gpa, value.?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+        if (r.shared) |s| s.deinit();
+        r.shared = parsed;
+        return true;
+    }
+    fn leaveNote(r: *Review) void {
+        if (r.active != null and r.editor.getVisible() == 0) r.panel.setVisible(0);
+        r.active = null;
     }
     fn revision(r: *Review) []const u8 {
         return r.doc.revision[0..r.doc.len];
     }
-    fn send(r: *Review, action: Action, method: []const u8, args: anytype) void {
+    fn send(r: *Review, action: Action, args: anytype) void {
         const tv = r.doc.term;
         const c = tv.server.control orelse return tv.server.notifyMessage("Not connected");
         if (r.pending != null) return tv.server.notifyMessage("Comments are updating. Try again.");
         r.pending = action;
-        if (action == .reply) r.input.setEditable(0);
-        c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = method, .args = args }, control.Callback.of(Review, r, received));
+        // The answer to a background fetch is older than what comes of this.
+        r.fetch_stale = true;
+        r.sent.clearRetainingCapacity();
+        r.sent_from = r.page;
+        switch (action) {
+            .publish => for (r.batchNotes()) |note| r.sent.append(gpa, note.id) catch {},
+            .reply => {
+                r.sent.append(gpa, r.editing.?.note.id) catch {};
+                r.input.setEditable(0);
+            },
+            .resolve => {},
+        }
+        c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = @tagName(action), .args = args }, control.Callback.of(Review, r, received));
+    }
+    fn isSent(r: *Review, id: u64) bool {
+        return std.mem.indexOfScalar(u64, r.sent.items, id) != null;
+    }
+    // What the host accepted is no longer a draft, even if this view has moved on or closed since.
+    fn forgetSent(r: *Review) void {
+        const page = r.sent_from orelse return;
+        var i = page.notes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (r.isSent(page.notes.items[i].id)) page.notes.orderedRemove(i).free();
+        }
+        if (page.editor) |e| if (r.isSent(e.note.id)) {
+            e.free();
+            page.editor = null;
+        };
+        _ = page.save();
     }
     fn received(r: *Review, result: control.Result) void {
-        if (r.dead) return gpa.destroy(r);
         const action = r.pending.?;
         r.pending = null;
-        if (action == .reply) r.input.setEditable(1);
+        const accepted = result == .ok;
+        if (accepted) r.forgetSent();
+        if (r.dead) return if (!r.fetching) r.free();
+        if (action == .reply) {
+            r.input.setEditable(1);
+            if (accepted) if (r.editing) |e| if (r.isSent(e.note.id)) r.closeEditor();
+        }
         if (r.stale) {
             r.stale = false;
+            if (accepted and !r.doc.retired) r.refresh();
             return;
         }
-        if (result == .err) {
-            if (action != .fetch) r.doc.term.server.notifyMessage(result.err.message) else if (std.mem.indexOf(u8, result.err.code, "not_found") != null) r.supported = false;
-            return;
-        }
-        if (json.get(result.ok, "comments") == null) return;
-        const parsed = std.json.parseFromValue(Shared, gpa, result.ok.?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
-        if (r.shared) |s| s.deinit();
-        r.shared = parsed;
-        if (action == .publish) {
-            clearDrafts(r.local());
-            r.doc.term.server.notifyMessage("Notes shared on this document");
-        }
-        if (action == .reply) r.closeEditor();
-        if (action != .fetch or (r.active != null and r.mark(r.active.?) == null)) {
-            if (r.active != null and r.editor.getVisible() == 0) r.panel.setVisible(0);
-            r.active = null;
-        }
+        if (!accepted) return r.doc.term.server.notifyMessage(result.err.message);
+        if (action == .publish) r.doc.term.server.notifyMessage("Notes shared on this document");
+        _ = r.take(result.ok);
+        r.leaveNote();
         r.refresh();
     }
     fn mark(r: *Review, i: usize) ?passages.Mark {
         const drafts = r.local().items;
         if (i < drafts.len) {
             const n = drafts[i];
-            return .{ .quote = n.quote, .context = n.context, .number = i + 1 };
+            return .{ .quote = n.quote, .context = n.context, .place = n.place, .number = i + 1 };
         }
         if (i - drafts.len >= r.threads().len) return null;
         const t = r.threads()[i - drafts.len];
         if (t.resolved and !r.showing_history) return null;
-        return .{ .quote = t.quote, .context = t.context, .number = i + 1, .sent = true, .detached = t.detached };
+        return .{ .quote = t.quote, .context = t.context, .place = placeIn(t), .number = i + 1, .sent = true };
+    }
+    fn placeIn(t: Thread) private.Place {
+        return .{ .occurrence = t.occurrence, .occurrences = t.occurrences };
     }
     const accents = [6][*:0]const u8{ "n1", "n2", "n3", "n4", "n5", "n6" };
 
@@ -326,15 +470,12 @@ pub const Review = struct {
         const obj: *gobject.Object = @ptrCast(@alignCast(ptr.?));
         obj.unref();
     }
-    fn placeMarkers(r: *Review, marks: []const passages.Mark) void {
+    fn placeMarkers(r: *Review, marks: []const passages.Mark, widgets: []const ?*gtk.Widget) void {
         var next = r.doc.clamp.as(gtk.Widget).getNextSibling();
         while (next) |child| {
             next = child.getNextSibling();
             if (child.hasCssClass("md-pin") != 0) r.gutter.removeOverlay(child);
         }
-        if (marks.len == 0) return;
-        var widgets: [192]?*gtk.Widget = @splat(null);
-        passages.markers(r.root(), marks, widgets[0..marks.len]);
         for (marks, 0..) |m, n| {
             const w = widgets[n] orelse continue;
             if (std.mem.indexOfScalar(?*gtk.Widget, widgets[0..n], w) != null) continue;
@@ -364,7 +505,7 @@ pub const Review = struct {
         if (passages.hit(r.root(), &.{}, x, y)) |number| r.show(number - 1);
     }
     fn anchor(r: *Review) ?*gtk.Widget {
-        if (r.editing) |e| return passages.locateEnd(r.root(), .{ .quote = e.note.quote, .context = e.note.context, .number = 1 });
+        if (r.editing) |e| return passages.locateEnd(r.root(), .{ .quote = e.note.quote, .context = e.note.context, .place = e.note.place, .number = 1 });
         if (r.active) |i| return passages.locateEnd(r.root(), r.mark(i) orelse return null);
         return null;
     }
@@ -418,7 +559,7 @@ pub const Review = struct {
             if (i) |index_| {
                 if (index_ < r.local().items.len) {
                     const draft = r.local().items[index_];
-                    return r.compose(.{ .note = Draft.init(draft.quote, draft.context, draft.text) catch return, .draft_id = draft.id });
+                    return r.compose(.{ .note = Draft.init(draft.quote, draft.context, draft.text, draft.place) catch return, .draft_id = draft.id });
                 }
             }
             r.insert(r.anchor());
@@ -434,20 +575,30 @@ pub const Review = struct {
         const all = r.threads();
         var marks: [192]passages.Mark = undefined;
         var count: usize = 0;
-        var history = false;
-        while (r.list.as(gtk.Widget).getFirstChild()) |w| r.list.remove(w);
         for (0..@min(marks.len, all.len + drafts.len)) |i| {
-            const t: ?Thread = if (i < drafts.len) null else all[i - drafts.len];
-            if (t != null and t.?.resolved) history = true;
-            const m = r.mark(i) orelse continue;
-            marks[count] = m;
+            marks[count] = r.mark(i) orelse continue;
             count += 1;
+        }
+        // The rendered text decides what is attached. The host only has the source,
+        // and its idea of what that looks like differs from ours.
+        var places: [marks.len]?*gtk.Widget = undefined;
+        passages.paint(r.root(), marks[0..count]);
+        passages.markers(r.root(), marks[0..count], places[0..count]);
+        r.lost = 0;
+        var history = false;
+        for (all) |t| history = history or t.resolved;
+        while (r.list.as(gtk.Widget).getFirstChild()) |w| r.list.remove(w);
+        for (marks[0..count], places[0..count]) |m, place| {
+            const i = m.number - 1;
+            const t: ?Thread = if (i < drafts.len) null else all[i - drafts.len];
+            if (t == null and place == null) r.lost += 1;
             if (r.panel.getVisible() == 0 or r.editor.getVisible() != 0 or (r.active != null and r.active != i)) continue;
             const card = gtk.Box.new(.vertical, 5);
             card.as(gtk.Widget).addCssClass("md-note");
-            const attached = r.active == i and !m.detached and r.panel.getPrevSibling() != null;
+            const attached = r.active == i and place != null and r.panel.getPrevSibling() != null;
             r.list.append(card.as(gtk.Widget));
-            var buf: [64]u8 = undefined;
+            var buf: [128]u8 = undefined;
+            var time: [64]u8 = undefined;
             if (t == null) {
                 const pick = button(card, "", "Open this note at its passage", r, pinClicked);
                 tag(pick, i);
@@ -457,12 +608,14 @@ pub const Review = struct {
                 const body = label(summary, drafts[i].text, "");
                 body.setLines(2);
                 body.setEllipsize(.end);
+                if (place == null) _ = label(summary, "Detached", "dim-label");
                 pick.setChild(summary.as(gtk.Widget));
                 pick.as(gtk.Widget).addCssClass(accents[i % 6]);
                 continue;
             }
-            const status: []const u8 = if (t.?.resolved) "Resolved" else if (m.detached) "Detached" else "Shared";
-            const name = std.fmt.bufPrintSentinel(&buf, "{d}   {s}", .{ i + 1, status }, 0) catch unreachable;
+            const status: []const u8 = if (t.?.resolved) "Resolved" else if (place == null) "Detached" else "Shared";
+            const sent = when(&time, t.?.created);
+            const name = std.fmt.bufPrintSentinel(&buf, "{d}   {s}{s}{s}", .{ i + 1, status, if (sent.len == 0) "" else " · ", sent }, 0) catch unreachable;
             const pick = button(card, name, "Jump to passage", r, jump);
             pick.as(gtk.Widget).setHalign(.start);
             pick.as(gtk.Widget).addCssClass(accents[i % 6]);
@@ -474,12 +627,16 @@ pub const Review = struct {
             }
             const thread = t.?;
             _ = label(card, thread.text, "");
-            for (thread.replies) |response| _ = label(card, response.text, "md-reply");
+            for (thread.replies) |response| {
+                const answer = label(card, response.text, "md-reply");
+                const at = when(&time, response.created);
+                if (at.len != 0) answer.as(gtk.Widget).setTooltipText(at.ptr);
+            }
             const actions = row(card);
             if (!thread.resolved) tag(button(actions, "Reply", "Reply to this thread", r, reply), i);
             tag(button(actions, if (thread.resolved) "Reopen" else "Resolve", "Change thread status", r, resolve), i);
         }
-        if (count == 0) _ = label(r.list, "Select a passage and press c to comment. Drafts stay in this pane until you share them.", "dim-label");
+        if (count == 0) _ = label(r.list, "Select a passage and press c to comment. Drafts stay on this computer until you share them.", "dim-label");
         r.history.as(gtk.Widget).setVisible(@intFromBool(history and r.editor.getVisible() == 0 and r.active == null));
         r.history.setLabel(if (r.showing_history) "Hide resolved" else "Show resolved");
         r.batch.setVisible(@intFromBool(drafts.len > 0 and r.editor.getVisible() == 0));
@@ -488,9 +645,16 @@ pub const Review = struct {
         r.share.setLabel(if (drafts.len <= 1) "Share" else share_label.ptr);
         const name = std.fmt.bufPrintSentinel(&text, "Notes · {d}", .{count}, 0) catch unreachable;
         r.menu.setLabel(if (count == 0) "Notes" else name.ptr);
-        passages.paint(r.root(), marks[0..count]);
-        r.placeMarkers(marks[0..count]);
+        r.placeMarkers(marks[0..count], places[0..count]);
         r.doc.syncCaret();
+    }
+    /// Such as "24 Dec 14:05", in local time. Empty when it isn't known.
+    fn when(buf: *[64]u8, created: ?i64) [:0]const u8 {
+        const date = glib.DateTime.newFromUnixLocal(created orelse return "") orelse return "";
+        defer date.unref();
+        const text = date.format("%-d %b %H:%M") orelse return "";
+        defer glib.free(text);
+        return std.fmt.bufPrintSentinel(buf, "{s}", .{std.mem.span(text)}, 0) catch "";
     }
     fn toggle(b: *gtk.Button, r: *Review) callconv(.c) void {
         if (r.editing != null) return r.show(null);
@@ -510,14 +674,14 @@ pub const Review = struct {
     fn go(r: *Review, i: usize) void {
         const target = r.mark(i) orelse return;
         r.active = i;
-        if (!target.detached) if (passages.locate(r.root(), target)) |w| {
+        if (passages.locate(r.root(), target)) |w| {
             passages.clear(r.root());
             r.doc.ensure_visible = true;
             r.doc.scrollTo(w);
             if (r.editing == null) r.panel.setVisible(0);
             return;
-        };
-        r.doc.term.server.notifyMessage("This quote could not be matched unambiguously");
+        }
+        r.doc.term.server.notifyMessage("This passage has changed, or is now in the text more than once");
     }
     fn changed(ctx: ?*anyopaque) void {
         const r: *Review = @ptrCast(@alignCast(ctx.?));
@@ -545,26 +709,26 @@ pub const Review = struct {
     fn comment(_: *gtk.Button, r: *Review) callconv(.c) void {
         const s = passages.selected(r.root()) orelse return;
         if (s.quote.len > 2048 or s.context.len > 1024) return r.doc.term.server.notifyMessage("Select a shorter quote");
-        r.compose(.{ .note = Draft.init(s.quote, s.context, "") catch return });
+        r.compose(.{ .note = Draft.init(s.quote, s.context, "", passages.placeOf(r.root(), s)) catch return });
     }
     fn reply(b: *gtk.Button, r: *Review) callconv(.c) void {
         r.active = index(b);
         const t = r.threads()[index(b) - r.local().items.len];
-        const note = Draft.init(t.quote, t.context, "") catch return;
+        const note = Draft.init(t.quote, t.context, "", placeIn(t)) catch return;
         r.compose(.{ .note = note, .reply = gpa.dupe(u8, t.id) catch return note.free() });
     }
     fn resolve(b: *gtk.Button, r: *Review) callconv(.c) void {
         const t = r.threads()[index(b) - r.local().items.len];
-        r.send(.resolve, "resolve", .{ .id = t.id, .resolved = !t.resolved, .revision = r.revision() });
+        r.send(.resolve, .{ .id = t.id, .resolved = !t.resolved });
     }
     fn compose(r: *Review, e: Editor) void {
         r.tools.setVisible(0);
         if (r.editing != null or (r.pending == .publish and !r.stale)) {
-            e.note.free();
-            if (e.reply) |id| gpa.free(id);
+            e.free();
             return r.doc.term.server.notifyMessage("Finish the current note first");
         }
         r.editing = e;
+        r.page.?.open = &r.editing;
         // A just-inserted text view has no allocation yet. Let the reveal
         // finish before deciding whether the viewport needs to move at all.
         r.doc.beginEdit();
@@ -574,14 +738,18 @@ pub const Review = struct {
         r.insert(if (selection != null and e.reply == null and e.draft_id == null) selection.?.last.as(gtk.Widget) else r.anchor());
         r.history.as(gtk.Widget).setVisible(0);
         r.input.as(gtk.Widget).setTooltipText(if (e.reply != null) "Enter sends a shared reply · Shift+Enter inserts a line · Esc cancels" else "Enter saves locally · Shift+Enter inserts a line · Esc cancels");
-        r.preview.as(gtk.Widget).setVisible(@intFromBool(e.reply != null or r.panel.getPrevSibling() == null));
-        set(r.preview, e.note.quote);
+        r.showQuote(e);
         r.input.getBuffer().setText(@ptrCast(e.note.text.ptr), @intCast(e.note.text.len));
         r.batch.setVisible(0);
         r.editor.setCanTarget(1);
         r.editor.setVisible(1);
         r.reveal.setRevealChild(1);
         _ = r.input.as(gtk.Widget).grabFocus();
+    }
+    // The passage right above the editor needs no copy of itself.
+    fn showQuote(r: *Review, e: Editor) void {
+        r.preview.as(gtk.Widget).setVisible(@intFromBool(e.reply != null or r.panel.getPrevSibling() == null));
+        set(r.preview, e.note.quote);
     }
     fn revealed(_: *gobject.Object, _: *gobject.ParamSpec, r: *Review) callconv(.c) void {
         if (r.dead or r.doc.retired) return;
@@ -598,6 +766,7 @@ pub const Review = struct {
     fn closeEditor(r: *Review) void {
         _ = r.doc.term.widget().grabFocus();
         r.discard();
+        r.save();
         r.doc.followFocus(true);
         // Keep the text and its height until the revealer has slid shut.
         r.editor.setCanTarget(0);
@@ -620,7 +789,7 @@ pub const Review = struct {
         if (text.len > 4096) return r.doc.term.server.notifyMessage("Write a comment of up to 4096 bytes");
         if (e.reply) |id| {
             if (text.len == 0) return r.cancel();
-            return r.send(.reply, "reply", .{ .id = id, .text = text, .revision = r.revision() });
+            return r.send(.reply, .{ .id = id, .text = text });
         }
         const drafts = r.local();
         const existing = for (drafts.items, 0..) |draft, i| {
@@ -633,7 +802,7 @@ pub const Review = struct {
             return r.refresh();
         }
         if (drafts.items.len >= 64 and existing == null) return r.doc.term.server.notifyMessage("Share or delete drafts before adding more");
-        const note = Draft.init(e.note.quote, e.note.context, text) catch return;
+        const note = Draft.init(e.note.quote, e.note.context, text, e.note.place) catch return;
         if (existing) |i| {
             drafts.items[i].free();
             drafts.items[i] = note;
@@ -661,7 +830,10 @@ pub const Review = struct {
     }
     fn publish(_: *gtk.Button, r: *Review) callconv(.c) void {
         if (r.editing != null or r.local().items.len == 0) return;
-        r.send(.publish, "publish", .{ .notes = r.local().items, .revision = r.revision() });
+        r.send(.publish, .{ .notes = r.batchNotes(), .revision = r.revision() });
+    }
+    fn batchNotes(r: *Review) []const Draft {
+        return r.local().items[0..@min(r.local().items.len, 64)];
     }
     fn copyBatch(_: *gtk.Button, r: *Review) callconv(.c) void {
         var buf: std.ArrayList(u8) = .empty;

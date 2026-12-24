@@ -9,6 +9,9 @@ pub const Grid = struct {
     rows: usize,
     read: *const fn (*anyopaque, Point) Cell,
     wrapped: *const fn (*anyopaque, usize) bool,
+    /// Finds the `n`th match of `query` before or after `from`, going around the ends, when
+    /// the grid has a faster way than reading its cells one by one.
+    find: ?*const fn (ctx: *anyopaque, query: []const u32, from: Point, backward: bool, n: usize) ?Point = null,
 
     fn cell(g: Grid, p: Point) Cell {
         return g.read(g.ctx, p);
@@ -108,6 +111,10 @@ pub const Mode = struct {
             }
             if (!g.cell(p.*).spacer) return true;
         }
+    }
+
+    fn lowered(cp: u32) u32 {
+        return if (cp >= 'A' and cp <= 'Z') cp + ('a' - 'A') else cp;
     }
 
     fn category(cp: u32, big: bool) u2 {
@@ -283,10 +290,11 @@ pub const Mode = struct {
         m.searching = true;
         m.not_found = false;
     }
-    fn matches(m: *Mode, g: Grid, start: Point) bool {
+    /// Ignores the case of ASCII letters, as the find bar does.
+    fn matches(m: *const Mode, g: Grid, start: Point) bool {
         var p = start;
         for (m.query[0..m.query_len], 0..) |cp, i| {
-            if (g.cp(p) != cp) return false;
+            if (lowered(g.cp(p)) != lowered(cp)) return false;
             if (i + 1 < m.query_len) {
                 const y = p.y;
                 if (!step(&p, g, false) or (p.y != y and !g.wrapped(g.ctx, y))) return false;
@@ -297,22 +305,21 @@ pub const Mode = struct {
     pub fn searchAgain(m: *Mode, g: Grid, reverse: bool) void {
         const n = m.takeCount();
         if (m.query_len == 0) return;
-        for (0..n) |_| {
-            var p = m.cursor;
-            var found = false;
-            var visited: usize = 0;
-            while (visited < g.rows * g.cols) : (visited += 1) {
-                if (!step(&p, g, m.backward != reverse)) p = if (m.backward != reverse) .{ .x = g.cols - 1, .y = g.rows - 1 } else .{};
-                if (!g.cell(p).spacer and m.matches(g, p)) {
-                    m.cursor = p;
-                    found = true;
-                    break;
-                }
-            }
-            m.not_found = !found;
-            if (!found) break;
-        }
+        const backward = m.backward != reverse;
+        const hit = if (g.find) |find| find(g.ctx, m.query[0..m.query_len], m.cursor, backward, n) else m.scan(g, backward, n);
+        m.not_found = hit == null;
+        if (hit) |p| m.cursor = p;
         m.clamp(g);
+    }
+    fn scan(m: *const Mode, g: Grid, backward: bool, n: usize) ?Point {
+        var p = m.cursor;
+        for (0..n) |_| {
+            for (0..g.rows * g.cols) |_| {
+                if (!step(&p, g, backward)) p = if (backward) .{ .x = g.cols - 1, .y = g.rows - 1 } else .{};
+                if (!g.cell(p).spacer and m.matches(g, p)) break;
+            } else return null;
+        }
+        return p;
     }
     pub fn findAgain(m: *Mode, g: Grid, reverse: bool) void {
         var f = m.last_find orelse return;
@@ -600,7 +607,8 @@ test "reverse search wraps, backspace edits, D y enter and q have the documented
     const g = f.grid();
     var m = Mode.init(g, .{}, 0, 2);
     _ = m.key(g, "shift+/", '?');
-    for ("needlex") |cp| {
+    // The case of ASCII letters doesn't matter.
+    for ("neEDlex") |cp| {
         _ = m.key(g, "", cp);
     }
     _ = m.key(g, "backspace", 0);

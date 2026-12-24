@@ -6,6 +6,7 @@ const adw = @import("adw");
 const gio = @import("gio");
 const gobject = @import("gobject");
 const upload = @import("../rex/upload.zig");
+const fetch = @import("fetch.zig");
 const Server = @import("../rex/server.zig").Server;
 
 const gpa = std.heap.c_allocator;
@@ -114,10 +115,15 @@ pub const Progress = struct {
         // The pasted path says a file arrived. Anything else gets a toast, and so does an
         // arrival whose pane is no longer there to show it.
         if (outcome != .sent or p.watcher == null) {
-            var buf: [900]u8 = undefined;
+            var buf: fetch.MessageBuf = undefined;
             var more: [32]u8 = undefined;
             const and_more = if (p.others() == 0) "" else std.fmt.bufPrint(&more, " and {d} more", .{p.others()}) catch "";
-            const text = std.fmt.bufPrintSentinel(&buf, "{s}{s}: {s}", .{ p.transfer.name, and_more, message }, 0) catch "File upload finished";
+            const text = fetch.resultText(&buf, p.transfer.name, and_more, message) catch switch (outcome) {
+                .sent => "File sent",
+                .cancelled => "File upload cancelled",
+                .failed => "File upload failed",
+                .unconfirmed => "The file may not have arrived",
+            };
             const toast = adw.Toast.new(text.ptr);
             toast.setUseMarkup(0);
             toast.setTimeout(8);

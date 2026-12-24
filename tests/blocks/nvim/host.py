@@ -94,6 +94,21 @@ class GuiTests(unittest.IsolatedAsyncioTestCase):
             while b'67890' not in self.block.pending:
                 await asyncio.sleep(.016)
 
+    async def test_long_completion_menu_follows_the_selection(self):
+        await self.wait_event('win_pos')
+        view = self.block.app.views['one']
+        words = [[f'dir/file{i}.txt', '', '', 'x' * 3000 if i < 100 else ''] for i in range(9000)]
+        _, (items, selected, *place, first, total) = view.popup(['popupmenu_show', [words, -1, 4, 2, -1]])
+        self.assertEqual((selected, place, first, total), (-1, [4, 2, -1], 0, 9000))
+        for index in [*range(600), 8999, -1]:
+            name, args = view.popup(['popupmenu_select', [index]])
+            if name == 'popupmenu_show':
+                items, selected, *_, first, total = args
+                self.assertLess(len(json.dumps(args)), ui._REPLY_LIMIT)
+            else:
+                selected, = args
+            self.assertEqual(items[selected] if index >= 0 else selected, words[index] if index >= 0 else -1)
+
     async def test_mousemove_mapping_and_composed_text(self):
         config = Path.home() / '.config/nvim'
         config.mkdir(parents=True)
@@ -222,6 +237,7 @@ vim.o.laststatus = 2
         self.assertFalse((await self.poll())['popup_info'])
 
     async def test_transient_kitty_placeholder_restores_multigrid(self):
+        self.enterContext(patch.object(ui, '_IMAGE_HOLD', .1))
         await self.wait_event('win_pos')
         os.write(self.block.master, 'i\U0010eeee\u0305\u0305\x1b'.encode())
         async with asyncio.timeout(2):

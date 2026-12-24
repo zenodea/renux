@@ -9,7 +9,7 @@ const json = @import("../../util/json.zig");
 const Browser = @import("block.zig").Browser;
 const gpa = std.heap.c_allocator;
 const Open = *const fn ([*:0]const u8, [*:0]const u8, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
-const Zoom = *const fn (*gtk.Widget, c_int) callconv(.c) void;
+const Blocked = *const fn (*gtk.Widget, *const fn (*Page) callconv(.c) void, *Page) callconv(.c) void;
 var module: ?*anyopaque = null;
 
 pub const Page = struct {
@@ -36,6 +36,7 @@ pub const Page = struct {
     back: bool = false,
     forward: bool = false,
     available: bool = true,
+    elsewhere: bool = true,
     blank: bool = true,
     access: Access = .private,
     view: View = .native,
@@ -50,7 +51,7 @@ pub const Page = struct {
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
         var buf: [4200]u8 = undefined;
-        const folder = "{s}/../lib/renux/browser-v5/";
+        const folder = "{s}/../lib/renux/browser-v6/";
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;
@@ -69,6 +70,7 @@ pub const Page = struct {
         p.* = .{ .root = root, .child = process, .input = gio.DataInputStream.new(process.getStdoutPipe().?), .output = process.getStdinPipe().?, .cancel = gio.Cancellable.new() };
         _ = p.output.as(gobject.Object).ref();
         root.as(gobject.Object).setDataFull("renux-page", p, &dispose);
+        if (std.c.dlsym(lib, "renux_on_blocked")) |f| @as(Blocked, @ptrCast(@alignCast(f)))(root, &blocked, p);
         p.read();
         return p;
     }
@@ -85,9 +87,8 @@ pub const Page = struct {
         }
         return null;
     }
-    pub fn zoom(p: *Page, direction: c_int) void {
-        const apply: Zoom = @ptrCast(std.c.dlsym(module.?, "renux_zoom") orelse return);
-        apply(p.root.getFirstChild() orelse return, direction);
+    fn blocked(p: *Page) callconv(.c) void {
+        if (p.owner) |b| b.term.server.notifyMessage("The page tried to open another window, such as a sign-in popup or a file chooser. The browser pane can't show those.");
     }
     fn dispose(ctx: ?*anyopaque) callconv(.c) void {
         const p: *Page = @ptrCast(@alignCast(ctx.?));
@@ -187,6 +188,7 @@ pub const Page = struct {
         } else if (std.mem.eql(u8, event, "agent")) {
             p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
             p.available = json.boolean(msg, "available") orelse true;
+            p.elsewhere = json.boolean(msg, "elsewhere") orelse true;
             if (!p.available or p.inspector_pending or p.view == .inspector) p.access = .private;
         } else if (std.mem.eql(u8, event, "download")) {
             const state = json.str(msg, "state") orelse return;
@@ -196,8 +198,8 @@ pub const Page = struct {
             replace(&p.guid, if (pending) json.str(msg, "guid") orelse "" else "");
             p.received_bytes = json.int(msg, "received") orelse 0;
             if (p.owner) |b| {
-                if (std.mem.eql(u8, state, "saved")) b.term.server.notifyMessage("Saved to Downloads");
-                if (std.mem.eql(u8, state, "failed")) b.term.server.notifyMessage("Download failed");
+                if (std.mem.eql(u8, state, "saved")) b.term.server.notifyMessage(json.str(msg, "message") orelse "Saved to Downloads");
+                if (std.mem.eql(u8, state, "failed")) b.term.server.notifyMessage(json.str(msg, "message") orelse "Download failed");
             }
         } else if (std.mem.eql(u8, event, "closed")) {
             p.stopped = true;

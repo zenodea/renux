@@ -1,6 +1,6 @@
 """One local controller per browser block. Only its owner UI can grant access."""
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import json
 from urllib.parse import urlsplit
 
@@ -14,19 +14,21 @@ _POINT = dict(revision={'type': 'string', 'minLength': 24, 'maxLength': 24},
 _DELTA = {'type': 'integer', 'minimum': -2000, 'maximum': 2000}
 
 
-def _method(description, **fields):
+def _method(description, optional=(), **fields):
     return {'description': description,
             'input_schema': {'type': 'object', 'properties': fields,
-                             'required': list(fields), 'additionalProperties': False},
+                             'required': [name for name in fields if name not in optional],
+                             'additionalProperties': False},
             'output_schema': {'type': 'object'}}
 
 
 _OBSERVE = {
     'page': _method('Read the active page location without query or fragment, blank state and access mode.'),
-    'read': _method('Read page text.'),
+    'read': _method('Read page text. If the reply has `next`, pass it as `offset` to read on.', ('offset',),
+                    offset={'type': 'integer', 'minimum': 0, 'maximum': 2000000}),
     'selection': _method('Read selected page text.'),
     'links': _method('List page links.'),
-    'forms': _method('List form controls without their values.'),
+    'forms': _method('List form controls without their values. Password, email, payment and submit controls are left out.'),
     'snapshot': _method('List page elements with opaque action targets.'),
     'viewport': _method('Read viewport dimensions and scroll position.'),
     'console': _method('Recent console levels and counts, without message text.'),
@@ -42,7 +44,8 @@ METHODS = {
     'stop': _method('Stop loading the page.'),
     'click': _method('Click a snapshot target.', target=_TARGET),
     'focus': _method('Focus a snapshot target.', target=_TARGET),
-    'fill': _method('Fill a snapshot target.', target=_TARGET, text={'type': 'string', 'maxLength': 4096}),
+    'fill': _method('Fill a snapshot text field, or choose a dropdown option by its label or value.',
+                    target=_TARGET, text={'type': 'string', 'maxLength': 4096}),
     'scroll': _method('Scroll by a nonzero number of pixels, positive down.', dy=_DELTA),
     'screenshot': _method('Control: bounded JPEG of the visible web page, without desktop UI.'),
     'visual': _method('Control: capture a JPEG and get a single-use image revision for 45 seconds.'),
@@ -54,8 +57,9 @@ METHODS = {
 def _validate(method, args):
     if not isinstance(method, str) or method not in METHODS or not isinstance(args, dict):
         raise ValueError('Invalid browser request')
-    fields = METHODS[method]['input_schema']['properties']
-    if args.keys() != fields.keys():
+    accepted = METHODS[method]['input_schema']
+    fields = accepted['properties']
+    if args.keys() - fields.keys() or set(accepted['required']) - args.keys():
         raise ValueError('Unexpected browser arguments')
     for key, value in args.items():
         schema = fields[key]
@@ -79,10 +83,20 @@ def _validate(method, args):
 
 
 def _line(obj):
-    data = json.dumps(obj, allow_nan=False, ensure_ascii=False, separators=(',', ':')).encode() + b'\n'
+    # Page text can hold half a surrogate pair, which UTF-8 cannot encode.
+    data = json.dumps(obj, allow_nan=False, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'replace') + b'\n'
     if len(data) > _LIMIT:
         raise ValueError('Browser message too large')
     return data
+
+
+_ERRORS = {
+    'private': 'Agent access is Private',
+    'observe': 'This action requires Control access',
+    'busy': 'Another browser action is still running. Try again shortly.',
+    'timeout': 'The page is not responding. Check it before retrying.',
+    'version': 'This Renux does not support that browser action. Update Renux and the Rex plugin together.',
+}
 
 
 async def request(block_id, method, args):
@@ -102,15 +116,15 @@ async def request(block_id, method, args):
                 reply = json.loads(await reader.readuntil())
             finally:
                 writer.close()
+    except (ConnectionRefusedError, FileNotFoundError):
+        raise RuntimeError('No local Renux window has this browser open') from None
     except (OSError, ValueError, RecursionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         raise RuntimeError('Browser unavailable or page changed. Check before retrying.') from None
     if isinstance(reply, dict):
         if isinstance(reply.get('result'), dict):
             return reply['result']
-        if reply.get('error') == 'private':
-            raise RuntimeError('Agent access is Private')
-        if reply.get('error') == 'observe':
-            raise RuntimeError('This action requires Control access')
+        if isinstance(reply.get('error'), str) and reply['error'] in _ERRORS:
+            raise RuntimeError(_ERRORS[reply['error']])
     if method in ('screenshot', 'visual'):
         raise RuntimeError('Visual capture needs a loaded page without forms, editable fields, cross-origin frames or popups.')
     if method in ('click_at', 'scroll_at'):
@@ -123,6 +137,7 @@ class Actions:
         self.forward = forward
         self.ready = asyncio.Event()
         self.available = False
+        self.elsewhere = False  # Another window already serves this block.
         self.mode = 'private'
         self.current = self.action = None
 
@@ -139,9 +154,16 @@ class Actions:
         if self.current:
             self.current.cancel()
 
-    def _accept(self, reader, writer):
+    async def _accept(self, reader, writer):
+        if not self.available or not same_user(writer):
+            writer.close()
+            return
         # Never queue actions: their target or permission could change while waiting.
-        if not self.available or (self.current and not self.current.done()) or not same_user(writer):
+        if self.current and not self.current.done():
+            with suppress(OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                async with asyncio.timeout(1):
+                    await reader.readuntil()
+                writer.write(b'{"error":"busy"}\n')
             writer.close()
             return
         self.current = asyncio.create_task(self._client(reader, writer))
@@ -151,7 +173,12 @@ class Actions:
         try:
             async with asyncio.timeout(4):
                 method, args = json.loads(await reader.readuntil())
-                _validate(method, args)
+                try:
+                    _validate(method, args)
+                except ValueError:
+                    # The client checks its own copy of METHODS first, so the two copies differ.
+                    writer.write(_line({'error': 'version'}))
+                    return
                 if self.mode == 'private' or (self.mode == 'observe' and method not in _OBSERVE):
                     writer.write(_line({'error': self.mode}))
                     return
@@ -171,6 +198,8 @@ class Actions:
                     action.cancel()
                     closed.cancel()
                     await asyncio.gather(action, closed, return_exceptions=True)
+        except TimeoutError:
+            writer.write(_line({'error': 'timeout'}))
         except Exception:
             # Neither extension errors nor invalid inputs are safe to echo.
             writer.write(b'{"error":"failed"}\n')
@@ -183,6 +212,9 @@ class Actions:
                     return
                 server = await asyncio.start_unix_server(self._accept, sock=bind(path, stack), limit=_LIMIT)
                 self.available = True
+            except BlockingIOError:
+                self.elsewhere = True
+                return
             except OSError:
                 return
             finally:

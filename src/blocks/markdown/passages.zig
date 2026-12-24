@@ -8,18 +8,20 @@ const glib = @import("glib");
 const gobject = @import("gobject");
 const pango = @import("pango");
 const caret = @import("caret.zig");
+const Place = @import("drafts.zig").Place;
 const gpa = std.heap.c_allocator;
 
 pub const Mark = struct {
     quote: []const u8,
     context: []const u8 = "",
+    place: Place = .{},
     number: usize,
     sent: bool = false,
-    detached: bool = false,
 };
 
 /// Borrowed until the selection or document changes. Copy before editing.
-pub const Selection = struct { label: *gtk.Label, last: *gtk.Label, quote: []const u8, context: []const u8 };
+/// `start` is the first selected byte of `label`.
+pub const Selection = struct { label: *gtk.Label, last: *gtk.Label, start: u32, quote: []const u8, context: []const u8 };
 
 const Fold = struct { expander: *gtk.Expander, parent: ?*const Fold };
 const Passage = struct {
@@ -33,6 +35,11 @@ const Passage = struct {
 
     fn byte(self: Passage, pos: usize) u32 {
         return if (self.offsets) |map| map[pos] else @intCast(pos);
+    }
+
+    fn openFolds(self: Passage) void {
+        var fold = self.fold;
+        while (fold) |closed| : (fold = closed.parent) closed.expander.setExpanded(1);
     }
 };
 
@@ -78,40 +85,89 @@ pub const Page = struct {
         while (next) |child| : (next = child.getNextSibling()) try page.collect(child, fold);
     }
 
-    const Hit = struct { passages: []Passage, start: u32, end: u32 };
+    const Hit = struct { passages: []Passage, first: usize, start: u32, end: u32 };
 
-    // As in the host, a quote must be unique within its heading (or the
-    // document if no heading was supplied). Never guess after a live edit.
-    fn find(page: *Page, mark: Mark) ?Hit {
-        if (mark.detached) return null;
-        const a = page.arena.allocator();
-        const quote = normalized(a, mark.quote, null) catch return null;
-        if (quote.len == 0) return null;
-        const context = normalized(a, mark.context, null) catch return null;
-        var result: ?Hit = null;
-        const items = page.items.items;
-        var first: usize = 0;
-        var pos: usize = 0;
-        while (std.mem.findPos(u8, page.joined.items, pos, quote)) |i| {
-            while (first + 1 < items.len and items[first + 1].offset <= i) first += 1;
-            // Context anchors the beginning, even for a quote crossing a heading.
-            if (context.len != 0 and !std.mem.eql(u8, items[first].context, context)) {
-                pos = items[first].offset + items[first].text.len;
-                continue;
+    /// Every place a quote starts within the headings of that name (or in the
+    /// document if no heading was supplied), in reading order.
+    const Matches = struct {
+        page: *Page,
+        quote: []const u8,
+        context: []const u8,
+        first: usize = 0,
+        pos: usize = 0,
+
+        fn next(m: *Matches) ?Hit {
+            const items = m.page.items.items;
+            while (std.mem.findPos(u8, m.page.joined.items, m.pos, m.quote)) |i| {
+                while (m.first + 1 < items.len and items[m.first + 1].offset <= i) m.first += 1;
+                const first = items[m.first];
+                // Context anchors the beginning, even for a quote crossing a heading.
+                if (m.context.len != 0 and !std.mem.eql(u8, first.context, m.context)) {
+                    m.pos = first.offset + first.text.len;
+                    continue;
+                }
+                var last = m.first;
+                while (last + 1 < items.len and items[last + 1].offset < i + m.quote.len) last += 1;
+                m.pos = i + 1;
+                return .{
+                    .passages = items[m.first .. last + 1],
+                    .first = m.first,
+                    .start = first.byte(i - first.offset),
+                    .end = items[last].byte(i + m.quote.len - items[last].offset),
+                };
             }
-            if (result != null) return null;
-            var last = first;
-            while (last + 1 < items.len and items[last + 1].offset < i + quote.len) last += 1;
-            result = .{
-                .passages = items[first .. last + 1],
-                .start = items[first].byte(i - items[first].offset),
-                .end = items[last].byte(i + quote.len - items[last].offset),
-            };
-            pos = i + 1;
+            return null;
         }
-        return result;
+    };
+
+    fn matches(page: *Page, quote: []const u8, context: []const u8) ?Matches {
+        const a = page.arena.allocator();
+        const text = normalized(a, quote, null) catch return null;
+        if (text.len == 0) return null;
+        return .{ .page = page, .quote = text, .context = normalized(a, context, null) catch return null };
+    }
+
+    // As in the host: the noted match while there are as many as before, else
+    // the only one left. Never guess after a live edit.
+    fn find(page: *Page, mark: Mark) ?Hit {
+        var it = page.matches(mark.quote, mark.context) orelse return null;
+        var result: ?Hit = null;
+        var n: usize = 0;
+        while (it.next()) |match| {
+            n += 1;
+            if (n == 1 or n == mark.place.occurrence) result = match;
+            if (n > @max(1, mark.place.occurrences)) return null;
+        }
+        return if (n == 1 or n == mark.place.occurrences) result else null;
     }
 };
+
+/// Which match of the selected text this is, so a note on a repeated phrase stays on it.
+pub fn placeOf(root: *gtk.Widget, s: Selection) Place {
+    var page: Page = .{ .mode = .matching };
+    defer page.arena.deinit();
+    page.collect(root, null) catch return .{};
+    const label = for (page.items.items, 0..) |p, i| {
+        if (p.label == s.label) break i;
+    } else return .{};
+    var it = page.matches(s.quote, s.context) orelse return .{};
+    var place: Place = .{ .occurrence = 0, .occurrences = 0 };
+    while (it.next()) |match| {
+        place.occurrences += 1;
+        if (place.occurrence == 0 and (match.first > label or (match.first == label and match.start >= s.start))) place.occurrence = place.occurrences;
+    }
+    // The host stores at most this many.
+    return if (place.occurrence == 0 or place.occurrences > 10000) .{} else place;
+}
+
+/// Open the closed sections around a rendered label. Their expanders keep the
+/// body out of the widget tree, so its parents don't lead back to them.
+pub fn unfold(root: *gtk.Widget, label: *gtk.Label) void {
+    var page: Page = .{ .mode = .all };
+    defer page.arena.deinit();
+    page.collect(root, null) catch return;
+    for (page.items.items) |p| if (p.label == label) return p.openFolds();
+}
 
 /// Match visible text across hard breaks and runs of whitespace. Pango ranges
 /// still refer to byte offsets in the original UTF-8, not the compact string.
@@ -158,10 +214,7 @@ fn locateEdge(root: *gtk.Widget, mark: Mark, last: bool) ?*gtk.Widget {
     defer page.arena.deinit();
     page.collect(root, null) catch return null;
     const match = page.find(mark) orelse return null;
-    for (match.passages) |p| {
-        var fold = p.fold;
-        while (fold) |closed| : (fold = closed.parent) closed.expander.setExpanded(1);
-    }
+    for (match.passages) |p| p.openFolds();
     const label = match.passages[if (last) match.passages.len - 1 else 0].label;
     if (!last) _ = caret.point(root, label, @intCast(match.start));
     return reveal(root, label);
@@ -315,7 +368,7 @@ pub fn markers(root: *gtk.Widget, marks: []const Mark, out: []?*gtk.Widget) void
         for (state.ranges.items) |range| {
             if (!range.first) continue;
             for (marks[0..count], 0..) |mark, i| {
-                if (out[i] == null and mark.number == range.number and !mark.detached) out[i] = p.label.as(gtk.Widget);
+                if (out[i] == null and mark.number == range.number) out[i] = p.label.as(gtk.Widget);
             }
         }
     }
@@ -357,7 +410,7 @@ fn numberAt(label: *gtk.Label, byte: c_int, marks: []const Mark) ?usize {
     while (it.next()) |range| {
         if (byte < range.start or byte >= range.end) continue;
         if (marks.len == 0) return range.number;
-        for (marks) |mark| if (!mark.detached and mark.number == range.number) return mark.number;
+        for (marks) |mark| if (mark.number == range.number) return mark.number;
     }
     return null;
 }
@@ -489,23 +542,27 @@ pub fn selected(root: *gtk.Widget) ?Selection {
     const listener = Watch.get(root);
     if (listener) |s| if (s.range(root, items)) |range| {
         var first: ?Passage = null;
+        var start: u32 = 0;
         var last: *gtk.Label = undefined;
         s.quote.clearRetainingCapacity();
         for (items, 0..) |p, i| {
             const part = range.part(i, p.text.len) orelse continue;
             if (first != null) {
                 s.quote.append(gpa, '\n') catch return null;
-            } else first = p;
+            } else {
+                first = p;
+                start = part.start;
+            }
             last = p.label;
             s.quote.appendSlice(gpa, p.text[part.start..part.end]) catch return null;
         }
         const p = first orelse return null;
-        return .{ .label = p.label, .last = last, .quote = s.quote.items, .context = p.context };
+        return .{ .label = p.label, .last = last, .start = start, .quote = s.quote.items, .context = p.context };
     };
     const u = Unit.native(items) orelse return null;
     if (listener) |s| s.cursor.set(items, u);
     const p = items[u.i];
-    return .{ .label = p.label, .last = p.label, .quote = p.text[u.span.start..u.span.end], .context = p.context };
+    return .{ .label = p.label, .last = p.label, .start = u.span.start, .quote = p.text[u.span.start..u.span.end], .context = p.context };
 }
 
 // Pango already knows each language's sentence boundaries. Count in characters
@@ -1153,7 +1210,11 @@ test "Markdown passages keep native selection, links, styles and folded matches"
     expander.setChild(folded.as(gtk.Widget));
     box.append(expander.as(gtk.Widget));
     try std.testing.expect(locate(root, .{ .quote = "line", .number = 1 }) == null);
-    try std.testing.expect(locate(root, .{ .quote = "line two", .number = 1, .detached = true }) == null);
+    // A repeated phrase keeps the match it was written on, until their number changes.
+    try std.testing.expect(locate(root, .{ .quote = "line", .number = 1, .place = .{ .occurrence = 1, .occurrences = 2 } }) == label.as(gtk.Widget));
+    try std.testing.expect(locate(root, .{ .quote = "line", .number = 1, .place = .{ .occurrence = 2, .occurrences = 3 } }) == null);
+    label.selectRegion(14, 18);
+    try std.testing.expectEqual(Place{ .occurrence = 1, .occurrences = 2 }, placeOf(root, selected(root).?));
     try std.testing.expect(locate(root, .{ .quote = "line two", .number = 1, .context = "Other" }) == null);
     const mark: Mark = .{ .quote = "line two …", .number = 7 };
     paint(root, &.{mark});

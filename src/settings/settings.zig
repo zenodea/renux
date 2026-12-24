@@ -161,11 +161,12 @@ pub const Settings = struct {
     split_picker: bool = false,
     window_picker: bool = false,
     /// Visibility in the interactive picker only. Agents and the API can still open any block.
+    /// The table in blocks/catalog.zig names the field for each block.
     picker_terminal: bool = true,
     picker_yazi: bool = true,
     picker_nvim: bool = true,
     picker_lazygit: bool = true,
-    picker_browser: bool = true,
+    picker_files: bool = true,
     picker_viewer: bool = true,
     picker_markdown: bool = true,
     picker_system: bool = true,
@@ -300,18 +301,23 @@ pub fn setShortcut(action: []const u8, args: []const u8, keys: ?[]const u8) void
 
 /// Puts a folder first among the recent ones, keeping at most 30.
 pub fn addRecentPath(path: []const u8) void {
+    if (path.len == 0) return;
     const list = &current.recent_paths;
     for (list.items, 0..) |p, i| if (std.mem.eql(u8, p, path)) {
         if (i == 0) return;
         const keep = list.orderedRemove(i);
-        list.insert(gpa, 0, keep) catch gpa.free(keep);
+        list.insert(gpa, 0, keep) catch return gpa.free(keep);
+        if (i >= paths_new) paths_new += 1;
         return saveRecentPaths();
     };
     const copy = gpa.dupe(u8, path) catch return;
     list.insert(gpa, 0, copy) catch return gpa.free(copy);
-    while (list.items.len > 30) gpa.free(list.pop().?);
+    while (list.items.len > max_recent) gpa.free(list.pop().?);
+    paths_new = @min(paths_new + 1, max_recent);
     saveRecentPaths();
 }
+
+const max_recent = 30;
 
 pub var current: Settings = undefined;
 
@@ -354,6 +360,8 @@ const renamed = [_][2][:0]const u8{
     .{ "pad_x", "padding-x" },
     .{ "pad_y", "padding-y" },
     .{ "recent_paths_shown", "recent-paths" },
+    // The file browser's key is from before there was a web browser, which is `picker-web`.
+    .{ "picker_files", "picker-browser" },
 };
 
 const ranges = [_]struct { []const u8, f64, f64 }{
@@ -448,6 +456,18 @@ fn number(kf: *glib.KeyFile, key: [*:0]const u8, default: f64, min: f64, max: f6
     return if (std.math.isFinite(v)) std.math.clamp(v, min, max) else default;
 }
 
+/// A color, 0xRRGGBB, with 0 for none, kept as `#rrggbb`. Older versions wrote a decimal number.
+fn colorOf(kf: *glib.KeyFile, key: [*:0]const u8, default: u32) u32 {
+    const v = kf.getString("renux", key, null) orelse return default;
+    defer glib.free(v);
+    const text = std.mem.span(v);
+    if (text.len == 7 and text[0] == '#') {
+        // Pure black is kept as the next shade up, since 0 means none.
+        return @max(std.fmt.parseInt(u32, text[1..], 16) catch return default, 1);
+    }
+    return @intFromFloat(number(kf, key, @floatFromInt(default), 0, 0xffffff));
+}
+
 fn enumOf(comptime E: type, kf: *glib.KeyFile, key: [*:0]const u8, default: E) E {
     const v = kf.getString("renux", key, null) orelse return default;
     defer glib.free(v);
@@ -465,8 +485,7 @@ fn readScalars(kf: *glib.KeyFile, s: *Settings) void {
             []u8 => str(kf, key, comptime textOf(name)),
             bool => boolean(kf, key, comptime attrs.defaultValue(T).?),
             f64 => number(kf, key, comptime attrs.defaultValue(T).?, comptime rangeOf(name)[0], comptime rangeOf(name)[1]),
-            // A color, 0xRRGGBB, with 0 for none.
-            u32 => @intFromFloat(number(kf, key, @floatFromInt(comptime attrs.defaultValue(T).?), 0, 0xffffff)),
+            u32 => colorOf(kf, key, comptime attrs.defaultValue(T).?),
             else => enumOf(T, kf, key, comptime attrs.defaultValue(T).?),
         };
     }
@@ -487,19 +506,23 @@ fn writeScalars(kf: *glib.KeyFile, s: *const Settings) error{OutOfMemory}!void {
             },
             bool => kf.setBoolean("renux", key, @intFromBool(v)),
             f64 => kf.setDouble("renux", key, v),
-            u32 => kf.setDouble("renux", key, @floatFromInt(v)),
+            u32 => {
+                var buf: [8]u8 = undefined;
+                const text: [:0]const u8 = if (v == 0) "0" else std.fmt.bufPrintSentinel(&buf, "#{x:0>6}", .{v & 0xffffff}, 0) catch unreachable;
+                kf.setString("renux", key, text.ptr);
+            },
             else => kf.setString("renux", key, @tagName(v)),
         }
     }
 }
 
-fn readList(kf: *glib.KeyFile, group: [*:0]const u8, key: [*:0]const u8, out: *std.ArrayList([]u8)) void {
+fn readList(al: std.mem.Allocator, kf: *glib.KeyFile, group: [*:0]const u8, key: [*:0]const u8, out: *std.ArrayList([]u8)) void {
     var n: usize = 0;
     const list = kf.getStringList(group, key, &n, null) orelse return;
     defer glib.strfreev(@ptrCast(list));
     for (0..n) |i| if (std.mem.span(list[i])) |item| {
-        const copy = gpa.dupe(u8, item) catch continue;
-        out.append(gpa, copy) catch gpa.free(copy);
+        const copy = al.dupe(u8, item) catch continue;
+        out.append(al, copy) catch al.free(copy);
     };
 }
 
@@ -511,6 +534,206 @@ fn writeList(kf: *glib.KeyFile, group: [*:0]const u8, key: [*:0]const u8, items:
     kf.setStringList(group, key, @ptrCast(list.ptr), list.len);
 }
 
+// Hosts, trusted link schemes and shortcuts are saved entry by entry, so a change made in one
+// window and another made in a second window both stay.
+
+const List = enum { hosts, trusted, shortcuts };
+
+/// An entry of a saved list: what tells it apart from the others (a host's address, a scheme, a
+/// shortcut's action and arguments), and what can change about it (a host's name and icon, a
+/// shortcut's keys).
+const Item = struct {
+    id: []const u8,
+    values: [2][]const u8 = .{ "", "" },
+
+    fn same(a: Item, b: Item) bool {
+        if (!std.mem.eql(u8, a.id, b.id)) return false;
+        for (a.values, b.values) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+        return true;
+    }
+};
+
+fn findItem(items: []const Item, id: []const u8) ?Item {
+    for (items) |it| if (std.mem.eql(u8, it.id, id)) return it;
+    return null;
+}
+
+fn sameItems(a: []const Item, b: []const Item) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!x.same(y)) return false;
+    return true;
+}
+
+/// A shortcut's `Item.id`. A file written by hand may give an action several keys, so each after
+/// the first has one more tab at its end.
+fn shortcutId(al: std.mem.Allocator, have: []const Item, action: []const u8, args: []const u8) error{OutOfMemory}![]const u8 {
+    var id = try std.fmt.allocPrint(al, "{s}\t{s}", .{ action, args });
+    while (findItem(have, id) != null) id = try std.fmt.allocPrint(al, "{s}\t", .{id});
+    return id;
+}
+
+/// One of the lists as it is in `s`.
+fn itemsOf(al: std.mem.Allocator, s: *const Settings, which: List) error{OutOfMemory}![]Item {
+    var out: std.ArrayList(Item) = .empty;
+    switch (which) {
+        .hosts => for (s.hosts.items) |h| {
+            try out.append(al, .{ .id = h.url, .values = .{ h.label, if (h.icon) |i| @tagName(i) else "" } });
+        },
+        .trusted => for (s.trusted_schemes.items) |scheme| try out.append(al, .{ .id = scheme }),
+        .shortcuts => for (s.shortcuts.items) |sc| {
+            try out.append(al, .{ .id = try shortcutId(al, out.items, sc.action, sc.args), .values = .{ sc.keys, "" } });
+        },
+    }
+    return out.items;
+}
+
+/// One of the lists as a key file has it. `al` is an arena.
+fn readItems(al: std.mem.Allocator, kf: *glib.KeyFile, which: List) error{OutOfMemory}![]Item {
+    var out: std.ArrayList(Item) = .empty;
+    switch (which) {
+        .hosts => {
+            var labels: std.ArrayList([]u8) = .empty;
+            var urls: std.ArrayList([]u8) = .empty;
+            var host_icons: std.ArrayList([]u8) = .empty;
+            readList(al, kf, "hosts", "labels", &labels);
+            readList(al, kf, "hosts", "urls", &urls);
+            readList(al, kf, "hosts", "icons", &host_icons);
+            for (0..@min(labels.items.len, urls.items.len)) |i| {
+                const url = std.mem.trimEnd(u8, urls.items[i], "/");
+                if (findItem(out.items, url) != null) continue;
+                const icon = if (i < host_icons.items.len) std.meta.stringToEnum(HostIcon, host_icons.items[i]) else null;
+                try out.append(al, .{ .id = url, .values = .{ labels.items[i], if (icon) |ic| @tagName(ic) else "" } });
+            }
+        },
+        .trusted => {
+            var schemes: std.ArrayList([]u8) = .empty;
+            readList(al, kf, "links", "trusted", &schemes);
+            for (schemes.items) |scheme| if (findItem(out.items, scheme) == null) try out.append(al, .{ .id = scheme });
+        },
+        .shortcuts => {
+            // Each shortcut is "keys<TAB>action<TAB>args".
+            var lines: std.ArrayList([]u8) = .empty;
+            readList(al, kf, "shortcuts", "bindings", &lines);
+            for (lines.items) |line| {
+                var parts = std.mem.splitScalar(u8, line, '\t');
+                const k = parts.next() orelse continue;
+                const act = parts.next() orelse continue;
+                try out.append(al, .{ .id = try shortcutId(al, out.items, act, parts.next() orelse ""), .values = .{ k, "" } });
+            }
+        },
+    }
+    return out.items;
+}
+
+fn writeItems(al: std.mem.Allocator, kf: *glib.KeyFile, which: List, items: []const Item) error{OutOfMemory}!void {
+    const ids = try al.alloc([]const u8, items.len);
+    for (items, ids) |it, *id| id.* = it.id;
+    switch (which) {
+        .hosts => {
+            // Hosts are stored as matching lists of labels, addresses and icons. Icons are only
+            // written once a host has one picked, so a file with none stays as it was.
+            const labels = try al.alloc([]const u8, items.len);
+            const host_icons = try al.alloc([]const u8, items.len);
+            var any_icon = false;
+            for (items, labels, host_icons) |it, *label, *icon| {
+                label.* = it.values[0];
+                icon.* = it.values[1];
+                if (icon.len > 0) any_icon = true;
+            }
+            try writeList(kf, "hosts", "labels", labels);
+            try writeList(kf, "hosts", "urls", ids);
+            if (any_icon) {
+                try writeList(kf, "hosts", "icons", host_icons);
+            } else {
+                _ = kf.removeKey("hosts", "icons", null);
+            }
+        },
+        .trusted => try writeList(kf, "links", "trusted", ids),
+        .shortcuts => {
+            const lines = try al.alloc([]const u8, items.len);
+            for (items, lines) |it, *line| line.* = try std.fmt.allocPrint(al, "{s}\t{s}", .{ it.values[0], it.id });
+            try writeList(kf, "shortcuts", "bindings", lines);
+        },
+    }
+}
+
+/// Puts these entries, read from a file, in the place of the ones this window has.
+fn takeItems(which: List, items: []const Item) void {
+    switch (which) {
+        .hosts => {
+            for (current.hosts.items) |h| {
+                gpa.free(h.label);
+                gpa.free(h.url);
+            }
+            current.hosts.clearRetainingCapacity();
+            for (items) |it| {
+                addHostNoSave(it.values[0], it.id);
+                if (savedHost(it.id)) |h| h.icon = std.meta.stringToEnum(HostIcon, it.values[1]);
+            }
+        },
+        .trusted => {
+            for (current.trusted_schemes.items) |scheme| gpa.free(scheme);
+            current.trusted_schemes.clearRetainingCapacity();
+            for (items) |it| {
+                const copy = gpa.dupe(u8, it.id) catch continue;
+                current.trusted_schemes.append(gpa, copy) catch gpa.free(copy);
+            }
+        },
+        .shortcuts => {
+            for (current.shortcuts.items) |sc| {
+                gpa.free(sc.keys);
+                gpa.free(sc.action);
+                gpa.free(sc.args);
+            }
+            current.shortcuts.clearRetainingCapacity();
+            for (items) |it| {
+                var parts = std.mem.splitScalar(u8, it.id, '\t');
+                appendShortcut(it.values[0], parts.first(), parts.next() orelse "");
+            }
+        },
+    }
+}
+
+/// The list in the file with this window's own changes made to it: what differs between `since`,
+/// which it last read or wrote, and `mine`. What another window added, changed or removed stays.
+fn mergeItems(al: std.mem.Allocator, disk: []const Item, mine: []const Item, since: []const Item) error{OutOfMemory}![]Item {
+    var out: std.ArrayList(Item) = .empty;
+    for (disk) |theirs| {
+        const was = findItem(since, theirs.id);
+        var it = findItem(mine, theirs.id) orelse {
+            // Added by another window, or else removed in this one.
+            if (was == null) try out.append(al, theirs);
+            continue;
+        };
+        if (was) |w| for (&it.values, w.values, theirs.values) |*own, old, new| {
+            if (std.mem.eql(u8, own.*, old)) own.* = new;
+        };
+        try out.append(al, it);
+    }
+    for (mine) |own| {
+        if (findItem(disk, own.id) != null) continue;
+        // One this window didn't touch was removed by another.
+        if (findItem(since, own.id)) |was| if (was.same(own)) continue;
+        try out.append(al, own);
+    }
+    if (!reordered(mine, since)) return out.items;
+    var sorted: std.ArrayList(Item) = .empty;
+    for (mine) |own| if (findItem(out.items, own.id)) |it| try sorted.append(al, it);
+    for (out.items) |it| if (findItem(mine, it.id) == null) try sorted.append(al, it);
+    return sorted.items;
+}
+
+/// Whether entries were moved: the ones left of `since` no longer come first, in the same order.
+fn reordered(mine: []const Item, since: []const Item) bool {
+    var i: usize = 0;
+    for (since) |was| {
+        if (findItem(mine, was.id) == null) continue;
+        if (!std.mem.eql(u8, mine[i].id, was.id)) return true;
+        i += 1;
+    }
+    return false;
+}
+
 /// Everything in `s`, as the key file that holds it.
 fn toKeyFile(s: *const Settings) error{OutOfMemory}!*glib.KeyFile {
     const kf = glib.KeyFile.new();
@@ -518,27 +741,7 @@ fn toKeyFile(s: *const Settings) error{OutOfMemory}!*glib.KeyFile {
     try writeScalars(kf, s);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const al = arena.allocator();
-    // Hosts are stored as matching lists of labels, addresses and icons. Icons are only
-    // written once a host has one picked, so a file with none stays as it was.
-    const labels = try al.alloc([]const u8, s.hosts.items.len);
-    const urls = try al.alloc([]const u8, s.hosts.items.len);
-    const host_icons = try al.alloc([]const u8, s.hosts.items.len);
-    var any_icon = false;
-    for (s.hosts.items, labels, urls, host_icons) |h, *l, *u, *ic| {
-        l.* = h.label;
-        u.* = h.url;
-        ic.* = if (h.icon) |i| @tagName(i) else "";
-        if (h.icon != null) any_icon = true;
-    }
-    try writeList(kf, "hosts", "labels", labels);
-    try writeList(kf, "hosts", "urls", urls);
-    if (any_icon) try writeList(kf, "hosts", "icons", host_icons);
-    try writeList(kf, "links", "trusted", s.trusted_schemes.items);
-    // Each shortcut is "keys<TAB>action<TAB>args".
-    const lines = try al.alloc([]const u8, s.shortcuts.items.len);
-    for (s.shortcuts.items, lines) |sc, *line| line.* = try std.fmt.allocPrint(al, "{s}\t{s}\t{s}", .{ sc.keys, sc.action, sc.args });
-    try writeList(kf, "shortcuts", "bindings", lines);
+    for (std.enums.values(List)) |which| try writeItems(arena.allocator(), kf, which, try itemsOf(arena.allocator(), s, which));
     return kf;
 }
 
@@ -559,12 +762,27 @@ fn readFile(kf: *glib.KeyFile) Read {
 
 const unreadable = "settings.ini can't be read, so changes made now aren't saved. Fix or remove the file.";
 const unwritable = "settings.ini can't be written, so changes made now aren't saved.";
+const managed = "settings.ini is a link to a file Renux can't write, so changes made now aren't saved. Change them where that file comes from.";
+
+/// The file a save to `path` writes. A save puts a new file in the old one's place, so for a
+/// link, such as home-manager, stow and dotfiles folders make, it has to be the file the link
+/// leads to, or the link would be lost. Null when that file isn't there or can't be written, as
+/// in the Nix store. The caller frees it.
+pub fn saveTarget(path: [:0]const u8) ?[:0]u8 {
+    if (glib.fileTest(path.ptr, .{ .is_symlink = true }) == 0) return gpa.dupeSentinel(u8, path, 0) catch null;
+    var buf: [std.c.PATH_MAX]u8 = undefined;
+    const real = std.c.realpath(path.ptr, &buf) orelse return null;
+    if (std.c.access(real, std.c.W_OK) != 0) return null;
+    return gpa.dupeSentinel(u8, std.mem.span(real), 0) catch null;
+}
 
 /// What this process last read from or wrote to the file. A save writes only the keys that
 /// differ from it, so the changes another Renux window made in the meantime stay.
 var base: ?*glib.KeyFile = null;
 var dirty = false;
 var paths_dirty = false;
+/// How many of the recent folders, from the first, this window went to since it last saved them.
+var paths_new: usize = 0;
 var timer: c_uint = 0;
 
 /// The app was first called Compy and kept its files in ~/.config/compy under a [compy] group.
@@ -586,7 +804,9 @@ fn adoptOldName() void {
     defer glib.free(contents);
     const text = std.mem.replaceOwned(u8, gpa, contents[0..len], "[compy]", "[renux]") catch return;
     defer gpa.free(text);
-    _ = glib.fileSetContents(f.ptr, @ptrCast(text.ptr), @intCast(text.len), null);
+    const target = saveTarget(f) orelse return;
+    defer gpa.free(target);
+    _ = glib.fileSetContents(target.ptr, @ptrCast(text.ptr), @intCast(text.len), null);
 }
 
 test adoptOldName {
@@ -624,41 +844,12 @@ pub fn load() void {
     defer kf.unref();
     problem = if (readFile(kf) == .broken) unreadable else null;
     readScalars(kf, &current);
-    const s = &current;
-    readList(kf, "links", "trusted", &s.trusted_schemes);
+    paths_new = 0;
     const adopted = loadRecentPaths(kf);
     {
-        var lines: std.ArrayList([]u8) = .empty;
-        defer {
-            for (lines.items) |l| gpa.free(l);
-            lines.deinit(gpa);
-        }
-        readList(kf, "shortcuts", "bindings", &lines);
-        for (lines.items) |line| {
-            var parts = std.mem.splitScalar(u8, line, '\t');
-            const k = parts.next() orelse continue;
-            const act = parts.next() orelse continue;
-            appendShortcut(k, act, parts.next() orelse "");
-        }
-    }
-    {
-        var labels: std.ArrayList([]u8) = .empty;
-        var urls: std.ArrayList([]u8) = .empty;
-        var host_icons: std.ArrayList([]u8) = .empty;
-        defer for ([_]*std.ArrayList([]u8){ &labels, &urls, &host_icons }) |list| {
-            for (list.items) |l| gpa.free(l);
-            list.deinit(gpa);
-        };
-        readList(kf, "hosts", "labels", &labels);
-        readList(kf, "hosts", "urls", &urls);
-        readList(kf, "hosts", "icons", &host_icons);
-        for (0..@min(labels.items.len, urls.items.len)) |i| {
-            addHostNoSave(labels.items[i], urls.items[i]);
-            const icon = if (i < host_icons.items.len) std.meta.stringToEnum(HostIcon, host_icons.items[i]) else null;
-            if (icon) |ic| for (current.hosts.items) |*h| if (std.mem.eql(u8, h.url, std.mem.trimEnd(u8, urls.items[i], "/"))) {
-                h.icon = ic;
-            };
-        }
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        for (std.enums.values(List)) |which| takeItems(which, readItems(arena.allocator(), kf, which) catch continue);
     }
     if (base) |old| old.unref();
     base = toKeyFile(&current) catch null;
@@ -680,10 +871,10 @@ fn loadRecentPaths(settings_kf: *glib.KeyFile) bool {
     const kf = glib.KeyFile.new();
     defer kf.unref();
     if (kf.loadFromFile(f.ptr, .{}, null) != 0) {
-        readList(kf, "paths", "recent", &current.recent_paths);
+        readList(gpa, kf, "paths", "recent", &current.recent_paths);
         return false;
     }
-    readList(settings_kf, "paths", "recent", &current.recent_paths);
+    readList(gpa, settings_kf, "paths", "recent", &current.recent_paths);
     return settings_kf.hasGroup("paths") != 0;
 }
 
@@ -695,16 +886,19 @@ fn saveRecentPaths() void {
 }
 
 fn flushRecentPaths() void {
+    const f = stateFile() orelse return;
+    defer gpa.free(f);
     const kf = glib.KeyFile.new();
     defer kf.unref();
+    if (kf.loadFromFile(f.ptr, .{}, null) != 0) takeRecentPaths(kf);
     writeList(kf, "paths", "recent", current.recent_paths.items) catch return;
     const d = std.fmt.allocPrintSentinel(gpa, "{s}/renux", .{stateRoot()}, 0) catch return;
     defer gpa.free(d);
     _ = glib.mkdirWithParents(d.ptr, 0o700);
-    const f = stateFile() orelse return;
-    defer gpa.free(f);
+    const target = saveTarget(f) orelse return;
+    defer gpa.free(target);
     var err: ?*glib.Error = null;
-    if (kf.saveToFile(f.ptr, &err) == 0) {
+    if (kf.saveToFile(target.ptr, &err) == 0) {
         if (err) |e| {
             log.warn("state.ini can't be written: {s}", .{if (e.f_message) |m| std.mem.span(m) else "unknown error"});
             e.free();
@@ -712,6 +906,29 @@ fn flushRecentPaths() void {
         return;
     }
     paths_dirty = false;
+    paths_new = 0;
+}
+
+/// After the folders this window went to since it last saved them, the ones in the file, where
+/// other windows put theirs.
+fn takeRecentPaths(kf: *glib.KeyFile) void {
+    var saved: std.ArrayList([]u8) = .empty;
+    defer {
+        for (saved.items) |p| gpa.free(p);
+        saved.deinit(gpa);
+    }
+    readList(gpa, kf, "paths", "recent", &saved);
+    const list = &current.recent_paths;
+    while (list.items.len > paths_new) gpa.free(list.pop().?);
+    for (saved.items) |path| {
+        if (list.items.len >= max_recent) return;
+        const known = for (list.items) |p| {
+            if (std.mem.eql(u8, p, path)) break true;
+        } else false;
+        if (known) continue;
+        const copy = gpa.dupe(u8, path) catch return;
+        list.append(gpa, copy) catch return gpa.free(copy);
+    }
 }
 
 /// Grouping was once a switch for sessions alone. Someone who had it on keeps it, written
@@ -857,39 +1074,66 @@ pub fn folder() ?[:0]u8 {
 }
 
 /// Reads the file again after something else wrote it: a script that switches themes, another
-/// Renux window, an editor. Whatever this window has yet to save is written first, so nothing
-/// is lost either way. Only plain settings are taken up, not the lists (hosts, shortcuts,
-/// recent folders), which a running window keeps as they are. True if any setting changed.
+/// Renux window, an editor. Whatever this window has yet to save is written first. Only what
+/// changed in the file is taken up, so a change that couldn't be saved stays. True if any
+/// setting changed.
 pub fn reload() bool {
+    @setEvalBranchQuota(100_000);
     if (dirty) flush();
     const kf = glib.KeyFile.new();
     defer kf.unref();
-    if (readFile(kf) != .ok) return false;
+    const read = readFile(kf);
+    // A save that just failed has already said why.
+    if (!dirty) problem = if (read == .broken) unreadable else null;
+    if (read != .ok) return false;
     var fresh: Settings = undefined;
     readScalars(kf, &fresh);
+    defer inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []u8) gpa.free(@field(fresh, name));
+    };
+    // What the file holds now, which the next save compares with.
+    const held = toKeyFile(&fresh) catch return false;
+    const changed = takeUp(kf, held, &fresh) catch {
+        held.unref();
+        return false;
+    };
+    if (base) |old| old.unref();
+    base = held;
+    return changed;
+}
+
+/// Takes what differs in the file from when it was last read or written. `held` gets the lists
+/// of `kf`, whose plain settings are in `fresh`.
+fn takeUp(kf: *glib.KeyFile, held: *glib.KeyFile, fresh: *Settings) error{OutOfMemory}!bool {
     @setEvalBranchQuota(100_000);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const own = try toKeyFile(&current);
+    defer own.unref();
     var changed = false;
+    for (std.enums.values(List)) |which| {
+        const theirs = try readItems(al, kf, which);
+        try writeItems(al, held, which, theirs);
+        const was: []const Item = if (base) |b| try readItems(al, b, which) else &.{};
+        if (sameItems(theirs, was)) continue;
+        const mine = try readItems(al, own, which);
+        const merged = try mergeItems(al, theirs, mine, was);
+        if (sameItems(merged, mine)) continue;
+        takeItems(which, merged);
+        changed = true;
+    }
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (comptime isList(T)) continue;
-        if (T == []u8) {
-            if (std.mem.eql(u8, @field(current, name), @field(fresh, name))) {
-                gpa.free(@field(fresh, name));
-            } else {
-                gpa.free(@field(current, name));
-                @field(current, name) = @field(fresh, name);
+        if (differs(held, base, comptime keyOf(name))) {
+            const mine = &@field(current, name);
+            const theirs = &@field(fresh, name);
+            const same = if (T == []u8) std.mem.eql(u8, mine.*, theirs.*) else std.meta.eql(mine.*, theirs.*);
+            if (!same) {
+                std.mem.swap(T, mine, theirs);
                 changed = true;
             }
-        } else if (!std.meta.eql(@field(current, name), @field(fresh, name))) {
-            @field(current, name) = @field(fresh, name);
-            changed = true;
         }
-    }
-    if (changed) {
-        // What was read is what the file holds, so the next save leaves those keys alone.
-        if (toKeyFile(&current)) |now| {
-            if (base) |old| old.unref();
-            base = now;
-        } else |_| {}
     }
     return changed;
 }
@@ -927,7 +1171,7 @@ pub fn flush() void {
         problem = unreadable;
         return;
     }
-    merge(disk, mine, base);
+    merge(disk, mine, base) catch return;
     // Recent folders from older versions, now in state.ini.
     _ = disk.removeGroup("paths", null);
     const d = dir() orelse return;
@@ -935,8 +1179,13 @@ pub fn flush() void {
     _ = glib.mkdirWithParents(d.ptr, 0o700);
     const f = file() orelse return;
     defer gpa.free(f);
+    const target = saveTarget(f) orelse {
+        problem = managed;
+        return;
+    };
+    defer gpa.free(target);
     var err: ?*glib.Error = null;
-    if (disk.saveToFile(f.ptr, &err) == 0) {
+    if (disk.saveToFile(target.ptr, &err) == 0) {
         if (err) |e| {
             log.warn("settings.ini can't be written: {s}", .{if (e.f_message) |m| std.mem.span(m) else "unknown error"});
             e.free();
@@ -957,30 +1206,33 @@ fn sameValue(kf: ?*glib.KeyFile, group: [*:0]const u8, key: [*:0]const u8, value
     return std.mem.eql(u8, std.mem.span(other), std.mem.span(value));
 }
 
-/// Copies into `disk` every key of `mine` whose value isn't the one in `since`.
-fn merge(disk: *glib.KeyFile, mine: *glib.KeyFile, since: ?*glib.KeyFile) void {
-    const groups = mine.getGroups(null);
-    defer glib.strfreev(@ptrCast(groups));
-    var gi: usize = 0;
-    while (groups[gi]) |group| : (gi += 1) {
-        const names = mine.getKeys(group, null, null) orelse continue;
+/// Whether a plain setting in `kf` isn't what it is in `other`.
+fn differs(kf: *glib.KeyFile, other: ?*glib.KeyFile, key: [*:0]const u8) bool {
+    const value = kf.getValue("renux", key, null) orelse return false;
+    defer glib.free(value);
+    return !sameValue(other, "renux", key, value);
+}
+
+/// Makes the changes between `since` and `mine` to `disk`: every key whose value isn't the one
+/// in `since`, and the entries of the lists that were added, changed or removed.
+fn merge(disk: *glib.KeyFile, mine: *glib.KeyFile, since: ?*glib.KeyFile) error{OutOfMemory}!void {
+    if (mine.getKeys("renux", null, null)) |names| {
         defer glib.strfreev(@ptrCast(names));
-        // A host's label and address are two lists that only make sense together.
-        var whole_group = false;
-        if (std.mem.eql(u8, std.mem.span(group), "hosts")) {
-            var hi: usize = 0;
-            while (names[hi]) |key| : (hi += 1) {
-                const value = mine.getValue(group, key, null) orelse continue;
-                defer glib.free(value);
-                if (!sameValue(since, group, key, value)) whole_group = true;
-            }
-        }
-        var ki: usize = 0;
-        while (names[ki]) |key| : (ki += 1) {
-            const value = mine.getValue(group, key, null) orelse continue;
+        var i: usize = 0;
+        while (names[i]) |key| : (i += 1) {
+            const value = mine.getValue("renux", key, null) orelse continue;
             defer glib.free(value);
-            if (whole_group or !sameValue(since, group, key, value)) disk.setValue(group, key, value);
+            if (!sameValue(since, "renux", key, value)) disk.setValue("renux", key, value);
         }
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    for (std.enums.values(List)) |which| {
+        const own = try readItems(al, mine, which);
+        const was: []const Item = if (since) |b| try readItems(al, b, which) else &.{};
+        if (sameItems(own, was)) continue;
+        try writeItems(al, disk, which, try mergeItems(al, try readItems(al, disk, which), own, was));
     }
 }
 
@@ -991,6 +1243,7 @@ fn clearForTest() void {
     base = null;
     dirty = false;
     paths_dirty = false;
+    paths_new = 0;
     problem = null;
 }
 
@@ -1080,6 +1333,7 @@ test "every setting comes back as it was saved" {
     const text = try readTestFile();
     defer gpa.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "padding-x=12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "highlight-color=#4fe3c1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "recent-paths=false") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "cursor-style=bar") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "keep-awake-while-working=true") != null);
@@ -1128,28 +1382,78 @@ test "a save keeps what another window wrote, unknown keys and comments" {
     try std.testing.expect(std.mem.indexOf(u8, text, "font=") == null);
 }
 
+test "each window's changes to a list are kept, whoever saves last" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const a: Item = .{ .id = "a", .values = .{ "A", "" } };
+    const b: Item = .{ .id = "b", .values = .{ "B", "" } };
+    const c: Item = .{ .id = "c", .values = .{ "C", "" } };
+    const d: Item = .{ .id = "d", .values = .{ "D", "" } };
+    const since = [_]Item{ a, b };
+    // Added in both, and removed in either.
+    try std.testing.expect(sameItems(&.{ a, b, c, d }, try mergeItems(al, &.{ a, b, c }, &.{ a, b, d }, &since)));
+    try std.testing.expect(sameItems(&.{ b, c }, try mergeItems(al, &.{ a, b, c }, &.{b}, &since)));
+    try std.testing.expect(sameItems(&.{b}, try mergeItems(al, &.{b}, &.{ a, b }, &since)));
+    // A name changed here and an icon there.
+    const renamed_a: Item = .{ .id = "a", .values = .{ "New", "" } };
+    const icon_a: Item = .{ .id = "a", .values = .{ "A", "cloud" } };
+    try std.testing.expect(sameItems(&.{ .{ .id = "a", .values = .{ "New", "cloud" } }, b }, try mergeItems(al, &.{ icon_a, b }, &.{ renamed_a, b }, &since)));
+    // Moved here, with one added there.
+    try std.testing.expect(sameItems(&.{ b, a, c }, try mergeItems(al, &.{ a, b, c }, &.{ b, a }, &since)));
+}
+
+test "an action given several keys by hand keeps them all" {
+    const root = try testFolder("[shortcuts]\nbindings=ctrl+a x\\tpane.close\\t;ctrl+w\\tpane.close\\t;\n");
+    defer removeTestFolder(root);
+    load();
+    setShortcut("tab.new", "", "ctrl+t");
+    flush();
+    load();
+    try std.testing.expectEqual(@as(usize, 3), current.shortcuts.items.len);
+    try std.testing.expectEqualStrings("ctrl+w", current.shortcuts.items[1].keys);
+    try std.testing.expectEqualStrings("", current.shortcuts.items[1].args);
+}
+
+test "a host added by another window is kept and taken up, and old colors still read" {
+    const root = try testFolder("[renux]\nhighlight-color=5235649\nselection-bg=#334455\n[hosts]\nlabels=box;\nurls=http://box:1;\n");
+    defer removeTestFolder(root);
+    load();
+    defer takeItems(.hosts, &.{});
+    try std.testing.expectEqual(@as(u32, 0x4fe3c1), current.highlight_color);
+    try std.testing.expectEqual(@as(u32, 0x334455), current.selection_bg);
+    try writeTestFile("[hosts]\nlabels=box;atlas;\nurls=http://box:1;http://atlas:1;\n");
+    try std.testing.expect(renameHost("http://box:1", "Basement"));
+    const text = try readTestFile();
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "labels=Basement;atlas;") != null);
+    try std.testing.expect(reload());
+    try std.testing.expectEqualStrings("atlas", current.hosts.items[1].label);
+    try std.testing.expect(!reload());
+}
+
 test "block picker keeps the split preference and saves window and block choices independently" {
     const root = try testFolder("[renux]\nsplit-picker=true\n");
     defer removeTestFolder(root);
     load();
     try std.testing.expect(current.split_picker and !current.window_picker);
     try std.testing.expect(current.picker_terminal and current.picker_yazi and current.picker_nvim and current.picker_lazygit);
-    try std.testing.expect(current.picker_browser and current.picker_viewer and current.picker_markdown and current.picker_system and current.picker_web);
+    try std.testing.expect(current.picker_files and current.picker_viewer and current.picker_markdown and current.picker_system and current.picker_web);
     current.split_picker = false;
     current.window_picker = true;
     current.picker_terminal = false;
-    current.picker_browser = false;
+    current.picker_files = false;
     save();
     flush();
     load();
     try std.testing.expect(!current.split_picker and current.window_picker);
-    try std.testing.expect(!current.picker_terminal and !current.picker_browser and current.picker_nvim and current.picker_web);
+    try std.testing.expect(!current.picker_terminal and !current.picker_files and current.picker_nvim and current.picker_web);
     current.picker_web = false;
-    current.picker_browser = true;
+    current.picker_files = true;
     save();
     flush();
     load();
-    try std.testing.expect(!current.picker_web and current.picker_browser);
+    try std.testing.expect(!current.picker_web and current.picker_files);
 }
 
 test "collapsing spawned windows is opt-in and independent of grouping" {

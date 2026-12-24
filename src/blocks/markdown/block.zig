@@ -14,6 +14,7 @@ const Review = @import("review.zig").Review;
 const Search = @import("search.zig").Search;
 const passages = @import("passages.zig");
 const scrolling = @import("scroll.zig");
+const zooming = @import("zoom.zig");
 const caret = @import("caret.zig");
 const flash = @import("flash.zig");
 const assets = @import("media.zig");
@@ -46,6 +47,9 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     scroller.setPolicy(.never, .automatic);
     scroller.as(gtk.Widget).setVexpand(1);
     d.review = Review.create(d, header, box);
+    scrolling.attach(d);
+    // The terminal under the reader already has the zoom this block was left with.
+    zooming.restore(d.root, tv.zoom);
     _ = gtk.Adjustment.signals.value_changed.connect(scroller.getVadjustment(), ?*anyopaque, &Document.scrolled, null, .{});
     body.addOverlay(d.root);
     const click = gtk.GestureClick.new();
@@ -74,6 +78,8 @@ pub const Document = struct {
     len: usize = 0,
     timer: c_uint = 0,
     pending: bool = false,
+    /// Until the host has answered once, it isn't known whether the reader or the terminal is used.
+    loading: bool = true,
     dead: bool = false,
     retired: bool = false,
     jump: ?*gtk.Widget = null,
@@ -149,22 +155,37 @@ pub const Document = struct {
         flash.cancel(&d.jump_labels);
         d.search.destroy();
         d.review.destroy();
-        if (d.fragment) |value| gpa.free(value);
+        d.setFragment(null);
         // Control completes every request once, even on disconnect.
         if (!d.pending) gpa.destroy(d);
     }
 
     fn poll(data: ?*anyopaque) callconv(.c) c_int {
         const d: *Document = @ptrCast(@alignCast(data.?));
-        if (!d.retired and d.term.widget().getMapped() != 0 and !d.pending) {
+        if (!d.retired and d.shown() and !d.pending) {
             d.review.poll();
             d.fetch();
         }
         return 1;
     }
 
+    /// Not in a tab at the back, nor in a window that is minimized or fully covered.
+    fn shown(d: *Document) bool {
+        const w = d.term.widget();
+        if (w.getMapped() == 0) return false;
+        const top = w.getAncestor(gtk.Window.getGObjectType()) orelse return true;
+        return @import("gobject").ext.cast(gtk.Window, top).?.isSuspended() == 0;
+    }
+
+    /// The line to open at arrives with the reply that made the block, which can be after
+    /// its first document. Ask for the whole document again then, to show the line at once.
+    fn lineWaiting(d: *Document) bool {
+        const info = d.term.server.blockInfo(d.term.block_id) orelse return false;
+        return info.markdown_line != null;
+    }
+
     fn fetch(d: *Document) void {
-        const n = if (d.theme != theme_generation or d.dark != (adw.StyleManager.getDefault().getDark() != 0)) 0 else d.len;
+        const n = if (d.theme != theme_generation or d.dark != (adw.StyleManager.getDefault().getDark() != 0) or d.lineWaiting()) 0 else d.len;
         d.request("document", .{ .revision = d.revision[0..n] }, received);
     }
 
@@ -177,12 +198,32 @@ pub const Document = struct {
     fn open(entry: *gtk.Entry, d: *Document) callconv(.c) void {
         if (d.pending) return d.term.server.notifyMessage("Preview is updating. Try opening again.");
         const path = std.mem.span(entry.as(gtk.Editable).getText());
-        if (path.len != 0) d.request("open", .{ .path = path }, opened);
+        if (path.len == 0) return;
+        d.setFragment(null);
+        d.request("open", .{ .path = path }, opened);
+    }
+
+    /// The heading a link asks for, kept until the file it opens is on screen.
+    fn setFragment(d: *Document, text: ?[]const u8) void {
+        if (d.fragment) |old| gpa.free(old);
+        d.fragment = if (text) |t| gpa.dupe(u8, t) catch null else null;
     }
 
     fn media(ctx: ?*anyopaque, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
         const d: *Document = @ptrCast(@alignCast(ctx.?));
         return assets.widget(d.term, &d.media_cache, kind, source, alt);
+    }
+
+    // Like a path in a terminal: look at the file, whatever it is.
+    fn showFile(d: *Document, path: []const u8) void {
+        const full = std.fs.path.join(gpa, &.{ linkFolder(d, path), path }) catch return;
+        defer gpa.free(full);
+        @import("../../ui/preview.zig").show(d.root, d.term.server, d.term.session_id, d.term.block_id, full);
+    }
+
+    // As on GitHub, a leading slash is the project's root, which is where the block runs.
+    fn linkFolder(d: *Document, path: []const u8) []const u8 {
+        return if (path[0] == '/') "." else std.fs.path.dirname(d.review.path) orelse ".";
     }
 
     fn link(ctx: ?*anyopaque, href: []const u8) void {
@@ -198,11 +239,11 @@ pub const Document = struct {
             if (markdown.heading(d.clamp.getChild().?, full)) |target| return d.scrollTo(target);
             return d.term.server.notifyMessage("Heading not found in this document");
         }
+        if (!@import("../../terminal/paths.zig").isMarkdown(full[0..cut])) return d.showFile(full[0..cut]);
         if (d.pending or d.term.server.control == null) return d.term.server.notifyMessage("Preview is updating. Try again.");
-        const dir = std.fs.path.dirname(d.review.path) orelse ".";
-        const path = std.fs.path.join(gpa, &.{ dir, full[0..cut] }) catch return;
+        const path = std.fs.path.join(gpa, &.{ linkFolder(d, full), full[0..cut] }) catch return;
         defer gpa.free(path);
-        if (cut < full.len) d.fragment = gpa.dupe(u8, full[cut..]) catch null;
+        d.setFragment(if (cut < full.len) full[cut..] else null);
         d.request("open", .{ .path = path }, opened);
     }
 
@@ -226,6 +267,12 @@ pub const Document = struct {
         }
     }
 
+    /// Go to a character of a label that may not have its size yet.
+    pub fn scrollToByte(d: *Document, label: *gtk.Label, byte: usize) void {
+        d.scrollTo(label.as(gtk.Widget));
+        d.source_byte = byte;
+    }
+
     pub fn scrollTo(d: *Document, target: *gtk.Widget) void {
         d.jump = target;
         d.source_byte = null;
@@ -237,10 +284,11 @@ pub const Document = struct {
         d.pending = false;
         if (d.retired) return;
         if (result == .err) {
-            if (d.fragment) |value| gpa.free(value);
-            d.fragment = null;
+            d.setFragment(null);
             return d.term.server.notifyMessage(result.err.message);
         }
+        // A line meant for the last file says nothing about this one.
+        if (d.term.server.blockInfo(d.term.block_id)) |info| info.markdown_line = null;
         _ = d.term.widget().grabFocus();
         d.len = 0;
         scrolling.cancel(&d.motion, d.scroll);
@@ -253,13 +301,14 @@ pub const Document = struct {
         if (same_revision) return null;
         const title = heading orelse return null;
         // A literal leading # in a displayed title is not a fragment link.
-        if (std.mem.startsWith(u8, title, "#")) return @import("renderer.zig").heading(content, title);
+        if (std.mem.startsWith(u8, title, "#")) return markdown.titled(content, title);
         return markdown.heading(content, title);
     }
 
     fn received(d: *Document, result: control.Result) void {
         if (d.dead) return gpa.destroy(d);
         d.pending = false;
+        d.loading = false;
         if (d.retired or result != .ok) return;
         const revision = json.str(result.ok, "revision") orelse return;
         const text = json.str(result.ok, "markdown") orelse return;
@@ -288,6 +337,9 @@ pub const Document = struct {
             source.line = info.markdown_line orelse 0;
             info.markdown_line = null;
         }
+        // The host names a goto's source line: its title for the heading can differ from ours.
+        const to_heading = source.line == 0 and !same_revision;
+        if (to_heading) source.line = std.math.cast(u32, json.int(result.ok, "heading_line") orelse 0) orelse 0;
         const content = markdown.render(text, .{ .ctx = d, .link = link, .media = media, .media_left = &images, .syntax_left = &highlights, .jump = if (source.line > 0) &source else null }, if (same_file) d.clamp.getChild() else null);
         d.media_cache = .{};
         content.setMarginStart(24);
@@ -298,6 +350,14 @@ pub const Document = struct {
         d.ensure_visible = false;
         d.saved = if (same_file) d.scroll.getVadjustment().getValue() else 0;
         d.source_byte = null;
+        var goto_target: ?*gtk.Widget = null;
+        if (to_heading) if (source.label) |label| {
+            source.label = null;
+            if (label.as(gtk.Widget).hasCssClass("md-heading") != 0) {
+                passages.unfold(content, label);
+                goto_target = label.as(gtk.Widget);
+            }
+        };
         if (source.label) |label| {
             d.jump = label.as(gtk.Widget);
             d.source_byte = source.byte;
@@ -307,9 +367,8 @@ pub const Document = struct {
             }
         } else if (d.fragment) |frag| {
             d.jump = markdown.heading(content, frag);
-            gpa.free(frag);
-            d.fragment = null;
         } else d.jump = navigationTarget(content, same_revision, json.str(result.ok, "heading"));
+        d.setFragment(null);
         // A selected label can still own keyboard focus. Release it before
         // replacing the tree so GTK never tries to restore a detached child.
         var refocus_editor = false;
@@ -317,6 +376,7 @@ pub const Document = struct {
             refocus_editor = w.isAncestor(d.review.editor) != 0;
             if (w.isAncestor(d.clamp.as(gtk.Widget)) != 0) _ = d.term.widget().grabFocus();
         };
+        if (goto_target) |w| d.jump = w;
         flash.cancel(&d.jump_labels);
         d.clamp.setChild(content);
         d.term.widget().setOpacity(0);
@@ -373,8 +433,8 @@ pub const Document = struct {
                     const panel = target == d.review.panel;
                     const padding: f64 = if (panel) 12 else 4;
                     // A long overview opens at its beginning, not its last note.
-                    const visible = @min(height, @max(1, adj.getPageSize() - padding * 2));
-                    scrolling.reveal(&d.motion, d.scroll, y - padding, y + visible + padding);
+                    const fits = @min(height, @max(1, adj.getPageSize() - padding * 2));
+                    scrolling.reveal(&d.motion, d.scroll, y - padding, y + fits + padding);
                     return 0;
                 }
                 d.saved = y - 12;
@@ -419,9 +479,26 @@ pub const Document = struct {
         d.review.selectionChanged();
     }
 
+    /// The reader covers the terminal, which then gets no keys, text or pastes.
+    pub fn visible(d: *Document) bool {
+        return d.root.getVisible() != 0;
+    }
+
+    /// Makes the text bigger or smaller by a step, or back to normal with 0.
+    pub fn zoom(d: *Document, steps: f64) void {
+        zooming.by(d.root, steps);
+        d.term.rememberZoom(zooming.size(d.root));
+    }
+
     pub fn key(d: *Document, k: c_uint, mods: u4) bool {
+        // The terminal view takes the keys when there is no reader. While it is only shown for
+        // the moment the document loads, don't let q or Ctrl+C end the block.
+        if (!d.visible()) return d.loading and ((mods == 0 and k == 'q') or (mods == keys.ctrl and k == 'c'));
         if (flash.active(&d.jump_labels) and mods & ~@as(u4, keys.shift) != 0) flash.cancel(&d.jump_labels);
-        if (@import("zoom.zig").key(d.root, k, mods)) return true;
+        if (zooming.key(d.root, k, mods)) {
+            d.term.rememberZoom(zooming.size(d.root));
+            return true;
+        }
         if (d.len == 0) return false;
         const adj = d.scroll.getVadjustment();
         const content = d.clamp.getChild() orelse return false;
@@ -532,13 +609,13 @@ pub const Document = struct {
                     else => k,
                 };
                 const jump = motion == 'g' or motion == 'G';
-                if (caret.move(content, motion, if (jump) line_number else count)) |box| {
-                    d.extendSelection(content);
-                    if (jump and line_number == 0) {
-                        scrolling.cancel(&d.motion, d.scroll);
-                        adj.setValue(if (motion == 'g') 0 else adj.getUpper());
-                    } else d.revealLine(box);
-                }
+                const target = caret.move(content, motion, if (jump) line_number else count);
+                if (target != null) d.extendSelection(content);
+                if (jump and line_number == 0) {
+                    // Also in a document of pictures only, with no text to put the cursor on.
+                    scrolling.cancel(&d.motion, d.scroll);
+                    adj.setValue(if (motion == 'g') 0 else adj.getUpper());
+                } else if (target) |box| d.revealLine(box);
             },
             gdk.KEY_Page_Down, gdk.KEY_space => d.pageBy(0.9 * page * n),
             gdk.KEY_Page_Up => d.pageBy(-0.9 * page * n),

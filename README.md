@@ -23,6 +23,8 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
   sends copies through the terminal (OSC 52), then paste into any local app. Renux enables
   this automatically for Pi and rip in new remote shells it creates. Reconnecting to an
   existing shell doesn't change its settings. Renux doesn't sync the remote desktop's clipboard.
+  Only the pane you are using can replace what you copied: when a program in another pane or
+  host wants to, Renux says so and offers a **Copy** button.
 - **Keyboard copying.** [Copy mode](docs/copy-mode.md) holds the scrollback still while you
   search and select with Vim keys.
 - **Every tab at once.** The overview zooms out to a live grid of all your tabs, with a dot for
@@ -41,7 +43,7 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
   the port and opens it in your browser. See [port forwarding](docs/port-forwarding.md).
 - **Several servers.** Connect to Rex on this computer, over Tailscale, or through SSH. See
   [SSH hosts](docs/ssh-hosts.md).
-- **Made to look at.** Themes, a see-through window with your desktop's blur, and ten GLSL
+- **Made to look at.** Themes, a see-through window with your desktop's blur, and GLSL
   shaders, from a CRT to a cursor that smears as it moves.
 
 | Agent Board | Overview |
@@ -81,9 +83,9 @@ Rebuild your system as usual. The package installs the `renux` command and a des
 
    | Distribution | Command |
    |---|---|
-   | Fedora | `sudo dnf install gtk4-devel libadwaita-devel librsvg2-devel poppler-glib-devel md4c-devel tree-sitter-devel` |
-   | Debian, Ubuntu | `sudo apt install libgtk-4-dev libadwaita-1-dev librsvg2-dev libpoppler-glib-dev libmd4c-dev libtree-sitter-dev` |
-   | Arch Linux | `sudo pacman -S gtk4 libadwaita librsvg poppler-glib md4c tree-sitter` |
+   | Fedora | `sudo dnf install gtk4-devel libadwaita-devel librsvg2-devel poppler-glib-devel md4c-devel tree-sitter-devel libepoxy-devel fontconfig-devel wayland-devel` |
+   | Debian, Ubuntu | `sudo apt install libgtk-4-dev libadwaita-1-dev librsvg2-dev libpoppler-glib-dev libmd4c-dev libtree-sitter-dev libepoxy-dev libfontconfig-dev libwayland-dev` |
+   | Arch Linux | `sudo pacman -S gtk4 libadwaita librsvg poppler-glib md4c tree-sitter libepoxy fontconfig wayland` |
 
 2. Build and install into `~/.local`, which puts the program, its desktop entry and its icon
    where your desktop looks for them:
@@ -98,8 +100,28 @@ Rebuild your system as usual. The package installs the `renux` command and a des
    computer, it connects to the Rex server here, and starts it if it isn't running. Otherwise
    it asks for your Rex server's address.
 
-`renux --toggle` shows or hides the running window, for a desktop shortcut.
-Settings are kept in `~/.config/renux`.
+`renux --toggle` shows or hides the running window, for a desktop shortcut. If you started
+Renux more than once, it keeps to one of them and moves to another when that one quits.
+
+Settings, themes and icons are kept in `~/.config/renux`. `settings.ini` and the theme files can
+be links into a dotfiles folder: saving writes the file the link leads to and keeps the link. The
+folders you used recently are in `~/.local/state/renux/state.ini`.
+
+### macOS
+
+Renux is made for Linux. It can be built on a Mac too, but that is only used for development:
+there is no package, and it is hardly tested. Install the libraries with
+`brew install gtk4 libadwaita librsvg md4c tree-sitter libepoxy pkgconf`, then build it as above.
+
+These don't work on macOS:
+
+- The Browser pane and PDF previews.
+- Keeping a single window ready with `renux --prepare-single` and `renux-single`.
+- Grouping spawned windows, and tracking GitHub pull requests.
+- **Sharp gaps** between panes without a window background.
+
+If Renux crashes on a Mac while connected to an [SSH host](docs/ssh-hosts.md), its `ssh`
+process can keep running. End it in Activity Monitor.
 
 ## Single-window mode
 
@@ -112,7 +134,8 @@ shells that use that shortcut. Single-key shortcuts still work.
 For faster launches on Linux, run `renux --prepare-single` once at desktop login and
 bind `renux-single` to your shortcut. This keeps one hidden window ready without
 connecting to Rex or starting a shell. Opening a local window uses it and prepares
-the next one. If none is ready, `renux-single` starts Renux normally. The launcher also
+the next one. If none is ready, `renux-single` starts Renux normally. After an upgrade, the
+hidden window makes way for one of the new version in about a minute. The launcher also
 accepts a full window ID, just like `renux --single`.
 
 To open an existing Rex window, choose **Open in Single Window** from its **⋯** menu
@@ -155,11 +178,12 @@ rex.bind("ctrl+a>shift+o", "client.overview.toggle") -- every tab at once
 In **Settings → Blocks**, choose whether to pick a block for new splits, the first pane
 of a new window, or both. Use your usual split or new-window binding, then click a block
 or move with `h` `j` `k` `l` or the arrow keys. `Enter` opens the selection and `Esc`
-cancels without creating anything.
+cancels without creating anything, even while a chosen split is still opening.
 
 The visibility switches only change the picker. Agents, Rex commands and explicit
 launches can still open hidden blocks. Hide everything to skip the picker and open a
 terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
+The picker leaves out Markdown and Browser on hosts that cannot open them.
 File Browser and Viewer use Rex's own blocks.
 
 **Browser** uses [Chromium](docs/blocks/browser.md) inside a local pane with
@@ -237,6 +261,14 @@ Under **Agent Board · Local Repositories**, project names, branches and Git cha
 summaries are independent switches. Project names enable **By project**, which keeps linked
 Git worktrees together. The summary counts tracked changes since the last commit across the
 whole checkout, not just an individual agent's edits. Untracked files are excluded.
+Renux ignores the hooks, file watchers and diff tools a repository sets up for itself. A
+repository whose own settings define content filters gets no summary, because Git would run
+them. Filters in your own Git settings, such as Git LFS, still work.
+
+On the board, the arrow keys or `h` `j` `k` `l` move between cards and Enter goes to one.
+`s` groups the cards by session, then by host, then by project if that is on, then not at
+all. In the activity panel, `s` switches between priority and session, and `i` shows or
+hides idle programs.
 
 On Linux, enable **Developer → Views → Agent board** to reveal **Track GitHub pull
 requests** under **Agent Board · Local Repositories**. It’s off by default. With it on,
@@ -266,12 +298,14 @@ closure. They’re kept in memory and cleared when tracking or the board is disa
 
 In the overview, the arrow keys or `h` `j` `k` `l` move between tabs, Enter goes to one and
 Escape goes back. `x` closes the tab the ring is on, `c` opens a new tab in its session and
-goes to it, and `s` groups the tabs by session, then by host, then not at all.
+goes to it, and `s` groups the tabs by session, then by host, then not at all. With many
+tabs, only the ones nearest the ring are live. The others show their last picture, or a
+plain card, until you move closer.
 
 The command palette also offers **Mute or unmute tab**, **Switch host**, **Remove host…**,
 and **Refresh sessions**, plus clipboard and pane-management commands. Muting silences a
 tab's notifications, activity sounds and launcher badge for this run, without hiding its
-activity. Removing a host asks first and leaves its sessions running. See
+activity. **Remove host…** asks first and leaves the host's sessions running. See
 [the action audit](docs/action-coverage.md) for coverage and platform differences.
 
 **Close Session…** asks for confirmation before ending every program in the current session.
@@ -316,9 +350,9 @@ See [port forwarding](docs/port-forwarding.md) for requirements and limitations.
 
 ## Building
 
-You need Zig 0.17, GTK 4, libadwaita, librsvg 2.59+, md4c, Tree-sitter and poppler-glib,
-with their development files. The Markdown highlighter uses locally installed grammars;
-missing languages fall back to plain code.
+You need Zig 0.17, GTK 4, libadwaita, librsvg 2.59+, md4c, Tree-sitter, poppler-glib,
+libepoxy, fontconfig and the Wayland client library, with their development files. The
+Markdown highlighter uses locally installed grammars; missing languages fall back to plain code.
 On x86-64 or ARM64 Linux with Nix flakes enabled, run `nix develop` in the checkout to get these dependencies.
 
 ```sh
@@ -330,8 +364,11 @@ zig build test
 The program is `zig-out/bin/renux`. Add `-Ddev` for the development hooks: screenshots, the
 test script and the frame log.
 
+Every pull request that changes more than the docs is built and unit-tested with Nix. To run
+the same tests, use `nix build -L .#checks.x86_64-linux.tests`.
+
 For [inline Chromium](docs/blocks/browser.md#build-and-check), install the additional
-Wayland dependencies and build with `-Dchromium=true`. Builds without the
+Wayland dependencies and build with `-Dchromium=true`, on Linux only. Builds without the
 renderer omit Browser from the picker.
 
 `zig build test-upload` checks file uploads against a disposable local Rex server. It needs

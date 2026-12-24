@@ -14,6 +14,8 @@ const graphene = @import("graphene");
 
 var window: ?*gtk.Window = null;
 var step: usize = 0;
+/// The wait before a round of samples, then the round itself.
+var source: c_uint = 0;
 
 /// The kinds of drawing a dialog uses, each tried under the ways GTK clips: not at all, to a
 /// rectangle, to a rounded one, and through a mask (as for a rounded card inside a rounded
@@ -25,7 +27,7 @@ const clips = 5;
 pub fn start(win: *gtk.Window) void {
     if (window != null) return;
     window = win;
-    _ = glib.timeoutAdd(700, &begin, null);
+    schedule(700);
 }
 
 /// Runs the samples again. Going into or out of full screen can leave the window with a new
@@ -33,13 +35,18 @@ pub fn start(win: *gtk.Window) void {
 /// would then stall while they are all built at once; this rebuilds them quietly instead.
 /// Where the context was kept, every sample is already built and this costs next to nothing.
 pub fn again() void {
-    if (window == null) return;
+    if (window != null) schedule(900);
+}
+
+/// Starts from the first sample after `delay`, in place of a round still waiting or under way.
+fn schedule(delay: c_uint) void {
+    if (source != 0) _ = glib.Source.remove(source);
     step = 0;
-    _ = glib.timeoutAdd(900, &begin, null);
+    source = glib.timeoutAdd(delay, &begin, null);
 }
 
 fn begin(_: ?*anyopaque) callconv(.c) c_int {
-    _ = glib.idleAdd(&one, null);
+    source = glib.idleAdd(&one, null);
     return 0;
 }
 
@@ -53,9 +60,16 @@ fn ink(r: f32, g: f32, b: f32, a: f32) gdk.RGBA {
 
 /// One sample per turn of the main loop, so no turn is held up for long.
 fn one(_: ?*anyopaque) callconv(.c) c_int {
-    const win = window orelse return 0;
-    if (step >= kinds * clips) return 0;
-    const renderer = win.as(gtk.Native).getRenderer() orelse return 0;
+    if (drawNext()) return 1;
+    source = 0;
+    return 0;
+}
+
+/// Whether there may be more to draw.
+fn drawNext() bool {
+    const win = window orelse return false;
+    if (step >= kinds * clips) return false;
+    const renderer = win.as(gtk.Native).getRenderer() orelse return false;
     const kind = step / clips;
     const clip = step % clips;
     step += 1;
@@ -92,11 +106,11 @@ fn one(_: ?*anyopaque) callconv(.c) c_int {
     if (clip != 0) pushed += 1;
     sample(sn, kind, win);
     for (0..pushed) |_| sn.pop();
-    const node = sn.freeToNode() orelse return 1;
+    const node = sn.freeToNode() orelse return true;
     defer node.unref();
     const texture = renderer.renderTexture(node, &box(0, 0, 64, 64));
     texture.as(gobject.Object).unref();
-    return 1;
+    return true;
 }
 
 fn sample(sn: *gtk.Snapshot, kind: usize, win: *gtk.Window) void {

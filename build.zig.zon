@@ -16,6 +16,7 @@
         "build.zig.zon",
         "src",
         "data",
-        "scripts/rex_blocks/web",
+        "scripts",
+        "LICENSE",
     },
 }

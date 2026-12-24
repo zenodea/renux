@@ -10,36 +10,39 @@ fn pidPath(buf: []u8) ?[:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "{s}/renux.pid", .{std.mem.span(glib.getUserRuntimeDir())}, 0) catch null;
 }
 
-/// The process ID file, held open and locked for as long as this Renux runs. The lock, which the
-/// system drops when the process ends however it ends, is what says the ID in the file is a
-/// live Renux and not a number some other program has since been given.
+/// The process ID file, held open for as long as this Renux runs. Its lock, which the system
+/// drops when the process ends however it ends, is what says the ID in the file is a live Renux
+/// and not a number some other program has since been given. The file itself stays: removing it
+/// would leave a waiting Renux holding the lock of a file nobody else can find.
 var pid_fd: std.c.fd_t = -1;
 
-/// Makes this process the one `renux --toggle` reaches, unless a running Renux already is.
+/// Makes this process the one `renux --toggle` reaches, or the next one once the Renux that is
+/// has quit.
 pub fn claimToggle() void {
     if (pid_fd >= 0) return;
     var buf: [512]u8 = undefined;
     const path = pidPath(&buf) orelse return;
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(c_uint, 0o600));
     if (fd < 0) return;
-    if (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) {
-        _ = std.c.close(fd);
-        return;
-    }
-    var nbuf: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&nbuf, "{d}\n", .{std.c.getpid()}) catch "";
-    _ = std.c.ftruncate(fd, 0);
-    _ = std.c.write(fd, text.ptr, text.len);
     pid_fd = fd;
+    if (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) == 0) return writePid(fd);
+    const thread = std.Thread.spawn(.{}, awaitToggle, .{fd}) catch return;
+    thread.detach();
 }
 
-/// Gives the toggle up as Renux quits.
-fn releaseToggle() void {
-    if (pid_fd < 0) return;
-    var buf: [512]u8 = undefined;
-    if (pidPath(&buf)) |path| _ = std.c.unlink(path.ptr);
-    _ = std.c.close(pid_fd);
-    pid_fd = -1;
+fn awaitToggle(fd: std.c.fd_t) void {
+    while (true) switch (std.c.errno(std.c.flock(fd, std.c.LOCK.EX))) {
+        .SUCCESS => return writePid(fd),
+        .INTR => {},
+        else => return,
+    };
+}
+
+fn writePid(fd: std.c.fd_t) void {
+    var buf: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}\n", .{std.c.getpid()}) catch return;
+    _ = std.c.ftruncate(fd, 0);
+    _ = std.c.write(fd, text.ptr, text.len);
 }
 
 /// The running Renux that `--toggle` should reach, if there is one.
@@ -50,7 +53,7 @@ fn toggleTarget() ?std.c.pid_t {
     if (fd < 0) return null;
     defer _ = std.c.close(fd);
     // Getting the lock means no Renux holds it: the file was left by one that has gone.
-    if (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) == 0) return null;
+    if (std.c.flock(fd, std.c.LOCK.SH | std.c.LOCK.NB) == 0) return null;
     var text: [32]u8 = undefined;
     const n = std.c.read(fd, &text, text.len);
     if (n <= 0) return null;
@@ -66,6 +69,10 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--prepare-single")) {
+            if (@import("builtin").os.tag != .linux) {
+                std.debug.print("renux --prepare-single only works on Linux\n", .{});
+                std.process.exit(2);
+            }
             single = .standby;
             break;
         }
@@ -106,9 +113,9 @@ pub fn main(init: std.process.Init) !void {
     const code = app.run();
     @import("rex/forward.zig").shutdown();
     @import("rex/fetch.zig").shutdown();
+    @import("ui/peek.zig").shutdown();
     // A setting changed in the last second is still waiting to be written.
     @import("settings/settings.zig").flush();
-    releaseToggle();
     std.process.exit(@intCast(code));
 }
 
@@ -123,14 +130,11 @@ test {
     _ = @import("rex/ssh.zig");
     _ = @import("terminal/term.zig");
     _ = @import("terminal/copymode.zig");
-    _ = @import("blocks/nvim/grid.zig");
-    _ = @import("blocks/nvim/chrome.zig");
-    _ = @import("blocks/nvim/renderer.zig");
-    _ = @import("blocks/markdown/caret.zig");
-    _ = @import("blocks/markdown/flash.zig");
-    _ = @import("blocks/markdown/scroll.zig");
+    _ = @import("blocks/blocks.zig");
+    _ = @import("ui/block_picker.zig");
     _ = @import("rex/control.zig");
     _ = @import("util/json.zig");
+    _ = @import("util/draw.zig");
     _ = @import("rex/view.zig");
     _ = @import("rex/lineage.zig");
     _ = @import("rex/stream.zig");
@@ -161,6 +165,9 @@ test {
     _ = @import("ui/board_git.zig");
     _ = @import("ui/reorder.zig");
     _ = @import("ui/sidebar_tools.zig");
+    _ = @import("ui/block_picker.zig");
+    _ = @import("ui/filterdialog.zig");
+    _ = @import("ui/workspace.zig");
     _ = @import("settings/settings.zig");
     _ = @import("theme/themes.zig");
     _ = @import("settings/settings_window.zig");

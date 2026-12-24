@@ -6,6 +6,7 @@ const gio = @import("gio");
 const control = @import("../../rex/control.zig");
 const Server = @import("../../rex/server.zig").Server;
 const keys = @import("../../terminal/keys.zig");
+const termview = @import("../../terminal/termview.zig");
 const Editor = @import("block.zig").Editor;
 const scrolling = @import("scroll.zig");
 const grid = @import("grid.zig");
@@ -122,6 +123,7 @@ pub fn attach(e: *Editor) void {
     _ = gtk.GestureClick.signals.released.connect(click, *Editor, &release, e, .{});
     root.addController(click.as(gtk.EventController));
     const motion = gtk.EventControllerMotion.new();
+    _ = gtk.EventControllerMotion.signals.enter.connect(motion, *Editor, &onEnter, e, .{});
     _ = gtk.EventControllerMotion.signals.motion.connect(motion, *Editor, &onMotion, e, .{});
     root.addController(motion.as(gtk.EventController));
 }
@@ -172,7 +174,7 @@ pub fn enqueue(e: *Editor, ev: Event) void {
 fn mouse(e: *Editor, ctl: *gtk.EventController, button: []const u8, action: []const u8) void {
     const hit = e.paint.hit(e.x, e.y);
     if (std.mem.eql(u8, button, "move")) {
-        if (hit.popup != null or (e.chrome.top_rows != 0 and e.y - e.paint.pad_y < e.paint.cell_h)) {
+        if (hit.popup != null or hit.chrome or (e.chrome.top_rows != 0 and e.y - e.paint.pad_y < e.paint.cell_h)) {
             e.hover = null;
             return;
         }
@@ -184,6 +186,16 @@ fn mouse(e: *Editor, ctl: *gtk.EventController, button: []const u8, action: []co
     // X11 pointer events can carry only Mod4 for Super.
     if (@import("builtin").os.tag == .linux and state & (1 << 6) != 0) mods |= keys.super;
     enqueue(e, .{ .button = button, .action = action, .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col });
+}
+
+// Neovim marks a hyperlink with a highlight. Ctrl+click opens it, as in the terminal.
+fn linkAt(e: *Editor, click: *gtk.GestureClick, hit: Hit) ?[:0]const u8 {
+    const mods = keys.modsFromGdk(@bitCast(click.as(gtk.EventController).getCurrentEventState()));
+    if (mods & keys.ctrl == 0 or hit.popup != null or hit.chrome) return null;
+    if (click.as(gtk.GestureSingle).getCurrentButton() != 1) return null;
+    const g = e.model.grid(@intCast(hit.grid)) orelse return null;
+    if (hit.row >= g.rows or hit.col >= g.cols) return null;
+    return e.model.url(g.cells[hit.row * g.cols + hit.col].hl);
 }
 
 fn press(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callconv(.c) void {
@@ -205,6 +217,8 @@ fn press(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callcon
     }
     const hit = e.paint.hit(x, y);
     if (hit.popup) |index| return enqueue(e, .{ .popup = index });
+    // The release opens a link, so Neovim never hears of the click.
+    if (hit.chrome or linkAt(e, click, hit) != null) return;
     const button = click.as(gtk.GestureSingle).getCurrentButton();
     if (!e.model.mouse_on) {
         if (button == 1) e.paint.selection = Selection.start(&e.model, hit);
@@ -231,8 +245,20 @@ fn release(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callc
         e.root.queueDraw();
         return;
     }
-    mouse(e, click.as(gtk.EventController), e.button orelse return, "release");
+    const button = e.button orelse {
+        const url = linkAt(e, click, e.paint.hit(x, y)) orelse return;
+        const col = @max(0, x - termview.pad_x) / e.term.cell_w;
+        const row = @max(0, y - termview.pad_y) / e.term.cell_h;
+        return e.term.previewLink(url, .{ @intFromFloat(@min(col, 9999)), @intFromFloat(@min(row, 9999)) });
+    };
+    mouse(e, click.as(gtk.EventController), button, "release");
     e.button = null;
+}
+
+// A tab switch or a new layout can put this view under a pointer that never moves.
+fn onEnter(_: *gtk.EventControllerMotion, x: f64, y: f64, e: *Editor) callconv(.c) void {
+    e.x = x;
+    e.y = y;
 }
 
 fn onMotion(ctl: *gtk.EventControllerMotion, x: f64, y: f64, e: *Editor) callconv(.c) void {

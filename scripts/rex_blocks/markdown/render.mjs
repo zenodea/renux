@@ -33,13 +33,24 @@ async function math() {
     return adaptor.outerHTML(svg);
 }
 
+// The library expects one statement per line and reads A-->B as a node named A--. End statements at
+// ';' and space out links, but leave labels, comments and entity codes such as #59; alone.
+const kept = /^[ \t]*%%.*|"[^"\n]*"|\[[^\]\n]*\]|\([^)\n]*\)|\{[^}\n]*\}|\|[^|\n]*\||(?<=\w)>[^\]\n]*\]|(?<!:\s*)#\w+;/;
+const labelled = /(?<![-=])(<?(?:--|==|-\.))(?![-=.>]|[ox][ \t])([^\n]*?)(-->|---|\.->|-\.-|==>|===)/;
+const link = /(?<=\w)(?:-->|---(?![->])|-\.->?)/;
+const tokens = new RegExp(`(${kept.source})|${labelled.source}|(${link.source})|;`, 'gm');
+
+function statements(text) {
+    return text.replace(tokens, (_, keep, open, label, close, arrow) => {
+        if (keep) return keep;
+        if (open) return ` ${open} ${label.trim()} ${close}`;
+        return arrow ? ` ${arrow}` : '\n';
+    });
+}
+
 async function diagram() {
     const {renderMermaidSVG} = await import('beautiful-mermaid');
-    // The library otherwise parses A-->B as a node named A-- and expects one statement per line.
-    const input = /^\s*(?:graph|flowchart)\s/i.test(source)
-        ? source.replace(/("[^"\n]*"|\[[^\]\n]*\])|;|(?<=\w)-->/g,
-            (match, label) => label ?? (match === ';' ? '\n' : ' -->'))
-        : source;
+    const input = /^\s*(?:graph|flowchart)\s/i.test(source) ? statements(source) : source;
     const svg = renderMermaidSVG(input, {transparent: true, interactive: false});
     // Replace the library's web font import and CSS variables with standalone SVG paints.
     const muted = dark ? '#aeb8c6' : '#505865';
@@ -54,6 +65,12 @@ async function diagram() {
         .replace(/var\(--([\w-]+)\)/g, (value, key) => colors[key] ?? value);
 }
 
-const output = kind === 'math' ? await math() : await diagram();
+let output;
+try {
+    output = kind === 'math' ? await math() : await diagram();
+} catch (error) {
+    // Tell assets.py whether packages are missing (20) or the source is wrong.
+    process.exit(error?.code === 'ERR_MODULE_NOT_FOUND' ? 20 : 1);
+}
 if (Buffer.byteLength(output) > 6 * 1024 * 1024) process.exit(1);
 process.stdout.write(output);

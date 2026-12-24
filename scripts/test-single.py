@@ -19,7 +19,7 @@ def wait(check):
 renux = str(Path(sys.argv[1]).absolute())
 with tempfile.TemporaryDirectory() as root:
     os.chdir(root)
-    env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY")}
+    env = {k: os.environ[k] for k in ("PATH", "DISPLAY", "XAUTHORITY") if k in os.environ}
     bus = "unix:path=" + root + "/bus"
     env.update(HOME=root, TMPDIR=root, XDG_RUNTIME_DIR=root, REX_RUNTIME_DIR=root,
                GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none", GSETTINGS_BACKEND="memory",
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as root:
             "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames",
         ], env=env, timeout=3)
 
-    daemon = None
+    daemon = standby = None
     server = sp.Popen(["rex", "server", "run", "--listen", url, "--config", root + "/init.lua",
                        "--restore=false", "--state-dir", root + "/state"], env=env, stderr=sp.DEVNULL)
     try:
@@ -85,6 +85,9 @@ with tempfile.TemporaryDirectory() as root:
         assert standby.wait(timeout=5) == 0
         print("Single window: preparation, new session, existing window and refill passed")
     finally:
+        if standby and standby.poll() is None:
+            standby.kill()
+            standby.wait(timeout=5)
         if daemon:
             daemon.terminate()
             daemon.wait(timeout=5)
