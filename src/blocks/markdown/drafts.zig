@@ -26,8 +26,11 @@ pub const Draft = struct {
         errdefer gpa.free(q);
         const c = try gpa.dupe(u8, context);
         errdefer gpa.free(c);
+        return .{ .id = newId(), .quote = q, .context = c, .text = try gpa.dupe(u8, text), .place = place };
+    }
+    pub fn newId() u64 {
         next_id +%= 1;
-        return .{ .id = next_id, .quote = q, .context = c, .text = try gpa.dupe(u8, text), .place = place };
+        return next_id;
     }
     pub fn jsonStringify(d: Draft, jw: anytype) !void {
         const note = .{ .quote = d.quote, .context = d.context, .text = d.text };
@@ -97,21 +100,39 @@ pub const Page = struct {
     notes: std.ArrayList(Draft) = .empty,
     editor: ?Editor = null,
     /// The editor open in a view right now, which has taken `editor`.
-    open: ?*const ?Editor = null,
+    open: ?*@import("review.zig").Review = null,
+    unsaved: bool = false,
+    adopt_from: ?[:0]u8 = null,
 
     /// Writes what has not been shared, or removes the file when nothing is left. False if that failed.
-    pub fn save(p: *const Page) bool {
+    pub fn save(p: *Page) bool {
+        p.unsaved = !p.write();
+        return !p.unsaved;
+    }
+
+    fn write(p: *Page) bool {
         const dir = folder() orelse return false;
         defer gpa.free(dir);
         const f = p.file(dir) orelse return false;
         defer gpa.free(f);
-        var typing = if (p.open) |open| open.* orelse p.editor else p.editor;
+        // Move the old file first. A failed copy-and-unlink would leave a second draft to adopt later.
+        if (p.adopt_from) |old| {
+            if (std.c.rename(old.ptr, f.ptr) != 0) return false;
+            gpa.free(old);
+            p.adopt_from = null;
+        }
+        var typing = if (p.open) |open| open.editing orelse p.editor else p.editor;
         if (typing) |e| if (std.mem.trim(u8, e.note.text, " \r\t\n").len == 0) {
             typing = null;
         };
         if (typing == null and p.notes.items.len == 0) {
-            _ = glib.unlink(f.ptr);
-            return true;
+            return switch (std.c.errno(glib.unlink(f.ptr))) {
+                .SUCCESS, .NOENT => true,
+                else => |err| {
+                    log.warn("review drafts can't be removed: {t}", .{err});
+                    return false;
+                },
+            };
         }
         const text = std.json.Stringify.valueAlloc(gpa, .{
             .server = p.store.server,
@@ -175,7 +196,8 @@ pub const Page = struct {
             const v = saved.value;
             if (!std.mem.eql(u8, v.path, p.path) or !std.mem.eql(u8, v.server, p.store.server) or blocks.mayBeOpen(v.block)) continue;
             p.load(v);
-            if (p.save()) _ = glib.unlink(f.ptr);
+            p.adopt_from = gpa.dupeSentinel(u8, f, 0) catch return;
+            _ = p.save();
             return;
         }
     }
@@ -228,6 +250,8 @@ pub const Store = struct {
         var it = s.pages.iterator();
         while (it.next()) |entry| {
             const p = entry.value_ptr.*;
+            if (p.unsaved and !(s.closed and p.path.len == 0)) _ = p.save();
+            if (p.adopt_from) |old| gpa.free(old);
             if (p.editor) |e| e.free();
             p.editor = null;
             for (p.notes.items) |note| note.free();

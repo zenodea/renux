@@ -49,6 +49,7 @@ const Blocks = struct {
 
 pub const Review = struct {
     doc: *Document,
+    server: *Server,
     panel: *gtk.Widget,
     head: *gtk.Widget,
     reveal: *gtk.Revealer,
@@ -162,7 +163,7 @@ pub const Review = struct {
         overlay.addOverlay(tools.as(gtk.Widget));
         const menu = button(header, "Notes", "Review comments on this document", r, toggle);
         _ = input.getBuffer().as(gobject.Object).ref();
-        r.* = .{ .doc = doc, .buffer = input.getBuffer(), .drafts = doc.term.server.markdownDrafts(doc.term.block_id), .panel = panel.as(gtk.Widget), .head = head.as(gtk.Widget), .reveal = reveal, .gutter = gutter, .tools = tools.as(gtk.Widget), .mode = mode, .share = share, .list = list, .editor = reveal.as(gtk.Widget), .input = input, .preview = quote, .menu = menu, .batch = batch.as(gtk.Widget), .history = history };
+        r.* = .{ .doc = doc, .server = doc.term.server, .buffer = input.getBuffer(), .drafts = doc.term.server.markdownDrafts(doc.term.block_id), .panel = panel.as(gtk.Widget), .head = head.as(gtk.Widget), .reveal = reveal, .gutter = gutter, .tools = tools.as(gtk.Widget), .mode = mode, .share = share, .list = list, .editor = reveal.as(gtk.Widget), .input = input, .preview = quote, .menu = menu, .batch = batch.as(gtk.Widget), .history = history };
         return r;
     }
 
@@ -243,7 +244,7 @@ pub const Review = struct {
     // Another view of the same block can have opened its own editor since.
     fn leavePage(r: *Review) void {
         const page = r.page orelse return;
-        if (page.open == &r.editing) page.open = null;
+        if (page.open == r) page.open = null;
     }
     fn park(r: *Review) void {
         if (r.editing == null) return r.stopSaving();
@@ -267,7 +268,10 @@ pub const Review = struct {
         editor.note.text = owned;
     }
     fn typed(_: *gtk.TextBuffer, r: *Review) callconv(.c) void {
-        if (r.editing != null and r.save_timer == 0) r.save_timer = glib.timeoutAdd(1000, &saveTyped, r);
+        const e = if (r.editing) |*editor| editor else return;
+        // A restored reply can change before the old request completes, even before autosave.
+        if (e.reply != null) e.note.id = Draft.newId();
+        if (r.save_timer == 0) r.save_timer = glib.timeoutAdd(1000, &saveTyped, r);
     }
     fn saveTyped(data: ?*anyopaque) callconv(.c) c_int {
         const r: *Review = @ptrCast(@alignCast(data.?));
@@ -283,7 +287,9 @@ pub const Review = struct {
     fn save(r: *Review) void {
         r.stopSaving();
         r.readInput();
-        if (r.page) |page| _ = page.save();
+        const page = r.page orelse return;
+        const warned = page.unsaved;
+        if (!page.save() and !warned and !r.dead) r.doc.term.server.notifyMessage("Can't save notes to disk. Copy your edits before quitting.");
     }
     pub fn load(r: *Review, path: []const u8, inline_id: []const u8) void {
         const page = r.drafts.page(path, Blocks{ .server = r.doc.term.server });
@@ -297,6 +303,7 @@ pub const Review = struct {
             r.shared = null;
         }
         if (new_file) {
+            const previous = r.page;
             const unfinished = r.editing != null and r.buffer.getCharCount() != 0;
             r.park();
             r.doc.followFocus(true);
@@ -319,7 +326,8 @@ pub const Review = struct {
                 if (!r.doc.term.active_pane) if (focused) |w| {
                     _ = w.grabFocus();
                 };
-            } else if (unfinished) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
+            } else if (unfinished and !previous.?.unsaved) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
+            if (page.unsaved and !page.save()) r.doc.term.server.notifyMessage("Can't save notes to disk. Copy your edits before quitting.");
         } else if (new_text) {
             gpa.free(r.inline_id);
             r.inline_id = gpa.dupe(u8, inline_id) catch @panic("out of memory");
@@ -408,8 +416,8 @@ pub const Review = struct {
         return std.mem.indexOfScalar(u64, r.sent.items, id) != null;
     }
     // What the host accepted is no longer a draft, even if this view has moved on or closed since.
-    fn forgetSent(r: *Review) void {
-        const page = r.sent_from orelse return;
+    fn forgetSent(r: *Review) bool {
+        const page = r.sent_from orelse return true;
         var i = page.notes.items.len;
         while (i > 0) {
             i -= 1;
@@ -419,25 +427,30 @@ pub const Review = struct {
             e.free();
             page.editor = null;
         };
-        _ = page.save();
+        if (page.open) |view| {
+            if (r.isSent(view.editing.?.note.id)) view.closeEditor() else view.readInput();
+        }
+        return page.save();
     }
     fn received(r: *Review, result: control.Result) void {
         const action = r.pending.?;
         r.pending = null;
         const accepted = result == .ok;
-        if (accepted) r.forgetSent();
-        if (r.dead) return if (!r.fetching) r.free();
-        if (action == .reply) {
-            r.input.setEditable(1);
-            if (accepted) if (r.editing) |e| if (r.isSent(e.note.id)) r.closeEditor();
+        const saved = !accepted or action == .resolve or r.forgetSent();
+        // A reply can arrive after the document widget has gone away.
+        if (!r.dead or r.server.isLive()) {
+            if (!saved) r.server.notifyMessage("Shared, but local drafts couldn't be updated. They may reappear after restart.");
+            if (!accepted) r.server.notifyMessage(result.err.message);
         }
+        if (r.dead) return if (!r.fetching) r.free();
+        if (action == .reply) r.input.setEditable(1);
         if (r.stale) {
             r.stale = false;
             if (accepted and !r.doc.retired) r.refresh();
             return;
         }
-        if (!accepted) return r.doc.term.server.notifyMessage(result.err.message);
-        if (action == .publish) r.doc.term.server.notifyMessage("Notes shared on this document");
+        if (!accepted) return;
+        if (action == .publish and saved) r.doc.term.server.notifyMessage("Notes shared on this document");
         _ = r.take(result.ok);
         r.leaveNote();
         r.refresh();
@@ -727,8 +740,9 @@ pub const Review = struct {
             e.free();
             return r.doc.term.server.notifyMessage("Finish the current note first");
         }
+        r.buffer.setText(@ptrCast(e.note.text.ptr), @intCast(e.note.text.len));
         r.editing = e;
-        r.page.?.open = &r.editing;
+        r.page.?.open = r;
         // A just-inserted text view has no allocation yet. Let the reveal
         // finish before deciding whether the viewport needs to move at all.
         r.doc.beginEdit();
@@ -739,7 +753,6 @@ pub const Review = struct {
         r.history.as(gtk.Widget).setVisible(0);
         r.input.as(gtk.Widget).setTooltipText(if (e.reply != null) "Enter sends a shared reply · Shift+Enter inserts a line · Esc cancels" else "Enter saves locally · Shift+Enter inserts a line · Esc cancels");
         r.showQuote(e);
-        r.input.getBuffer().setText(@ptrCast(e.note.text.ptr), @intCast(e.note.text.len));
         r.batch.setVisible(0);
         r.editor.setCanTarget(1);
         r.editor.setVisible(1);
@@ -760,13 +773,13 @@ pub const Review = struct {
     fn finishClose(r: *Review) void {
         r.editor.setVisible(0);
         r.panel.setVisible(0);
-        r.input.getBuffer().setText("", 0);
+        if (r.editing == null) r.buffer.setText("", 0);
         r.doc.syncCaret();
     }
     fn closeEditor(r: *Review) void {
         _ = r.doc.term.widget().grabFocus();
+        r.stopSaving();
         r.discard();
-        r.save();
         r.doc.followFocus(true);
         // Keep the text and its height until the revealer has slid shut.
         r.editor.setCanTarget(0);
@@ -775,7 +788,16 @@ pub const Review = struct {
         passages.restore(r.root());
     }
     fn cancel(r: *Review) void {
-        if (r.pending != .reply or r.stale) r.closeEditor();
+        if (r.pending == .reply and !r.stale) return;
+        r.closeEditor();
+        if (!r.page.?.save()) r.doc.term.server.notifyMessage("Can't remove the saved edit. It may reappear after restart.");
+    }
+    fn saveClosed(r: *Review) bool {
+        r.leavePage();
+        if (r.page.?.save()) return true;
+        r.page.?.open = r;
+        r.doc.term.server.notifyMessage("Can't save notes to disk. Press Enter to retry or copy your edits.");
+        return false;
     }
     fn saveNote(r: *Review) void {
         const e = r.editing orelse return;
@@ -796,17 +818,25 @@ pub const Review = struct {
             if (draft.id == e.draft_id) break i;
         } else null;
         if (text.len == 0) {
-            if (existing) |i| drafts.orderedRemove(i).free();
+            const removed = if (existing) |i| drafts.orderedRemove(i) else null;
+            if (!r.saveClosed()) {
+                if (removed) |note| drafts.insertAssumeCapacity(existing.?, note);
+                return;
+            }
+            if (removed) |note| note.free();
             r.active = null;
             r.closeEditor();
             return r.refresh();
         }
         if (drafts.items.len >= 64 and existing == null) return r.doc.term.server.notifyMessage("Share or delete drafts before adding more");
         const note = Draft.init(e.note.quote, e.note.context, text, e.note.place) catch return;
-        if (existing) |i| {
-            drafts.items[i].free();
-            drafts.items[i] = note;
-        } else drafts.append(gpa, note) catch return note.free();
+        const old = if (existing) |i| drafts.items[i] else null;
+        if (existing) |i| drafts.items[i] = note else drafts.append(gpa, note) catch return note.free();
+        if (!r.saveClosed()) {
+            if (old) |previous| drafts.items[existing.?] = previous else _ = drafts.pop();
+            return note.free();
+        }
+        if (old) |previous| previous.free();
         r.active = existing orelse drafts.items.len - 1;
         r.closeEditor();
         if (passages.isVisual(r.root())) passages.clear(r.root());
@@ -908,3 +938,92 @@ pub const Review = struct {
         return true;
     }
 };
+
+test "Markdown keeps edits through late replies and failed disk updates" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    const adw = @import("adw");
+    adw.init();
+    const dir = glib.Dir.makeTmp("renux-review-XXXXXX", null) orelse return error.SkipZigTest;
+    defer glib.free(dir);
+    private.test_dir = std.mem.span(dir);
+    defer private.test_dir = null;
+    const server = try gpa.create(Server);
+    server.* = .{ .url = try gpa.dupe(u8, "unix:///test"), .client_label = &.{} };
+    defer server.destroy();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const box = gtk.Box.new(.vertical, 0);
+    window.setChild(box.as(gtk.Widget));
+    const tv = try @import("../../terminal/termview.zig").TermView.create(server, "session", "block");
+    box.append(tv.widget());
+    var doc: Document = .{ .term = tv, .root = box.as(gtk.Widget), .path = undefined, .scroll = gtk.ScrolledWindow.new(), .clamp = adw.Clamp.new() };
+    doc.clamp.setChild(gtk.Box.new(.vertical, 0).as(gtk.Widget));
+    const r = Review.create(&doc, box, box);
+    doc.review = r;
+    defer r.destroy();
+    r.load("/a.md", "");
+    r.compose(.{ .note = try Draft.init("quote", "", "sent", .{}), .reply = try gpa.dupe(u8, "thread") });
+    r.pending = .reply;
+    r.sent_from = r.page;
+    try r.sent.append(gpa, r.editing.?.note.id);
+    r.input.setEditable(0);
+    r.load("/b.md", "");
+    r.load("/a.md", "");
+    r.buffer.setText("new text", -1);
+    r.received(.{ .ok = null });
+    try std.testing.expect(r.editing != null);
+    try std.testing.expectEqualStrings("new text", r.editing.?.note.text);
+    r.cancel();
+
+    r.compose(.{ .note = try Draft.init("quote", "", "unchanged", .{}), .reply = try gpa.dupe(u8, "thread") });
+    r.pending = .reply;
+    r.sent.items[0] = r.editing.?.note.id;
+    r.load("/b.md", "");
+    r.load("/a.md", "");
+    r.received(.{ .err = .{ .code = "test", .message = "Reply rejected" } });
+    try std.testing.expectEqualStrings("Reply rejected", server.message.items);
+    try std.testing.expectEqualStrings("unchanged", r.editing.?.note.text);
+    r.pending = .reply;
+    r.load("/b.md", "");
+    r.load("/a.md", "");
+    r.received(.{ .ok = null });
+    try std.testing.expect(r.editing == null);
+
+    // A file in place of the state directory forces writes and removals to fail, even as root.
+    const blocked = try std.fmt.allocPrintSentinel(gpa, "{s}/blocked", .{dir}, 0);
+    defer gpa.free(blocked);
+    try std.testing.expect(glib.fileSetContents(blocked.ptr, "", 0, null) != 0);
+    private.test_dir = blocked;
+    r.compose(.{ .note = try Draft.init("quote", "", "first", .{}) });
+    r.saveNote();
+    try std.testing.expect(r.editing != null and r.local().items.len == 0);
+    try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "retry"));
+    private.test_dir = std.mem.span(dir);
+    r.saveNote();
+    try std.testing.expect(r.editing == null and r.local().items.len == 1);
+    r.show(0);
+    private.test_dir = blocked;
+    r.buffer.setText("replacement", -1);
+    r.saveNote();
+    try std.testing.expect(r.editing != null);
+    try std.testing.expectEqualStrings("first", r.local().items[0].text);
+    r.buffer.setText("", 0);
+    r.saveNote();
+    try std.testing.expect(r.editing != null);
+    try std.testing.expectEqualStrings("first", r.local().items[0].text);
+    private.test_dir = std.mem.span(dir);
+    r.cancel();
+
+    // The host accepted the note. A failed cleanup must not invite another Share.
+    r.pending = .publish;
+    r.sent.clearRetainingCapacity();
+    try r.sent.append(gpa, r.local().items[0].id);
+    private.test_dir = blocked;
+    r.received(.{ .ok = null });
+    try std.testing.expect(r.local().items.len == 0 and r.page.?.unsaved);
+    try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "reappear"));
+    private.test_dir = std.mem.span(dir);
+    r.load("/b.md", "");
+    r.load("/a.md", "");
+    try std.testing.expect(!r.page.?.unsaved);
+}
