@@ -73,7 +73,17 @@ A second test used `rex.plugin{ name = 'notes', command = { '/usr/bin/python3', 
 
 This is opt-in. Use only on a trusted Rex server: clients with block access can read unsaved text, paths, selections and diagnostics and can open files. This is a new block creator, not a way to add methods to existing shells. Plugin restart and server snapshot restoration of editor contents are **not** implemented. Save changes before restarting the plugin or server. Prefer a disposable session for evaluation.
 
-To try it, point the test server's `init.lua` at `plugin.py` on the Rex host. Installing Renux puts it in `share/renux/rex_blocks/` under the install prefix, such as `~/.local/share/renux/rex_blocks/plugin.py`. On a host without Renux, use `scripts/rex_blocks/plugin.py` in a stable, trusted checkout. Replace the absolute path below, keep the plugin's files together, and use a Python 3.11+ interpreter:
+### Enable from Renux on Linux
+
+On first launch choose **Enable** when Renux offers native blocks, or choose **Not Now**. You can come back at any time through **New Block… → Browser** or **Markdown**. The plugin is included with Renux. No Rex configuration changes until you confirm. A running, compatible plugin needs no setup.
+
+Renux checks the selected local Rex socket, process, account, configuration and existing plugins. It validates the change with Rex, keeps an existing `init.lua` beside it as `init.lua.renux-*.bak`, reloads the server configuration for all clients and checks that both blocks are available. It doesn't restart the server. A failed verification restores the file if it hasn't changed. Check `rex server status` and `rex block types --json` before retrying: the server may still be starting the plugin. Renux won't reload again over it.
+
+Use manual setup for a linked or managed config, another plugin, a remote host, or when the local server can't be verified. Never add a second registration to upgrade an existing one.
+
+### Manual setup
+
+Point the server's `init.lua` at `plugin.py` on the Rex host. Installing Renux puts it in `share/renux/rex_blocks/` under the install prefix, such as `~/.local/share/renux/rex_blocks/plugin.py`. On a host without Renux, use `scripts/rex_blocks/plugin.py` in a stable, trusted checkout. Replace the absolute path below, keep the plugin's files together, and use a Python 3.11+ interpreter:
 
 ```lua
 rex.plugin {
@@ -90,7 +100,7 @@ The plugin offers a block only if it finds the block's programs on its `PATH`. F
   command = { '/usr/bin/env', 'PATH=/opt/homebrew/bin:/usr/bin:/bin', 'python3', '-B', '/home/you/.local/share/renux/rex_blocks/plugin.py' },
 ```
 
-`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals, while the picker leaves out Browser and Markdown. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals. The local Linux picker offers setup for Markdown and Browser. Remote hosts never offer Browser creation. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
 
 The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
 

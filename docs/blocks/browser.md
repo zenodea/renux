@@ -77,11 +77,13 @@ The bundled extension and local native messaging host manage tab and document ac
 
 ## Build and check
 
-Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Install `gtk4-x11`, `xkbcommon-x11` and `x11-xcb` development files before building for live X11 keyboard layouts. See the [Nix and Arch instructions](../../README.md#optional-browser-pane-linux). Keep `bin/renux` and `lib/renux/browser-v7/` in the same prefix.
+Browser is part of the normal Linux package. Use **New Block… → Browser** in the sidebar menu. If Renux can't find `chromium` or `chromium-browser` on your PATH, Browser is grayed out. Install Chromium and reopen the picker. Choosing Browser offers [local Rex setup](README.md#native-blocks) when needed. Keep `bin/renux`, `lib/renux/browser-v7/` and `share/renux/rex_blocks/` together. Use Python 3.11 or newer. Update the entire plugin together, not just `plugin.py`. Save work and close plugin panes before restarting the plugin.
+
+For a source build, install development files for wlroots 0.20, Wayland server and protocols, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Install `gtk4-x11`, `xkbcommon-x11` and `x11-xcb` development files before building for live X11 keyboard layouts. See [Linux installation](../../README.md#installing).
 
 ```sh
 pkg-config --modversion wlroots-0.20
-zig build -Dchromium=true -Doptimize=ReleaseFast -p "$HOME/.local"
+zig build -Doptimize=ReleaseFast -p "$HOME/.local"
 python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
@@ -91,6 +93,7 @@ The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a l
 - Set `RENUX_TEST_X11_KEYMAP=1` with `setxkbmap` installed to switch layouts during the test. This is not an IME test.
 - Set `RENUX_TEST_A11Y` to the path of `at-spi-bus-launcher` (on Arch, `/usr/lib/at-spi-bus-launcher`) to disable animations and check accessible names, keyboard focus and Agent expansion on a private accessibility bus. This needs `gdbus` and the AT-SPI bindings for `/usr/bin/python3`.
 - Set `RENUX_TEST_TERMINAL_CLIENT` to the absolute path of a build without Chromium to test a second client joining mid-session.
+- Append `--setup` to exercise missing Chromium, cancellation, consent, backup and opening the first live page through the installed plugin. Run `unshare -Urn -- sh -ec 'ip link set lo up; python3 -IB tests/blocks/setup_native.py'` for configuration and rollback checks.
 - Append `--scale` to the GUI command for a separate test on two nested Sway outputs. It checks the toolbar at 100%, 125%, 150%, 167% and 200%. Install `sway` and `swaymsg` first.
 - Append `--soak 7200` instead for at least two hours with two panes and two HTTP clients. It measures idle CPU, resident memory and time from a scroll to changed pixels, then checks reconnects and cleanup. Memory totals include shared pages more than once.
 

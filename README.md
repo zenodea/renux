@@ -56,7 +56,17 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
 
 ## Installing
 
-You need a Rex server to connect to.
+You need a Rex server to connect to. **Browser is included in Renux on Linux.** To open one,
+connect to a local Rex server, open the sidebar menu and choose **New Block… → Browser**.
+Renux uses your installed Chromium. It won’t start the browser until you open a Browser pane.
+
+On first launch, **Enable** lets Renux register the included native blocks with local Rex.
+**Not Now** leaves your configuration alone. You can enable them later from the block picker.
+Only enable them on a trusted server: clients with block access can see unsaved work.
+See [setup, permissions and upgrades](docs/blocks/README.md#native-blocks).
+
+For a local Arch package or extractable archive, see [Linux packaging](packaging/README.md).
+These are recipes, not published downloads.
 
 ### NixOS
 
@@ -72,20 +82,26 @@ Add `renux` to the arguments of `outputs`. Append this module to your host's `ni
 ```nix
 ({ pkgs, ... }: {
   environment.systemPackages = [ renux.packages.${pkgs.stdenv.hostPlatform.system}.default ];
+  environment.pathsToLink = [ "/share/renux" ];
 })
 ```
 
-Rebuild your system as usual. The package installs the `renux` command and a desktop entry.
+Rebuild your system as usual. The package includes the `renux` command, a desktop entry,
+Python with `msgpack`, and Chromium as a fallback if it isn't already on your PATH.
+`nix build` builds the same package. The old `renux-browser` name is an alias.
 
-### Other Linux distributions
+### Build from source on Linux
 
-1. Install Zig 0.17 and the libraries, with their development files:
+1. Install Zig 0.17, `pkg-config` and the development files below. You'll also need
+   [wlroots **0.20** and its renderer dependencies](docs/blocks/browser.md#build-and-check).
+   Some distribution releases don't package that version yet. For local Browser panes install
+   native `chromium` or `chromium-browser`, Python 3.11+ and a compatible Rex CLI and server.
 
    | Distribution | Command |
    |---|---|
    | Fedora | `sudo dnf install gtk4-devel libadwaita-devel librsvg2-devel poppler-glib-devel md4c-devel tree-sitter-devel libepoxy-devel fontconfig-devel wayland-devel` |
    | Debian, Ubuntu | `sudo apt install libgtk-4-dev libadwaita-1-dev librsvg2-dev libpoppler-glib-dev libmd4c-dev libtree-sitter-dev libepoxy-dev libfontconfig-dev libwayland-dev` |
-   | Arch Linux | `sudo pacman -S gtk4 libadwaita librsvg poppler-glib md4c tree-sitter libepoxy fontconfig wayland` |
+   | Arch Linux | `sudo pacman -S --needed gtk4 libadwaita librsvg poppler-glib md4c tree-sitter libepoxy fontconfig wayland wayland-protocols chromium python pkgconf wlroots0.20 libxkbcommon libxkbcommon-x11 libx11 glib2 libdrm pixman libjpeg-turbo libpng` |
 
 2. Build and install into `~/.local`, which puts the program, its desktop entry and its icon
    where your desktop looks for them:
@@ -106,41 +122,6 @@ Renux more than once, it keeps to one of them and moves to another when that one
 Settings, themes and icons are kept in `~/.config/renux`. `settings.ini` and the theme files can
 be links into a dotfiles folder: saving writes the file the link leads to and keeps the link. The
 folders you used recently are in `~/.local/state/renux/state.ini`.
-
-### Optional Browser pane (Linux)
-
-The default build leaves out the [embedded Browser](docs/blocks/browser.md). To include it:
-
-- **NixOS:** `renux-browser` includes Chromium and Python for the pane. Use this module
-  instead of the one above to make Python and the installed plugin available to Rex too:
-
-  ```nix
-  ({ pkgs, ... }: {
-    environment.systemPackages = [
-      renux.packages.${pkgs.stdenv.hostPlatform.system}.renux-browser
-      pkgs.python3
-    ];
-    environment.pathsToLink = [ "/share/renux" ];
-  })
-  ```
-
-  To build without installing, run `nix build .#renux-browser` in the checkout.
-- **Other Linux distributions:** install native Chromium, Python 3.11+ and the extra
-  [renderer dependencies](docs/blocks/browser.md#build-and-check). For example, on Arch
-  Linux, after installing the usual dependencies, run this in the checkout:
-
-  ```sh
-  sudo pacman -S --needed chromium python pkgconf wlroots0.20 libxkbcommon libxkbcommon-x11 \
-    libx11 glib2 libdrm pixman libjpeg-turbo libpng
-  pkg-config --modversion wlroots-0.20
-  zig build -Dchromium=true -Doptimize=ReleaseFast -p "$HOME/.local"
-  ```
-
-On the local Rex server, [enable the plugin](docs/blocks/README.md#native-blocks) from the
-**same installation**. Use `~/.local/share/renux/rex_blocks/plugin.py` (expand `~` to the
-absolute path), or `/run/current-system/sw/share/renux/rex_blocks/plugin.py` with
-`/run/current-system/sw/bin/python3` on NixOS. Save your work and close plugin panes
-before restarting the plugin after an upgrade.
 
 ### macOS
 
@@ -218,7 +199,8 @@ cancels without creating anything, even while a chosen split is still opening.
 The visibility switches only change the picker. Agents, Rex commands and explicit
 launches can still open hidden blocks. Hide everything to skip the picker and open a
 terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
-The picker leaves out Markdown and Browser on hosts that cannot open them.
+If Chromium is missing, Browser is grayed out. Reopen the picker after installing it. Remote hosts can
+show the same running Browser through Kitty but cannot start a native Browser here.
 File Browser and Viewer use Rex's own blocks.
 
 **Browser** uses [Chromium](docs/blocks/browser.md) inside a local pane with
@@ -402,8 +384,9 @@ test script and the frame log.
 Every pull request that changes more than the docs is built and unit-tested with Nix. To run
 the same tests, use `nix build -L .#checks.x86_64-linux.tests`.
 
-For [inline Chromium](#optional-browser-pane-linux), use the optional Linux build above.
-Builds without the renderer omit Browser from the picker.
+Linux builds include [Browser](docs/blocks/browser.md) by default. Maintainers building a
+terminal-only viewer can pass `-Dchromium=false` to omit the renderer and hide Browser
+in the picker. This does not affect viewing an existing pane through Kitty.
 
 `zig build test-upload` checks file uploads against a disposable local Rex server. It needs
 `rex` (API revision 11 or newer) and Python 3; it does not use your running sessions.
