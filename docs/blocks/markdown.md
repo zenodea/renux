@@ -48,6 +48,8 @@ Keep `markdown/render.mjs`, `package.json`, `package-lock.json`, `node_modules` 
 
 Drag across paragraphs, or press `v` to select the character at the cursor. Use `V` for a whole displayed line. Extend in either direction with a motion: `ve` selects through the end of the word, `v2e` through two word ends, and `Vj` selects two lines. `y` or `Ctrl+C` copies the selection and returns the cursor to its beginning. Escape leaves Visual mode. The reading cursor uses the configured Renux cursor shader; it pauses while the note editor or pane picker has focus. `c` opens a note below the selection, or the sentence at the reading cursor if nothing is selected. **Enter** saves locally, **Shift+Enter** inserts a new line, and Escape cancels. Click a numbered marker to edit a draft directly. Clear the text and press Enter to delete it. Shared threads remain separate: Enter in a reply sends that reply to the thread, and never edits someone else's comment.
 
+If saving fails, keep the editor open and press Enter to retry, or copy your text before leaving. If another window saved a different version of these drafts, Renux stops rather than overwriting or sharing stale text. Copy your edits before pressing Escape to reload the saved version. Outside the editor, open **Notes** to reload. Changes from different windows are not merged automatically.
+
 **Notes** opens the full list at the top of the document. `n` / `N` jump between notes when not searching. Press `Enter` on a highlighted passage to open its note, or type the note number followed by `Enter` (for example `2 Enter`) to open it from anywhere in the reader. Resolved discussions are hidden until **Show resolved**.
 
 | Reading shortcut | Action |
