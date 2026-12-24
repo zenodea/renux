@@ -316,6 +316,10 @@ end})
             query(f'matchdelete({match_id})')
             query("execute('set pumheight=0')")
             wait('multigrid restored', gui)
+            # Multigrid has a shorter PTY than the composed grid. Sending
+            # the image before that pending resize can immediately clear it.
+            wait('multigrid terminal resize', lambda: all(
+                [ui['height'], ui['width']] == size for ui in query('nvim_list_uis()')))
             if query("exists('*nvim_ui_send')"):
                 import base64
                 pixels = base64.b64encode(bytes.fromhex('17cfea') * 64).decode()
