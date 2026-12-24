@@ -47,6 +47,7 @@ struct surface_bridge {
     int fd;
     guint watch;
     uint32_t generation;
+    unsigned dialogs;
     struct capture *visual;
     struct kitty_cache kitty;
 };
@@ -124,6 +125,11 @@ void surface_reset(struct surface_bridge *bridge) {
     forget_tiles(&bridge->kitty, 0);
     if (!++bridge->generation)
         ++bridge->generation;
+}
+
+void surface_suspend(struct surface_bridge *bridge) {
+    surface_reset(bridge); // Invalidate both cached frames and encodes already in flight.
+    bridge->dialogs++;
 }
 
 static void read_tile(struct wlr_surface *surface, int x, int y, void *data) {
@@ -366,7 +372,17 @@ static gboolean request(int fd, GIOCondition cond, gpointer data) {
     if (recv(fd, &r, sizeof r, MSG_TRUNC) != sizeof r)
         goto stop;
     bool ok = false;
-    if (r.op == KITTY_FRAME || r.op == VISUAL) {
+    if (bridge->dialogs) {
+        // The helper has stopped the old stream. Reject its queued input until
+        // its acknowledgement arrives on this same ordered socket.
+        if (r.op == DIALOG_DONE) {
+            bridge->dialogs--;
+            ok = true;
+        }
+    } else if (r.op == KITTY_NAVIGATE) {
+        consume_activation(bridge->picture);
+        ok = true;
+    } else if (r.op == KITTY_FRAME || r.op == VISUAL) {
         if (r.op == VISUAL)
             surface_reset(bridge);
         else if (same_kitty_frame(bridge, &r)) {

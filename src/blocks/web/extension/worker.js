@@ -149,6 +149,20 @@ for (const event of [chrome.tabs.onUpdated, chrome.tabs.onActivated, chrome.tabs
     event.addListener(publish);
 }
 
+// Keep the actual popup tab: replaying a URL would lose the opener, POST data
+// and window.close() used by sign-in flows. Chromium still decides what opens.
+chrome.windows.onCreated.addListener(async win => {
+    if (!windowId || win.type !== 'popup' || win.incognito) return;
+    try {
+        const [tab] = await chrome.tabs.query({windowId: win.id});
+        if (!tab) return;
+        await chrome.tabs.move(tab.id, {windowId, index: -1});
+        await chrome.tabs.update(tab.id, {active: true});
+    } catch {
+        // The compositor closes any extra window that remains.
+    }
+});
+
 // Report downloads to the local GTK bar, where only the user can save one. The host
 // separately confines the filename, size and final destination.
 const downloading = new Set();

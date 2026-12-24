@@ -77,6 +77,7 @@ class Toolbar:
         self.mirroring = None
         self.session = 0
         self.inspecting = False
+        self.dialog = False
         self.inspector_change = asyncio.Event()
         self.downloads = downloads.Downloads(home / 'Downloads', emit, self.send)
         self.writer = None
@@ -107,7 +108,7 @@ class Toolbar:
         return await self.extension(method, args)
 
     async def extension(self, method, args):
-        if self.active is None or self.inspecting:
+        if self.active is None or self.inspecting or self.dialog:
             raise RuntimeError('Page is unavailable')
         self.serial += 1
         future = self.pending = asyncio.get_running_loop().create_future()
@@ -122,14 +123,14 @@ class Toolbar:
 
     async def access(self, mode):
         self.surface.invalidate()
-        allowed = self.actions.available and not self.inspecting
+        allowed = self.actions.available and not self.inspecting and not self.dialog
         self.actions.access(mode if allowed else 'private')
         await self.send(dict(op='agentAccess', mode=self.actions.mode, tabId=self.active))
         await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available,
                              elsewhere=self.actions.elsewhere))
 
     def start_sharing(self):
-        if self.actions.available and not self.inspecting and self.mirroring is None:
+        if self.actions.available and not self.inspecting and not self.dialog and self.mirroring is None:
             self.mirroring = asyncio.create_task(self.share())
 
     async def share(self):
@@ -138,9 +139,10 @@ class Toolbar:
             await self.send(dict(op='sharing', stream=self.session))
 
         async def navigate(command):
+            await self.surface.kitty_navigate()
             await self.send(dict(command, stream=self.session, tabId=self.active))
 
-        while not self.inspecting:
+        while not self.inspecting and not self.dialog:
             self.session += 1
             try:
                 await mirror.run(self.block, self.surface, navigate, started)
@@ -247,6 +249,18 @@ class Toolbar:
         while line := await reader.readline():
             command = json.loads(line)
             op = command['op']
+            if op == 'dialog':
+                self.dialog = command['active']
+                await self.access('private')
+                if self.dialog:
+                    await self.stop_sharing()
+                else:
+                    await self.surface.dialog_done()
+                    if self.connected.is_set():
+                        self.start_sharing()
+                continue
+            if self.dialog:
+                continue
             if op in ('save', 'discard'):
                 await self.downloads.command(op, command['guid'])
                 continue
@@ -290,7 +304,7 @@ async def run(home, chrome, display, block, reader, emit, stop):
         # Fullscreen only covers the private Wayland surface. Unlike kiosk mode,
         # it keeps Chromium's built-in F12 inspector available.
         proc = await asyncio.create_subprocess_exec(
-            chrome, '--ozone-platform=wayland', '--no-first-run', '--no-default-browser-check',
+            chrome, '--ozone-platform=wayland', '--gtk-version=4', '--no-first-run', '--no-default-browser-check',
             '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home, env=env,
             start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,

@@ -19,7 +19,7 @@ from web import actions, runtime, terminal
 
 
 async def permissions():
-    surface = Mock(inspector=AsyncMock(side_effect=TimeoutError))
+    surface = Mock(inspector=AsyncMock(side_effect=TimeoutError), kitty_navigate=AsyncMock(), dialog_done=AsyncMock())
     toolbar = Toolbar(AsyncMock(), Path('.'), 'fixture', surface)
     toolbar.active = 7
     toolbar.send = AsyncMock()
@@ -42,12 +42,29 @@ async def permissions():
         assert toolbar.actions.mode == 'private'
         await toolbar.access('control')
         assert toolbar.actions.mode == 'control'
+        surface.kitty_navigate.assert_awaited_once()
+        toolbar.connected.set()
+        commands = asyncio.StreamReader()
+        commands.feed_data(b'{"op":"dialog","active":true}\n{"op":"agentAccess","mode":"control","tabId":7}\n')
+        commands.feed_eof()
+        await toolbar.commands(commands)
+        toolbar.start_sharing()
+        assert toolbar.actions.mode == 'private' and toolbar.mirroring is None
+        surface.dialog_done.assert_not_awaited()
+        live.clear()
+        commands = asyncio.StreamReader()
+        commands.feed_data(b'{"op":"dialog","active":false}\n')
+        commands.feed_eof()
+        await toolbar.commands(commands)
+        await asyncio.wait_for(live.wait(), 1)
+        surface.dialog_done.assert_awaited_once()
+        assert toolbar.actions.mode == 'private'
         # A missed inspector confirmation is not evidence DevTools closed.
         await toolbar.inspect()
         await toolbar.access('control')
         toolbar.start_sharing()
         assert toolbar.actions.mode == 'private' and toolbar.mirroring is None
-        run.assert_awaited_once()
+        assert run.await_count == 2
 
 
 async def exercise():

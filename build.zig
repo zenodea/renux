@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
                 pane.linkSystemLibrary("x11-xcb", .{ .use_pkg_config = .force });
             }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
-            const dir = "lib/renux/browser-v6/";
+            const dir = "lib/renux/browser-v7/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
                 "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",

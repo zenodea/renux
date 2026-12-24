@@ -20,7 +20,8 @@
 struct pane {
     struct wl_display *display;
     struct wlr_renderer *renderer;
-    struct wlr_xdg_toplevel *top;
+    struct wlr_xdg_toplevel *top, *background;
+    struct wl_listener background_destroy;
     struct wlr_xdg_decoration_manager_v1 *decorations;
     struct wlr_surface *target;
     struct wl_listener created, commit, destroy, maximize, fullscreen;
@@ -34,6 +35,8 @@ struct pane {
     double scale;
     void (*blocked)(void *);
     void *blocked_data;
+    bool (*dialog)(void *, bool);
+    void *dialog_data;
 };
 static void configure(struct pane *p) {
     if (!p->top || !p->top->base->initialized)
@@ -220,20 +223,27 @@ static void detach_top(struct pane *p) {
     p->layers = 0;
     gtk_picture_set_paintable(GTK_PICTURE(p->pic), NULL);
 }
+static void attach_top(struct pane *p, struct wlr_xdg_toplevel *top);
+static void background_gone(struct wl_listener *l, void *data) {
+    struct pane *p = wl_container_of(l, p, background_destroy);
+    wl_list_remove(&l->link);
+    p->background = NULL;
+    wlr_xdg_toplevel_send_close(p->top);
+}
 static void gone(struct wl_listener *l, void *data) {
     struct pane *p = wl_container_of(l, p, destroy);
     detach_top(p);
-}
-static void on_top(struct wl_listener *l, void *data) {
-    struct pane *p = wl_container_of(l, p, created);
-    // One Chromium window per pane. Tabs and menus live inside that window.
-    if (p->top) {
-        wlr_xdg_toplevel_send_close(data);
-        if (p->blocked)
-            p->blocked(p->blocked_data);
-        return;
+    if (p->background) {
+        reset_input(p->pic);
+        wl_list_remove(&p->background_destroy.link);
+        attach_top(p, p->background);
+        p->background = NULL;
+        if (p->bridge) p->dialog(p->dialog_data, false);
     }
-    p->top = data;
+}
+static void attach_top(struct pane *p, struct wlr_xdg_toplevel *top) {
+    p->top = top;
+    p->width = 0;
     p->commit.notify = on_commit;
     p->destroy.notify = gone;
     p->maximize.notify = request_maximize;
@@ -242,6 +252,72 @@ static void on_top(struct wl_listener *l, void *data) {
     wl_signal_add(&p->top->events.request_fullscreen, &p->fullscreen);
     wl_signal_add(&p->top->base->surface->events.commit, &p->commit);
     wl_signal_add(&p->top->events.destroy, &p->destroy);
+    if (top->base->surface->mapped)
+        on_commit(&p->commit, top->base->surface);
+}
+
+// Give the extension time to move a Chromium popup tab before closing its window.
+struct extra {
+    struct pane *pane;
+    struct wlr_xdg_toplevel *top;
+    struct wl_listener destroy, commit;
+    guint timer;
+};
+static void forget_extra(struct wl_listener *l, void *data) {
+    struct extra *extra = wl_container_of(l, extra, destroy);
+    wl_list_remove(&l->link);
+    wl_list_remove(&extra->commit.link);
+    if (extra->timer) g_source_remove(extra->timer);
+    g_free(extra);
+}
+static gboolean close_extra(gpointer data) {
+    struct extra *extra = data;
+    struct pane *p = extra->pane;
+    extra->timer = 0;
+    wlr_xdg_toplevel_send_close(extra->top);
+    if (p->blocked) p->blocked(p->blocked_data);
+    return G_SOURCE_REMOVE;
+}
+static void extra_commit(struct wl_listener *l, void *data) {
+    struct extra *extra = wl_container_of(l, extra, commit);
+    // GTK ignores a close sent before its first configure.
+    if (extra->top->base->initial_commit)
+        wlr_xdg_toplevel_set_size(extra->top, 0, 0);
+    if (!extra->timer && extra->top->base->surface->mapped)
+        wlr_xdg_toplevel_send_close(extra->top);
+}
+static void on_top(struct wl_listener *l, void *data) {
+    struct pane *p = wl_container_of(l, p, created);
+    struct wlr_xdg_toplevel *top = data;
+    if (!p->top) {
+        attach_top(p, top);
+        return;
+    }
+    struct wl_client *main = p->top->base->client->client, *client = top->base->client->client;
+    // Chromium's GTK chooser uses a second Wayland connection from the same process.
+    pid_t owner, pid;
+    wl_client_get_credentials(main, &owner, NULL, NULL);
+    wl_client_get_credentials(client, &pid, NULL, NULL);
+    if (client == main || p->background || owner != pid || !p->dialog || !gtk_widget_has_focus(p->pic) ||
+        !consume_activation(p->pic) || !p->dialog(p->dialog_data, true)) {
+        struct extra *extra = g_new0(struct extra, 1);
+        extra->pane = p;
+        extra->top = top;
+        extra->destroy.notify = forget_extra;
+        extra->commit.notify = extra_commit;
+        wl_signal_add(&top->events.destroy, &extra->destroy);
+        wl_signal_add(&top->base->surface->events.commit, &extra->commit);
+        if (client == main) extra->timer = g_timeout_add(2000, close_extra, extra);
+        else if (p->blocked) p->blocked(p->blocked_data);
+        return;
+    }
+    surface_suspend(p->bridge);
+    reset_input(p->pic);
+    p->background = p->top;
+    p->background_destroy.notify = background_gone;
+    wl_signal_add(&p->background->events.destroy, &p->background_destroy);
+    detach_top(p);
+    attach_top(p, top);
 }
 static void finish_frame(struct wlr_surface *surface, int x, int y, void *data) {
     wlr_surface_send_frame_done(surface, data);
@@ -315,6 +391,11 @@ void renux_on_blocked(GtkWidget *pane, void (*blocked)(void *), void *data) {
     struct pane *p = g_object_get_data(G_OBJECT(pane), "chromium-pane");
     p->blocked = blocked;
     p->blocked_data = data;
+}
+void renux_on_dialog(GtkWidget *pane, bool (*dialog)(void *, bool), void *data) {
+    struct pane *p = g_object_get_data(G_OBJECT(pane), "chromium-pane");
+    p->dialog = dialog;
+    p->dialog_data = data;
 }
 static void close_pane(gpointer data) {
     struct pane *p = data;

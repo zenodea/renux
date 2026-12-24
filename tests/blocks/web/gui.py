@@ -48,6 +48,13 @@ class Site(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_POST(self):
+        data = b'Synthetic upload'
+        if self.path == '/selected' and self.rfile.read(len(data)) == data:
+            requests.append(self.path)
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
         requests.append(self.path)
         if self.path in ('/download', '/slow'):
@@ -66,6 +73,30 @@ class Site(BaseHTTPRequestHandler):
         self.end_headers()
         if soaking and self.path == '/soak':
             self.wfile.write(soak.PAGE)
+            return
+        if self.path == '/popup':
+            self.wfile.write(b'''<!doctype html><body style="background:#275bab"><script>
+                onclick = () => window.open('/child', 'child', 'width=400,height=400');
+                onmessage = e => { if (e.origin === location.origin && e.data === 'done')
+                    document.body.style.background = '#178167'; };
+                </script>''')
+            return
+        if self.path == '/child':
+            self.wfile.write(b'''<!doctype html><body style="background:#e93d17"><script>
+                onclick = () => { opener.postMessage('done', location.origin); window.close(); };
+                </script>''')
+            return
+        if self.path == '/upload':
+            self.wfile.write(b'''<!doctype html><body style="background:#275bab">
+                <input type="file" hidden oncancel="fetch('/cancelled')" id="picker">
+                <script>
+                onclick = e => { if (e.target !== picker) picker.click(); };
+                onkeydown = e => {
+                    if (e.key === 'k' || e.key === 'Enter') picker.click();
+                    if (e.key === 'j') fetch('/resumed');
+                };
+                picker.onchange = () => fetch('/selected', {method: 'POST', body: picker.files[0]});
+                </script>''')
             return
         if self.path == '/visual':
             self.wfile.write(b'''<!doctype html><title>Canvas</title>
@@ -157,7 +188,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-v6/tabs.py') for arg in args):
+            if any(arg.endswith(b'/browser-v7/tabs.py') for arg in args):
                 return pid
         except FileNotFoundError:
             continue
@@ -515,7 +546,61 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         assert action('page')['mode'] == 'control'
         rex('block', 'send', '-b', block, 'g')
         wait('terminal still live in GTK', lambda: color('178167'))
+        navigate('popup')
+        wait('popup opener', lambda: color('275bab'))
+        click()
+        wait('popup in a tab', lambda: color('e93d17'))
+        action('page', denied=True)
+        click()
+        wait('postMessage to opener and self-close', lambda: color('178167'))
+        # Chromium suppresses the chooser in windows smaller than 400 x 300.
+        key('Control_L', 'b')
+        key('z')
+        wait('wide pane', lambda: color('178167', 450))
+        navigate('upload')
+        wait('file input', lambda: color('275bab'))
+        rex('block', 'send', '-b', block, 'k')
+        wait('reject non-local chooser', lambda: '/cancelled' in requests)
+        enter = x.keysym_to_keycode(XK.string_to_keysym('Return'))
+        fake_input(x, X.KeyPress, enter)
+        x.sync()
+        time.sleep(.1)  # Release during the toplevel switch.
+        fake_input(x, X.KeyRelease, enter)
+        x.sync()
+        wait('native picker', lambda: not color('275bab'))
+        wait('stream paused for picker', lambda: 'Ctrl+L URL' not in rex('capture', '-b', block))
+        action('page', denied=True)
+        rex('block', 'send', '-b', block, '\x1b')
+        time.sleep(.4)
+        assert requests.count('/cancelled') == 1
+        key('Escape')
+        wait('local cancel', lambda: requests.count('/cancelled') == 2 and color('275bab'))
+        wait('stream after cancel', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+        rex('block', 'send', '-b', block, 'j')
+        wait('no stuck Enter after cancel', lambda: '/resumed' in requests)
+        upload = root / 'fixture.txt'
+        upload.write_text('Synthetic upload')
+        click()
+        wait('reopen picker', lambda: not color('275bab'))
+        time.sleep(.4)
+        for c in str(upload):
+            if c == '_':
+                key('Shift_L', 'minus')
+            elif c.isupper():
+                key('Shift_L', c.lower())
+            else:
+                key({'/': 'slash', '.': 'period', '-': 'minus'}.get(c, c))
+            time.sleep(.03)
+        time.sleep(.3)
+        key('Return')
+        wait('local file selection', lambda: '/selected' in requests and color('275bab'))
+        wait('stream after picker', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+        action('page', denied=True)
         key('Control_L', 'Shift_L', 'w')
+        wait('file selection counts as an edit', lambda: not color('275bab'))
+        time.sleep(.3)
+        key('Tab')  # Move from the safe default to Close Anyway.
+        key('space')
         wait('normal close and profile cleanup', lambda: not helper() and not home.exists())
         time.sleep(.3)
         key('Control_L', 'r')

@@ -26,15 +26,15 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     const b = gpa.create(Browser) catch return;
     const box = gtk.Box.new(.vertical, 0);
     const bar = gtk.Box.new(.horizontal, 2);
-    b.* = .{ .term = tv, .root = box.as(gtk.Widget), .view = session.root.getFirstChild().?, .page = session, .address = gtk.Entry.new(), .find = gtk.Entry.new() };
+    b.* = .{ .term = tv, .root = box.as(gtk.Widget), .bar = bar.as(gtk.Widget), .view = session.root.getFirstChild().?, .page = session, .address = gtk.Entry.new(), .find = gtk.Entry.new() };
     session.owner = b;
     tv.browser = b;
     _ = b.root.as(gobject.Object).refSink();
     browserStyle(b.root.getDisplay());
     b.root.addCssClass("background");
     _ = gtk.Widget.signals.unmap.connect(b.root, *Browser, &unmapped, b, .{});
-    bar.as(gtk.Widget).addCssClass("toolbar");
-    bar.as(gtk.Widget).addCssClass("browser-toolbar");
+    b.bar.addCssClass("toolbar");
+    b.bar.addCssClass("browser-toolbar");
     b.back = b.button(bar, "go-previous-symbolic", "Back (Alt+Left)", &backward);
     b.next = b.button(bar, "go-next-symbolic", "Forward (Alt+Right)", &forward);
     b.reload = b.button(bar, "view-refresh-symbolic", "Reload (Ctrl+R)", &refresh);
@@ -65,7 +65,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     _ = gtk.Editable.signals.changed.connect(b.find, *Browser, &search, b, .{});
     _ = gtk.Entry.signals.activate.connect(b.find, *Browser, &search, b, .{});
     b.find.setMaxLength(4096);
-    box.append(bar.as(gtk.Widget));
+    box.append(b.bar);
     b.transfer = gtk.Box.new(.horizontal, 4);
     b.transfer.as(gtk.Widget).addCssClass("toolbar");
     b.filename = gtk.Label.new(null);
@@ -134,6 +134,7 @@ fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
 }
 pub fn discardDialog(title: [*:0]const u8) *adw.AlertDialog {
     const dialog = adw.AlertDialog.new(title, "Closing can lose edits or downloads in this temporary browser. Cancel to save your work first.");
+    dialog.as(gtk.Widget).addCssClass("close-session-confirmation");
     dialog.addResponse("close", "Close Anyway");
     dialog.addResponse("cancel", "Cancel");
     dialog.setResponseAppearance("close", .destructive);
@@ -280,6 +281,7 @@ fn newTab(b: *Browser) void {
 pub const Browser = struct {
     term: *TermView,
     root: *gtk.Widget,
+    bar: *gtk.Widget,
     view: *gtk.Widget,
     address: *gtk.Entry,
     start: *gtk.Widget = undefined,
@@ -444,7 +446,11 @@ pub const Browser = struct {
         const kitty = running and b.page.view == .kitty;
         const switched = kitty != (b.root.getVisible() == 0);
         const refocus = !running and b.hasFocus();
-        const blank = !running or (b.page.blank and b.page.view != .inspector);
+        const dialog = running and b.page.dialog;
+        const blank = !running or (b.page.blank and b.page.view != .inspector and !dialog);
+        b.bar.setSensitive(@intFromBool(!dialog));
+        b.transfer.as(gtk.Widget).setSensitive(@intFromBool(!dialog));
+        b.dock.setVisible(@intFromBool(!dialog));
         const loading = running and b.page.loading;
         b.back.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.back));
         b.next.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.forward));
@@ -479,8 +485,9 @@ pub const Browser = struct {
         // Keep Chromium sized and focusable, but don't let its white page bleed
         // through the start screen's edge at fractional display scales.
         b.view.setOpacity(if (blank) 0 else 1);
-        b.view.as(gtk.Accessible).updateProperty(.label, b.title(), @as(c_int, -1));
-        b.view.as(gtk.Accessible).updateProperty(.description, @as([*:0]const u8, "Web page. Press F6 for browser controls."), @as(c_int, -1));
+        b.view.as(gtk.Accessible).updateProperty(.label, if (dialog) @as([*:0]const u8, "File chooser") else b.title(), @as(c_int, -1));
+        const description: [*:0]const u8 = if (dialog) "Press Escape to cancel." else "Web page. Press F6 for browser controls.";
+        b.view.as(gtk.Accessible).updateProperty(.description, description, @as(c_int, -1));
         b.view.as(gtk.Accessible).updateState(.busy, @as(c_int, @intFromBool(loading)), @as(c_int, -1));
         b.start.setVisible(@intFromBool(blank));
         b.reload.as(gtk.Widget).setSensitive(@intFromBool(!running or !blank or loading));
@@ -519,7 +526,7 @@ pub const Browser = struct {
     }
     pub fn focusTarget(b: *Browser) *gtk.Widget {
         if (b.page.stopped) return b.reload.as(gtk.Widget);
-        if (b.page.view == .inspector) return b.view;
+        if (b.page.view == .inspector or b.page.dialog) return b.view;
         if (b.find.as(gtk.Widget).getVisible() != 0) return b.find.as(gtk.Widget);
         return if (b.page.blank) b.address.as(gtk.Widget) else b.view;
     }
@@ -642,6 +649,9 @@ pub const Browser = struct {
         if (b.retired or b.term.copy_mode != null) return false;
         const k = gdk.keyvalToLower(keyval);
         const ctrl_shift = keys.ctrl | keys.shift;
+        const cut = (mods == keys.ctrl and k == 'x') or (mods == keys.shift and (k == gdk.KEY_Delete or k == gdk.KEY_KP_Delete));
+        // Let the local file chooser handle its own navigation and Escape.
+        if (b.page.dialog and !b.page.stopped) return cut;
         if ((mods == ctrl_shift and k == 'u') or (b.page.view == .kitty and mods == keys.ctrl and k == 'q')) {
             b.toggleKitty();
             return true;
@@ -669,9 +679,7 @@ pub const Browser = struct {
         }
         // The asynchronous clipboard bridge can be cancelled after Chromium
         // deletes a selection. Don't send a destructive cut it cannot commit.
-        if (!b.editing() and !b.findFocused() and ((mods == keys.ctrl and k == 'x') or
-            (mods == keys.shift and (k == gdk.KEY_Delete or k == gdk.KEY_KP_Delete))))
-        {
+        if (!b.editing() and !b.findFocused() and cut) {
             b.term.server.notifyMessage("Cut is unavailable here. Copy the text before deleting it.");
             return true;
         }

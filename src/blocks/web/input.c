@@ -28,6 +28,7 @@ struct input {
 #endif
     double px, py;
     unsigned scrolling;
+    int64_t activation;
     GtkEventController *focus, *keys, *move, *buttons, *wheel;
     struct wl_listener cursor, shape, drag, drag_end;
 };
@@ -143,6 +144,12 @@ static void focus_out(GtkEventController *ctl, struct input *in) {
     wlr_seat_keyboard_notify_clear_focus(in->seat);
 }
 
+// Only a local primary click or activation key on the page, never a menu choice.
+static void activate(struct input *in, bool primary) {
+    struct wlr_xdg_surface *base = wlr_xdg_surface_try_from_wlr_surface(*in->target);
+    in->activation = primary && base && wl_list_empty(&base->popups) ? g_get_monotonic_time() : 0;
+}
+
 static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) {
     GdkEventType type = gdk_event_get_event_type(event);
     if (type != GDK_KEY_PRESS && type != GDK_KEY_RELEASE)
@@ -158,6 +165,8 @@ static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) 
     // Chromium handles repeat; ignore releases of shortcuts intercepted in capture.
     if (held == (type == GDK_KEY_PRESS))
         return held;
+    if (!held)
+        activate(in, code == KEY_ENTER || code == KEY_KPENTER || code == KEY_SPACE);
     // Chromium also treats Ctrl + the physical X key as Cut on non-Latin layouts.
     if (code == KEY_X && !held && gdk_keyval_to_unicode(gdk_key_event_get_keyval(event)) > 0x7f &&
         (gdk_event_get_modifier_state(event) & gtk_accelerator_get_default_mod_mask()) == GDK_CONTROL_MASK)
@@ -268,6 +277,17 @@ static void leave(GtkEventController *ctl, struct input *in) {
     wlr_seat_pointer_notify_frame(in->seat);
 }
 
+// Releases may arrive before the next toplevel maps. Don't carry held input
+// into a chooser or back to the page.
+void reset_input(GtkWidget *widget) {
+    struct input *in = g_object_get_data(G_OBJECT(widget), "renux-input");
+    if (!in) return;
+    in->activation = 0;
+    clipboard_cancel(widget);
+    focus_out(in->focus, in);
+    leave(in->move, in);
+}
+
 static void click(GtkGestureSingle *gesture, double x, double y, struct input *in, bool down) {
     static const uint32_t codes[] = {
         [1] = BTN_LEFT, [2] = BTN_MIDDLE, [3] = BTN_RIGHT, [8] = BTN_SIDE, [9] = BTN_EXTRA};
@@ -276,6 +296,7 @@ static void click(GtkGestureSingle *gesture, double x, double y, struct input *i
         return;
     GtkEventController *ctl = GTK_EVENT_CONTROLLER(gesture);
     if (down) {
+        activate(in, b == 1);
         gtk_widget_grab_focus(gtk_event_controller_get_widget(ctl));
         focus_in(ctl, in);
     }
@@ -323,11 +344,20 @@ static bool kitty_key(uint32_t code) {
            (code >= KEY_HOME && code <= KEY_DELETE);
 }
 
+bool consume_activation(GtkWidget *picture) {
+    struct input *in = g_object_get_data(G_OBJECT(picture), "renux-input");
+    if (!in) return false;
+    int64_t time = in->activation;
+    in->activation = 0;
+    return time && g_get_monotonic_time() - time < 2 * G_USEC_PER_SEC;
+}
+
 // Only this pane's private seat receives these events, even when its GTK widget is hidden.
 bool surface_input(GtkWidget *picture, const struct surface_request *r) {
     struct input *in = g_object_get_data(G_OBJECT(picture), "renux-input");
     if (!in || !*in->target || !(*in->target)->mapped)
         return false;
+    in->activation = 0;
     struct wlr_surface *target = *in->target;
     struct wlr_xdg_surface *base = wlr_xdg_surface_try_from_wlr_surface(target);
     struct wlr_seat *seat = in->seat;

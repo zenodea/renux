@@ -61,8 +61,8 @@ class Surface:
                 for fd in fds:
                     os.close(fd)
 
-    async def _request(self, op, x=0, y=0, width=0, height=0, delta=0, token=0):
-        async with self.lock, asyncio.timeout(2):
+    async def _request(self, op, x=0, y=0, width=0, height=0, delta=0, token=0, timeout=2):
+        async with self.lock, asyncio.timeout(timeout):
             self.serial = (self.serial + 1) & 0xffffffff
             packet = _PACKET.pack(self.serial, op, x, y, width, height, delta & 0xffffffff, token)
             await asyncio.get_running_loop().sock_sendall(self.sock, packet)
@@ -91,6 +91,13 @@ class Surface:
 
     async def inspector(self):
         await self._request(8)
+
+    async def kitty_navigate(self):
+        await self._request(9)
+
+    async def dialog_done(self):
+        # This ordered acknowledgement can't be retried or abandoned like a frame.
+        await self._request(10, timeout=None)
 
     async def visual(self, method, args, check):
         # A revision represents both the displayed pixels and the web document.

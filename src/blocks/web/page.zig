@@ -10,6 +10,7 @@ const Browser = @import("block.zig").Browser;
 const gpa = std.heap.c_allocator;
 const Open = *const fn ([*:0]const u8, [*:0]const u8, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
 const Blocked = *const fn (*gtk.Widget, *const fn (*Page) callconv(.c) void, *Page) callconv(.c) void;
+const Dialog = *const fn (*gtk.Widget, *const fn (*Page, bool) callconv(.c) bool, *Page) callconv(.c) void;
 var module: ?*anyopaque = null;
 
 pub const Page = struct {
@@ -44,6 +45,7 @@ pub const Page = struct {
     access: Access = .private,
     view: View = .native,
     inspector_pending: bool = false,
+    dialog: bool = false,
     download: [:0]const u8 = "",
     guid: [:0]const u8 = "",
     ready: bool = false,
@@ -54,7 +56,7 @@ pub const Page = struct {
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
         var buf: [4200]u8 = undefined;
-        const folder = "{s}/../lib/renux/browser-v6/";
+        const folder = "{s}/../lib/renux/browser-v7/";
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;
@@ -74,6 +76,7 @@ pub const Page = struct {
         _ = p.output.as(gobject.Object).ref();
         root.as(gobject.Object).setDataFull("renux-page", p, &dispose);
         if (std.c.dlsym(lib, "renux_on_blocked")) |f| @as(Blocked, @ptrCast(@alignCast(f)))(root, &blocked, p);
+        if (std.c.dlsym(lib, "renux_on_dialog")) |f| @as(Dialog, @ptrCast(@alignCast(f)))(root, &onDialog, p);
         p.read();
         return p;
     }
@@ -94,7 +97,16 @@ pub const Page = struct {
         return null;
     }
     fn blocked(p: *Page) callconv(.c) void {
-        if (p.owner) |b| b.term.server.notifyMessage("The page tried to open another window, such as a sign-in popup or a file chooser. The browser pane can't show those.");
+        if (p.owner) |b| b.term.server.notifyMessage("Can't show this window here. Try locally with Agent set to Private, or open in desktop Chromium with Ctrl+Shift+Enter.");
+    }
+    fn onDialog(p: *Page, active: bool) callconv(.c) bool {
+        if (p.closed or p.stopped or (active and (p.owner == null or !p.native() or p.access != .private))) return false;
+        p.dialog = active;
+        p.access = .private;
+        // A layout change can detach the UI between Escape and the Wayland destroy.
+        p.queue(.{ .op = "dialog", .active = active });
+        if (p.owner) |b| b.sync();
+        return true;
     }
     fn dispose(ctx: ?*anyopaque) callconv(.c) void {
         const p: *Page = @ptrCast(@alignCast(ctx.?));
@@ -118,10 +130,10 @@ pub const Page = struct {
         gpa.destroy(p);
     }
     pub fn native(p: *const Page) bool {
-        return p.view == .native and !p.inspector_pending;
+        return p.view == .native and !p.inspector_pending and !p.dialog;
     }
     pub fn toggle(p: *Page, view: View) void {
-        if (p.stopped or p.inspector_pending or (p.view != view and p.view != .native)) return;
+        if (p.stopped or p.dialog or p.inspector_pending or (p.view != view and p.view != .native)) return;
         switch (view) {
             // The terminal stream belongs to the block, not the local view.
             .kitty => p.view = if (p.view == .kitty) .native else .kitty,
@@ -136,6 +148,9 @@ pub const Page = struct {
     }
     pub fn send(p: *Page, command: anytype) void {
         if (p.closed or p.stopped or p.owner == null) return;
+        p.queue(command);
+    }
+    fn queue(p: *Page, command: anytype) void {
         const text = std.json.Stringify.valueAlloc(gpa, command, .{}) catch return p.fail();
         defer gpa.free(text);
         // Never silently drop an access change. Fail closed on a stuck pipe.
@@ -160,6 +175,7 @@ pub const Page = struct {
     fn fail(p: *Page) void {
         if (p.closed or p.stopped) return;
         p.failed = true;
+        p.dialog = false;
         p.stopped = true;
         if (@import("builtin").os.tag == .linux) p.child.sendSignal(15);
         if (p.owner) |b| b.sync();
@@ -195,7 +211,7 @@ pub const Page = struct {
             p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
             p.available = json.boolean(msg, "available") orelse true;
             p.elsewhere = json.boolean(msg, "elsewhere") orelse true;
-            if (!p.available or p.inspector_pending or p.view == .inspector) p.access = .private;
+            if (!p.available or p.inspector_pending or p.view == .inspector or p.dialog) p.access = .private;
         } else if (std.mem.eql(u8, event, "download")) {
             const state = json.str(msg, "state") orelse return;
             p.ready = std.mem.eql(u8, state, "ready");
@@ -208,6 +224,7 @@ pub const Page = struct {
                 if (std.mem.eql(u8, state, "failed")) b.term.server.notifyMessage(json.str(msg, "message") orelse "Download failed");
             }
         } else if (std.mem.eql(u8, event, "closed")) {
+            p.dialog = false;
             p.stopped = true;
         } else if (std.mem.eql(u8, event, "state")) {
             p.active = json.int(msg, "active");
@@ -244,6 +261,17 @@ test "Kitty switches the local view immediately without changing the Agent grant
     p.toggle(.inspector);
     p.toggle(.kitty);
     try std.testing.expect(p.inspector_pending and p.view != .kitty and p.access == .private);
+}
+
+test "a detached pane can finish a local dialog but cannot open one" {
+    var p: Page = .{ .root = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
+    defer p.queued.deinit(gpa);
+    defer p.writing.deinit(gpa);
+    try p.writing.append(gpa, '\n'); // Keep the command buffered.
+    try std.testing.expect(!Page.onDialog(&p, true));
+    p.dialog = true;
+    try std.testing.expect(Page.onDialog(&p, false));
+    try std.testing.expect(!p.dialog and p.queued.items.len != 0);
 }
 
 test "tab cycling uses Chromium order and wraps both ways" {
