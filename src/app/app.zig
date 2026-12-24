@@ -1436,9 +1436,8 @@ pub const App = struct {
     fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, keycode: c_uint, mods: u4) bool {
         const b = tv.browser orelse return false;
         const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();
-        if (!reserved and b.key(keyval, keycode, mods)) return true;
-        if (!b.visible() or (!reserved and !a.beginsBinding(keyval, mods))) return false;
-        return tv.handleKey(keyval, mods) != 0;
+        if (b.visible() and (reserved or a.beginsBinding(keyval, mods))) return tv.handleKey(keyval, mods) != 0;
+        return !reserved and b.key(keyval, keycode, mods);
     }
 
     fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, keycode: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {

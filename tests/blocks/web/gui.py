@@ -261,6 +261,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
     Path('init.lua').write_text('rex.plugin{ name="renux", command={' + ','.join(
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
         'rex.bind("ctrl+b>z", "pane.zoom")\n'
+        'rex.bind("ctrl+k", "pane.zoom")\n'
         'rex.bind("ctrl+b>p", "pane.close")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text('[renux]\nwelcomed=true\n')
@@ -572,10 +573,10 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         action('page', denied=True)
         click()
         wait('postMessage to opener and self-close', lambda: color('178167'))
-        # Chromium suppresses the chooser in windows smaller than 400 x 300.
-        key('Control_L', 'b')
-        key('z')
-        wait('wide pane', lambda: color('178167', 450))
+        # A single Rex binding also wins over Browser's Ctrl+K. Chromium
+        # suppresses its chooser in windows smaller than 400 x 300.
+        key('Control_L', 'k')
+        wait('Rex zoom overrides address shortcut', lambda: color('178167', 450))
         navigate('upload')
         wait('file input', lambda: color('275bab'))
         rex('block', 'send', '-b', block, 'k')
