@@ -9,11 +9,23 @@
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <math.h>
+#ifdef RENUX_X11_KEYMAP
+#include <gdk/x11/gdkx.h>
+#include <X11/XKBlib.h>
+#include <X11/Xlib-xcb.h>
+#include <xkbcommon/xkbcommon-x11.h>
+#endif
 
 struct input {
     struct wlr_seat *seat;
     struct wlr_surface **target;
     struct wlr_keyboard keyboard;
+    struct xkb_keymap *us;
+#ifdef RENUX_X11_KEYMAP
+    xcb_connection_t *x11;
+    uint8_t xkb_event;
+    struct xkb_keymap *x11_map;
+#endif
     double px, py;
     unsigned scrolling;
     GtkEventController *focus, *keys, *move, *buttons, *wheel;
@@ -54,6 +66,38 @@ static xkb_mod_mask_t lock_bit(struct xkb_keymap *map, const char *name) {
     return index == XKB_MOD_INVALID ? 0 : (xkb_mod_mask_t)1 << index;
 }
 
+#ifdef RENUX_X11_KEYMAP
+// GTK already listens for XKB changes. Read the map only on the next local key.
+static gboolean xevent(GdkDisplay *display, XkbEvent *event, struct input *in) {
+    (void)display;
+    if (event->type == in->xkb_event && (event->any.xkb_type == XkbMapNotify ||
+                                        event->any.xkb_type == XkbNewKeyboardNotify))
+        g_clear_pointer(&in->x11_map, xkb_keymap_unref);
+    return FALSE;
+}
+
+static void watch_x11(GdkDisplay *display, struct input *in) {
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    xcb_connection_t *conn = XGetXCBConnection(gdk_x11_display_get_xdisplay(display));
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    if (conn && xkb_x11_setup_xkb_extension(conn, 1, 0, 0, NULL, NULL, &in->xkb_event, NULL)) {
+        in->x11 = conn;
+        g_signal_connect(display, "xevent", G_CALLBACK(xevent), in);
+    }
+}
+
+static struct xkb_keymap *x11_keymap(struct input *in) {
+    if (!in->x11_map) {
+        int32_t id = xkb_x11_get_core_keyboard_device_id(in->x11);
+        struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        if (ctx && id >= 0)
+            in->x11_map = xkb_x11_keymap_new_from_device(ctx, in->x11, id, 0);
+        xkb_context_unref(ctx);
+    }
+    return in->x11_map;
+}
+#endif
+
 // The keymap, locks and layout can change while another widget has the keyboard.
 static void sync_keyboard(struct input *in, GdkEvent *event) {
     GdkDevice *device = gdk_event_get_device(event);
@@ -61,8 +105,15 @@ static void sync_keyboard(struct input *in, GdkEvent *event) {
         return;
     struct xkb_keymap *map =
         GDK_IS_WAYLAND_DEVICE(device) ? gdk_wayland_device_get_xkb_keymap(device) : NULL;
+#ifdef RENUX_X11_KEYMAP
+    if (in->x11)
+        map = x11_keymap(in);
+#endif
     if (map && map != in->keyboard.keymap && wlr_keyboard_set_keymap(&in->keyboard, map))
         wlr_seat_keyboard_notify_modifiers(in->seat, &in->keyboard.modifiers);
+    // A lock key will toggle its own state, even if GDK already reports the new lock.
+    if (gdk_key_event_is_modifier(event))
+        return;
     map = in->keyboard.keymap;
     xkb_mod_mask_t caps = lock_bit(map, XKB_MOD_NAME_CAPS), num = lock_bit(map, XKB_MOD_NAME_NUM);
     xkb_mod_mask_t locked = in->keyboard.modifiers.locked & ~(caps | num);
@@ -107,8 +158,11 @@ static gboolean key(GtkEventController *ctl, GdkEvent *event, struct input *in) 
     // Chromium handles repeat; ignore releases of shortcuts intercepted in capture.
     if (held == (type == GDK_KEY_PRESS))
         return held;
-    // GDK can report a lock before it delivers the key that set it. Let that key toggle it here.
-    if (!gdk_key_event_is_modifier(event)) sync_keyboard(in, event);
+    // Chromium also treats Ctrl + the physical X key as Cut on non-Latin layouts.
+    if (code == KEY_X && !held && gdk_keyval_to_unicode(gdk_key_event_get_keyval(event)) > 0x7f &&
+        (gdk_event_get_modifier_state(event) & gtk_accelerator_get_default_mod_mask()) == GDK_CONTROL_MASK)
+        return TRUE;
+    sync_keyboard(in, event);
     focus_in(ctl, in);
     if (!held) clipboard_key(gtk_event_controller_get_widget(ctl), in->seat, event);
     uint32_t time = gtk_event_controller_get_current_event_time(ctl);
@@ -253,6 +307,16 @@ static void axis(struct input *in, uint32_t time, enum wl_pointer_axis which, do
                                  WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
 }
 
+static struct xkb_keymap *default_map(bool us) {
+    struct xkb_context *ctx = xkb_context_new(us ? XKB_CONTEXT_NO_ENVIRONMENT_NAMES : XKB_CONTEXT_NO_FLAGS);
+    if (!ctx)
+        return NULL;
+    struct xkb_rule_names names = {.layout = us ? "us" : NULL};
+    struct xkb_keymap *map = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    xkb_context_unref(ctx);
+    return map;
+}
+
 static bool kitty_key(uint32_t code) {
     return (code >= KEY_ESC && code <= KEY_ENTER) || (code >= KEY_A && code <= KEY_GRAVE) ||
            (code >= KEY_BACKSLASH && code <= KEY_SLASH) || code == KEY_SPACE ||
@@ -280,8 +344,14 @@ bool surface_input(GtkWidget *picture, const struct surface_request *r) {
         uint32_t code = r->op == INSPECTOR ? KEY_F12 : r->x;
         if (r->op == KITTY_KEY && (r->y > 1 || !kitty_key(code)))
             return false;
+        // Kitty sends US positions. Restore the local map on the next GTK key.
+        if (r->op == KITTY_KEY && in->keyboard.keymap != in->us) {
+            if (!in->us)
+                in->us = default_map(true);
+            if (!in->us || !wlr_keyboard_set_keymap(&in->keyboard, in->us))
+                return false;
+        }
         clipboard_cancel(picture);
-        // These are US key positions. The next GTK key restores the local state.
         set_locks(in, 0, 0);
         focus_in(in->focus, in);
         if (shift) send_key(in, time, KEY_LEFTSHIFT, true);
@@ -353,17 +423,14 @@ bool attach_input(GtkWidget *widget, struct wlr_seat *seat, struct wlr_surface *
     GdkDevice *device = host ? gdk_seat_get_keyboard(host) : NULL;
     struct xkb_keymap *map =
         GDK_IS_WAYLAND_DEVICE(device) ? gdk_wayland_device_get_xkb_keymap(device) : NULL;
-    if (map) {
-        xkb_keymap_ref(map);
-    } else {
-        struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        if (!ctx)
-            return false;
-        map = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
-        xkb_context_unref(ctx);
-        if (!map)
-            return false;
-    }
+    // X11 gets its local map on first use. Without X11 support keep the XKB defaults.
+    bool x11 = false;
+#ifdef RENUX_X11_KEYMAP
+    x11 = GDK_IS_X11_DISPLAY(gtk_widget_get_display(widget));
+#endif
+    map = map ? xkb_keymap_ref(map) : default_map(x11);
+    if (!map)
+        return false;
     struct input *in = g_new0(struct input, 1);
     in->seat = seat;
     in->target = surface;
@@ -376,6 +443,12 @@ bool attach_input(GtkWidget *widget, struct wlr_seat *seat, struct wlr_surface *
         g_free(in);
         return false;
     }
+#ifdef RENUX_X11_KEYMAP
+    if (x11)
+        watch_x11(gtk_widget_get_display(widget), in);
+#endif
+    if (!GDK_IS_WAYLAND_DEVICE(device))
+        in->us = xkb_keymap_ref(in->keyboard.keymap);
     wlr_keyboard_set_repeat_info(&in->keyboard, 25, 500);
     wlr_seat_set_keyboard(seat, &in->keyboard);
     wlr_seat_set_capabilities(seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
@@ -431,6 +504,11 @@ void detach_input(GtkWidget *widget) {
     wl_list_remove(&in->cursor.link);
     wl_list_remove(&in->drag.link);
     wl_list_remove(&in->drag_end.link);
+#ifdef RENUX_X11_KEYMAP
+    g_signal_handlers_disconnect_by_data(gtk_widget_get_display(widget), in);
+    xkb_keymap_unref(in->x11_map);
+#endif
+    xkb_keymap_unref(in->us);
     wlr_seat_set_keyboard(in->seat, NULL);
     wlr_keyboard_finish(&in->keyboard);
     g_free(in);

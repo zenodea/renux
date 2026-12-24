@@ -97,13 +97,18 @@ pub fn build(b: *std.Build) void {
             pane.linkSystemLibrary("wlroots-0.20", .{ .use_pkg_config = .force });
             for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" }) |lib|
                 pane.linkSystemLibrary(lib, .{});
+            if (b.runFallible(&.{ "pkg-config", "--exists", "gtk4-x11", "xkbcommon-x11", "x11-xcb" }, .{}) == .success) {
+                pane.addCMacro("RENUX_X11_KEYMAP", "1");
+                pane.linkSystemLibrary("xkbcommon-x11", .{ .use_pkg_config = .force });
+                pane.linkSystemLibrary("x11-xcb", .{ .use_pkg_config = .force });
+            }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
             const dir = "lib/renux/browser-v6/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
-                "tabs.py",                    "native.py",           "downloads.py",          "mirror.py",                "surface.py",
-                "extension/manifest.json",    "extension/worker.js", "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
-                "extension/devtools_page.js", "extension/drafts.js",
+                "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",
+                "extension/manifest.json",    "extension/worker.js",  "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
+                "extension/devtools_page.js", "extension/editing.js", "extension/drafts.js",
             }) |name|
                 b.installFile("src/blocks/web/" ++ name, dir ++ name);
             inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|

@@ -79,8 +79,13 @@ class Site(BaseHTTPRequestHandler):
             <script>
             if (location.pathname === '/two') document.body.style.background = '#e93d17';
             const field = document.querySelector('input');
+            field.oncontextmenu = () => fetch('/menu');
             field.oncut = () => fetch('/unexpected-cut');
+            field.onkeydown = e => { if (e.ctrlKey && e.code === 'KeyX') fetch('/unexpected-cut') };
             field.oninput = () => {
+                if (field.value === '\\u0447\\u043d') fetch('/russian');
+                if (field.value === '\\u0447\\u043dy') fetch('/kitty-us');
+                if (field.value === '\\u0447\\u043dy\\u0447') fetch('/russian-again');
                 if (field.value === 'x') document.body.style.background = '#278b31';
                 if (field.value === 'xy') document.body.style.background = '#8045bc';
                 if (field.value === 'xyxy') fetch('/pasted');
@@ -313,10 +318,35 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Control_L', 'a')
         key('Control_L', 'x')
         key('Shift_L', 'Delete')
+        clipboard = x.intern_atom('CLIPBOARD')
+        owner = x.get_selection_owner(clipboard)
+        for menus, open_menu in enumerate((lambda: click(3, 742, 117), lambda: key('Shift_L', 'F10')), 1):
+            open_menu()
+            wait('page context menu', lambda: requests.count('/menu') == menus)
+            wait('Chromium menu open', lambda: not color('278b31'))
+            key('t')  # Cu&t in Chromium's English menu.
+            wait('Chromium menu closed', lambda: color('278b31'))
         key('Right')
         key('y')
         wait('selection intact after blocked cuts', lambda: color('8045bc'))
-        assert '/unexpected-cut' not in requests
+        if os.environ.get('RENUX_TEST_X11_KEYMAP'):
+            key('Control_L', 'a')
+            sp.run(['setxkbmap', 'ru'], check=True)
+            key('x')
+            key('Control_L', 'a')
+            key('Control_L', 'x')
+            key('Right')
+            key('y')
+            wait('Russian layout and selection intact', lambda: '/russian' in requests)
+            rex('block', 'send', '-b', block, 'y')
+            wait('Kitty uses US keys', lambda: '/kitty-us' in requests)
+            key('x')
+            wait('local layout restored', lambda: '/russian-again' in requests)
+            sp.run(['setxkbmap', 'us'], check=True)
+            key('Control_L', 'a')
+            key('x')
+            key('y')
+        assert '/unexpected-cut' not in requests and x.get_selection_owner(clipboard) == owner
         key('Control_L', 'a')
         key('Control_L', 'c')
         time.sleep(.25)
