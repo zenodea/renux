@@ -84,7 +84,7 @@ python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
 
-The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, local file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, close warnings, crash restart and profile cleanup. Both desktop launches go to test handlers.
+The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, a local HTTP sign-in prompt, file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, close warnings, crash restart and profile cleanup. Both desktop launches go to test handlers.
 
 - Set `RENUX_TEST_X11_KEYMAP=1` with `setxkbmap` installed to switch layouts during the test. This is not an IME test.
 - Set `RENUX_TEST_A11Y` to the path of `at-spi-bus-launcher` (on Arch, `/usr/lib/at-spi-bus-launcher`) to disable animations and check accessible names, keyboard focus and Agent expansion on a private accessibility bus. This needs `gdbus` and the AT-SPI bindings for `/usr/bin/python3`.

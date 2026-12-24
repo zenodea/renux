@@ -57,6 +57,11 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append(self.path)
+        if self.path == '/auth' and self.headers.get('Authorization') != 'Basic ' + base64.b64encode(b'guest:demo').decode():
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="Renux test"')
+            self.end_headers()
+            return
         if self.path in ('/download', '/slow'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
@@ -73,6 +78,9 @@ class Site(BaseHTTPRequestHandler):
         self.end_headers()
         if soaking and self.path == '/soak':
             self.wfile.write(soak.PAGE)
+            return
+        if self.path == '/auth':
+            self.wfile.write(b'<!doctype html><body style="background:#e93d17">Signed in</body>')
             return
         if self.path == '/popup':
             self.wfile.write(b'''<!doctype html><body style="background:#275bab"><script>
@@ -597,6 +605,12 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         # suppresses its chooser in windows smaller than 400 x 300.
         key('Control_L', 'k')
         wait('Rex zoom overrides address shortcut', lambda: color('178167', 450))
+        navigate('auth')
+        wait('native HTTP challenge', lambda: '/auth' in requests and not color('178167'))
+        time.sleep(.3)
+        for name in (*'guest', 'Tab', *'demo', 'Return'):
+            key(name)
+        wait('local HTTP sign-in', lambda: color('e93d17'))
         navigate('upload')
         wait('file input', lambda: color('275bab'))
         rex('block', 'send', '-b', block, 'k')
