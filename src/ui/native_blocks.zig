@@ -10,8 +10,11 @@ const Kind = @import("../blocks/catalog.zig").Kind;
 const have = @import("../app/manage.zig").have;
 const gpa = std.heap.c_allocator;
 
+pub fn haveChromium() bool {
+    return have("chromium") or have("chromium-browser");
+}
+
 const Missing = enum {
-    chromium,
     python,
     nvim,
     yazi,
@@ -19,7 +22,6 @@ const Missing = enum {
 
     fn hint(m: Missing) [:0]const u8 {
         return switch (m) {
-            .chromium => "Install Chromium",
             .python => "Install Python",
             .nvim => "Install Neovim",
             .yazi => "Install Yazi",
@@ -29,11 +31,6 @@ const Missing = enum {
 
     fn instructions(m: Missing) [:0]const u8 {
         return switch (m) {
-            .chromium => blk: {
-                const id = glib.getOsInfo("ID") orelse break :blk chromium_default;
-                defer glib.free(id);
-                break :blk chromiumInstructions(std.mem.span(id));
-            },
             .python => "Install Python 3.11 or newer so Renux can start the local browser helper. Then check again.",
             .nvim => "Install Neovim with your package manager and make sure nvim is on your PATH.",
             .yazi => "Install Yazi with your package manager and make sure yazi is on your PATH.",
@@ -42,20 +39,8 @@ const Missing = enum {
     }
 };
 
-const chromium_default = "Install native Chromium with your package manager. Renux looks for chromium or chromium-browser on your PATH.";
-fn chromiumInstructions(id: []const u8) [:0]const u8 {
-    if (std.mem.eql(u8, id, "arch") or std.mem.eql(u8, id, "endeavouros") or std.mem.eql(u8, id, "manjaro"))
-        return "Install Chromium in a terminal, then check again.\n\nsudo pacman -S --needed chromium";
-    if (std.mem.eql(u8, id, "fedora")) return "Install Chromium in a terminal, then check again.\n\nsudo dnf install chromium";
-    if (std.mem.eql(u8, id, "debian")) return "Install Chromium in a terminal, then check again.\n\nsudo apt install chromium";
-    return chromium_default;
-}
-
 fn missing(s: *Server, kind: Kind) ?Missing {
-    if (kind == .web) {
-        if (!have("chromium") and !have("chromium-browser")) return .chromium;
-        if (!have("python3")) return .python;
-    }
+    if (kind == .web and !have("python3")) return .python;
     // A configured Rex plugin may find a program via its own PATH.
     if (s.hasCreator(kind)) return null;
     return switch (kind) {
@@ -97,7 +82,7 @@ const busy = "renux-block-setup";
 
 /// Return true if the choice needs a check or user action before creation.
 pub fn prepare(root: *gtk.Widget, s: *Server, kind: Kind, ready: Ready) bool {
-    if (root.as(gobject.Object).getData(busy) != null) return true;
+    if (root.as(gobject.Object).getData(busy) != null or (kind == .web and !haveChromium())) return true;
     if (hint(s, kind) == null) return false;
     const setup = Setup.start(root, s, .{ .kind = kind, .ready = ready }) orelse return true;
     setup.check();

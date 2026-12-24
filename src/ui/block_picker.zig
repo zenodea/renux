@@ -111,7 +111,7 @@ pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
     } else 0;
     switch (keyval) {
         gdk.KEY_Escape => p.choose(p.ctx, null),
-        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => p.activate(p.choices.kinds[at]),
+        gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => if (p.buttons[at].getSensitive() != 0) p.activate(p.choices.kinds[at]),
         else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
     }
     return true;
@@ -195,7 +195,8 @@ pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
         const button = gtk.Button.new();
         const w = button.as(gtk.Widget);
         p.buttons[at] = w;
-        w.setCursorFromName("pointer");
+        const disabled = kind == .web and !native.haveChromium();
+        if (disabled) w.setSensitive(0) else w.setCursorFromName("pointer");
         if (kind == .terminal) w.addCssClass("terminal");
         if (primary) w.setVexpand(1) else w.addCssClass("minor");
         const content = gtk.Box.new(.vertical, if (primary) 8 else 4);
@@ -206,11 +207,12 @@ pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
         const label = gtk.Label.new(kind.label().ptr);
         label.setEllipsize(.end);
         content.append(label.as(gtk.Widget));
-        if (native.hint(server, kind)) |text| {
+        const hint = if (disabled) "Chromium not installed" else native.hint(server, kind);
+        if (hint) |text| {
             const note = gtk.Label.new(text.ptr);
             note.setEllipsize(.end);
             note.as(gtk.Widget).addCssClass("caption");
-            note.as(gtk.Widget).addCssClass("dim-label");
+            if (!disabled) note.as(gtk.Widget).addCssClass("dim-label");
             content.append(note.as(gtk.Widget));
             w.setTooltipText(text.ptr);
         }
@@ -321,7 +323,7 @@ fn drawProgram(area: *gtk.DrawingArea, cr: *cairo.Context, _: c_int, _: c_int, d
     var rgba: gdk.RGBA = undefined;
     area.as(gtk.Widget).getColor(&rgba);
     const ink = Rgb.fromRgba(&rgba);
-    const brand = Rgb.of(programs.tileColor(icon, ink.luma() > 0.5, ink.pack()));
+    const brand = if (area.as(gtk.Widget).isSensitive() != 0) Rgb.of(programs.tileColor(icon, ink.luma() > 0.5, ink.pack())) else ink;
     programs.drawGlyph(cr, icon, 0, 0, @floatFromInt(area.getContentWidth()), brand.mix(ink, 0.18).pack());
 }
 
@@ -338,8 +340,9 @@ fn installCss(display: *gdk.Display) void {
         \\  background: alpha(@view_fg_color, 0.06); border: 1px solid @renux_stroke_subtle; box-shadow: none; transition: background-color 120ms ease-out; }
         \\.renux-block-picker .terminal drawingarea { color: @accent_bg_color; }
         \\.renux-block-picker button.minor { border-radius: 11px; padding: 5px 3px; min-height: 36px; font-weight: 400; font-size: 0.95em; background-color: alpha(@view_fg_color, 0.03); color: @renux_secondary; }
-        \\.renux-block-picker button:hover { background-color: alpha(@view_fg_color, 0.1); border-color: @renux_stroke; color: @view_fg_color; }
-        \\.renux-block-picker:focus button:first-child, .renux-block-picker button:focus { border-color: @accent_bg_color; box-shadow: inset 0 0 0 1px @accent_bg_color; outline: none; background-color: alpha(@accent_bg_color, 0.12); color: @view_fg_color; }
+        \\.renux-block-picker button:disabled { opacity: 0.82; color: @view_fg_color; }
+        \\.renux-block-picker button:hover:not(:disabled) { background-color: alpha(@view_fg_color, 0.1); border-color: @renux_stroke; color: @view_fg_color; }
+        \\.renux-block-picker:focus button:first-child:not(:disabled), .renux-block-picker button:focus { border-color: @accent_bg_color; box-shadow: inset 0 0 0 1px @accent_bg_color; outline: none; background-color: alpha(@accent_bg_color, 0.12); color: @view_fg_color; }
         \\.renux-block-picker button:active { background-color: alpha(@accent_bg_color, 0.22); }
         \\.renux-block-picker.arriving button.minor { animation: renux-block-rise 190ms cubic-bezier(0.2, 0.75, 0.25, 1) backwards; }
         \\.renux-block-picker.arriving button.minor:nth-child(6) { animation-delay: 40ms; }

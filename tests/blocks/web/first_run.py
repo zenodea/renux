@@ -39,10 +39,13 @@ def enable(g):
     def windows():
         return json.loads(g.rex('window', 'ls', '-s', g.sid, '--json'))['windows']
 
-    def choose():
+    def picker():
         g.key('Control_L', 'b')
         g.key('n')
         snap('picker')
+
+    def choose():
+        picker()
         for _ in range(4):
             g.key('Down')
         g.key('Return')
@@ -56,13 +59,16 @@ def enable(g):
     snap('initial')
     assert g.config.read_bytes() == original and len(windows()) == 1
     Path('calls').unlink()
-    choose()
+    picker()
+    g.click(px=550, py=580)  # disabled Browser tile, no dialog or setup
     snap('missing')
     assert g.config.read_bytes() == original and len(windows()) == 1
     assert not Path('calls').exists()
+    g.key('Escape')
+    time.sleep(.4)
     Path('pending').rename(g.shim)
     Path('delay').touch()
-    g.key('Return')  # Check Again
+    choose()  # Reopening the picker detects Chromium.
     g.wait('checking installed plugin', Path('calls').exists)
     g.key('Escape')  # dismiss the picker during the check
     time.sleep(1.5)
