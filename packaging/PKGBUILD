@@ -1,0 +1,17 @@
+# Run makepkg in packaging/ with RENUX_PREFIX set to a local Arch build.
+pkgname=renux
+pkgver=$(awk -F'"' '/^ *\.version =/ { print $2; exit }' "$startdir/../build.zig.zon")
+pkgrel=1
+pkgdesc='Native Linux client for Rex with Browser panes'
+url='https://github.com/zenodea/renux'
+arch=(x86_64)
+license=(Apache-2.0 MIT)
+depends=(glibc gtk4 libadwaita librsvg poppler-glib md4c tree-sitter libepoxy fontconfig
+         cairo pango glib2 glib-networking wayland wlroots0.20 libxkbcommon libxkbcommon-x11
+         libx11 libdrm pixman libjpeg-turbo libpng chromium 'python>=3.11')
+makedepends=(patchelf)
+options=(!debug !strip)
+
+package() {
+    "$startdir/../scripts/package-linux.py" --native "${RENUX_PREFIX:?Set RENUX_PREFIX to your staged prefix}" "$pkgdir/usr"
+}
