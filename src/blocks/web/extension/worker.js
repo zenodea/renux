@@ -13,6 +13,7 @@ const observe = new Set(['page', 'read', 'snapshot', 'links', 'forms', 'selectio
                          'console', 'network', 'performance']);
 const history = new Map();
 const inspectors = new Set();
+const edited = new Map(); // One port per edited document, including subframes.
 let missed = false; // DevTools closed while the host was away.
 let stream = null;
 
@@ -22,6 +23,15 @@ function access(command) {
 }
 
 chrome.runtime.onConnect.addListener(client => {
+    if (client.name === 'edited' && client.sender?.tab) {
+        edited.set(client, client.sender.tab.id);
+        client.onDisconnect.addListener(() => {
+            edited.delete(client);
+            publish();
+        });
+        publish();
+        return;
+    }
     if (client.name !== 'inspector' || client.sender?.url !== chrome.runtime.getURL('devtools_page.html')) return;
     inspectors.add(client);
     if (inspectors.size === 1) {
@@ -115,7 +125,9 @@ async function publish() {
     const trail = history.get(active.id);
     const url = address(active);
     const title = tab => cut(tab.title && tab.title !== blank ? tab.title : address(tab) || 'New tab', 96);
+    const changed = new Set(edited.values());
     send({event: 'state', active: active.id, url, title: title(active), blank: !url,
+          edited: changed.has(active.id), anyEdits: tabs.some(tab => changed.has(tab.id)),
           loading: active.status === 'loading', back: !!trail && trail.at > 0,
           forward: !!trail && trail.at + 1 < trail.slots.length,
           tabs: tabs.map(tab => ({id: tab.id, title: title(tab)}))});

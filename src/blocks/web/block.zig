@@ -131,6 +131,38 @@ fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
     if (b.page.stopped) return b.retry();
     if (b.page.loading) b.page.send(.{ .op = "stop" }) else b.page.send(.{ .op = "reload" });
 }
+pub fn discardDialog(title: [*:0]const u8) *adw.AlertDialog {
+    const dialog = adw.AlertDialog.new(title, "Closing can lose edits or downloads in this temporary browser. Cancel to save your work first.");
+    dialog.addResponse("close", "Close Anyway");
+    dialog.addResponse("cancel", "Cancel");
+    dialog.setResponseAppearance("close", .destructive);
+    dialog.setDefaultResponse("cancel");
+    dialog.setCloseResponse("cancel");
+    return dialog;
+}
+
+fn closeTab(b: *Browser) void {
+    const p = b.page;
+    const id = p.active orelse return;
+    if (p.confirming_tab != null) return;
+    if (!p.edited and !(p.tabs.items.len == 1 and p.download.len != 0)) {
+        return p.send(.{ .op = "closeTab", .id = id, .tabId = id });
+    }
+    // Layout changes can retire the Browser while the dialog is open.
+    p.confirming_tab = id;
+    p.refs += 1;
+    const dialog = discardDialog("Close this browser tab?");
+    _ = adw.AlertDialog.signals.response.connect(dialog, *Page, &tabResponse, p, .{});
+    dialog.as(adw.Dialog).present(b.root);
+}
+fn tabResponse(_: *adw.AlertDialog, response: [*:0]const u8, p: *Page) callconv(.c) void {
+    defer p.release();
+    const id = p.confirming_tab orelse return;
+    p.confirming_tab = null;
+    if (p.active == id and std.mem.eql(u8, std.mem.span(response), "close"))
+        p.send(.{ .op = "closeTab", .id = id, .tabId = id });
+}
+
 fn addressChanged(_: *gtk.Entry, b: *Browser) callconv(.c) void {
     if (b.retired) return;
     b.edited = true;
@@ -421,7 +453,12 @@ pub const Browser = struct {
         if (!running) {
             const start: *adw.StatusPage = @ptrCast(b.start);
             start.setTitle(b.title());
-            start.setDescription(if (b.page.failed) "Check that Chromium is installed, then press Ctrl+R to retry. The Snap and Flatpak versions don't work here." else "Press Ctrl+R to start a new session.");
+            start.setDescription(if (b.page.failed and completeAddress(b.page.url))
+                "Chromium stopped. Press Ctrl+R to start a new session with the last address ready. Unsaved edits can’t be restored."
+            else if (b.page.failed)
+                "Check that Chromium is installed, then press Ctrl+R to retry. The Snap and Flatpak versions don't work here."
+            else
+                "Press Ctrl+R to start a new session.");
             b.find.as(gtk.Widget).setVisible(0);
             b.address.as(gtk.Widget).setVisible(1);
             b.address.as(gtk.Widget).setSensitive(0);
@@ -484,12 +521,14 @@ pub const Browser = struct {
         fresh.owner = b;
         b.view = fresh.root.getFirstChild().?;
         b.canvas.setChild(fresh.root);
-        old.root.as(gobject.Object).unref();
+        defer old.root.as(gobject.Object).unref();
         const start: *adw.StatusPage = @ptrCast(b.start);
         start.setTitle("Browser");
         start.setDescription(start_hint);
         b.address.as(gtk.Widget).setSensitive(1);
         b.sync();
+        // Never silently replay a navigation or persist a private URL.
+        if (old.failed and completeAddress(old.url)) b.address.as(gtk.Editable).setText(old.url.ptr);
         b.location();
     }
     fn setAddress(b: *Browser, text: [*:0]const u8) void {
@@ -604,14 +643,14 @@ pub const Browser = struct {
         if (mods == ctrl_shift) switch (k) {
             gdk.KEY_Return, gdk.KEY_KP_Enter => b.openChromium(),
             '+' => b.zoom(1),
-            'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
+            'w' => closeTab(b),
             'i', 'j' => b.toggleInspector(),
             'c' => b.term.server.notifyMessage("Press Ctrl+C to copy, or F12 for Developer Tools."),
             't' => b.term.server.notifyMessage("Closed tabs can't be reopened here."),
             else => return false,
         } else if (mods == keys.ctrl) switch (k) {
             't' => newTab(b),
-            'w' => if (b.page.active) |id| b.page.send(.{ .op = "closeTab", .id = id }),
+            'w' => closeTab(b),
             gdk.KEY_Page_Up, gdk.KEY_Page_Down => b.cycle(k == gdk.KEY_Page_Up),
             '1'...'9' => {
                 const tabs = b.page.tabs.items;

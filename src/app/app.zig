@@ -18,6 +18,8 @@ const updates = @import("../rex/updates.zig");
 const view = @import("../rex/view.zig");
 const lineage = @import("../rex/lineage.zig");
 const termview = @import("../terminal/termview.zig");
+const BrowserPage = @import("../blocks/web/page.zig").Page;
+const discardDialog = @import("../blocks/web/block.zig").discardDialog;
 const programs = @import("../icons/programs.zig");
 const Server = server_mod.Server;
 const Workspace = @import("../ui/workspace.zig").Workspace;
@@ -591,6 +593,7 @@ pub const App = struct {
     tabs_stale: bool = false,
     /// So does what follows every pane; see `panesChanged`.
     panes_stale: bool = false,
+    quit_confirmed: bool = false,
     refresh_idle: c_uint = 0,
     /// What the corner's room was last measured for: the shown tab and its top-left pane.
     corner_for: u64 = 0,
@@ -659,6 +662,17 @@ pub const App = struct {
     }
 
     fn closingWindow(_: *gtk.Window, a: *App) callconv(.c) c_int {
+        if (!a.quit_confirmed) for (a.hosts.items) |h| {
+            var blocks = h.server.blocks.valueIterator();
+            while (blocks.next()) |info| {
+                const root = info.web_view orelse continue;
+                if (!BrowserPage.fromWidget(root).unfinished()) continue;
+                const dialog = discardDialog("Close Renux and its browser sessions?");
+                _ = adw.AlertDialog.signals.response.connect(dialog, *App, &quitResponse, a, .{});
+                dialog.as(adw.Dialog).present(a.window.as(gtk.Widget));
+                return 1;
+            }
+        };
         // GTK drops its inhibitor backend during shutdown, before that signal reaches us.
         a.awake.release(a.app.as(gtk.Application));
         a.panes_stale = false;
@@ -669,6 +683,12 @@ pub const App = struct {
             return 1;
         }
         return 0;
+    }
+
+    fn quitResponse(_: *adw.AlertDialog, response: [*:0]const u8, a: *App) callconv(.c) void {
+        if (!std.mem.eql(u8, std.mem.span(response), "close")) return;
+        a.quit_confirmed = true;
+        a.window.as(gtk.Window).close();
     }
 
     pub fn awakeChanged(a: *App) void {
@@ -4053,13 +4073,12 @@ pub const App = struct {
         out.append(gpa, t) catch {};
     }
 
-    /// Closes every picked window at once, with what is folded under them. No question asked:
-    /// picking them was the asking.
+    /// Include windows folded under the picked ones.
     fn closePicked(a: *App) void {
         var targets: std.ArrayList(Pick) = .empty;
         defer targets.deinit(gpa);
         a.pickTargets(&targets);
-        for (targets.items) |t| if (a.liveHost(t.host)) |h| h.server.closeWindow(t.session_id, t.window_id);
+        for (targets.items) |t| if (a.liveHost(t.host)) |h| a.closeTabOn(h.server, t.session_id, t.window_id);
         a.clearPicks();
     }
 
@@ -4210,7 +4229,7 @@ pub const App = struct {
             const s = a.server orelse return false;
             const sid = a.session_id orelse return false;
             const w = a.shownWindow() orelse return false;
-            s.closeWindow(sid, w.id);
+            a.closeTabOn(s, sid, w.id);
             return true;
         }
         if (std.mem.eql(u8, action, "client.tab.next")) return a.stepWindow(1);
@@ -4375,7 +4394,7 @@ pub const App = struct {
             const s = a.server orelse return false;
             const sid = a.session_id orelse return false;
             const w = a.shownWindow() orelse return false;
-            s.closeWindow(sid, w.id);
+            a.closeTabOn(s, sid, w.id);
             return true;
         }
         if (is(action, "session.close")) return a.confirmCloseSession();
@@ -4595,7 +4614,7 @@ pub const App = struct {
     fn closeOthers(a: *App) bool {
         const t = a.target() orelse return false;
         const ws = a.workspace orelse return false;
-        for (ws.panes.items) |p| if (!std.mem.eql(u8, p.block_id, t[2])) t[0].closeBlock(t[1], p.block_id);
+        for (ws.panes.items) |p| if (!std.mem.eql(u8, p.block_id, t[2])) a.closePaneOn(t[0], t[1], p.block_id);
         return true;
     }
 
@@ -4742,7 +4761,7 @@ pub const App = struct {
         const sid = a.session_id orelse return false;
         const v = s.sessionView(sid) orelse return false;
         const w = a.shownWindow() orelse return false;
-        for (v.windows) |*other| if (other != w) s.closeWindow(sid, other.id);
+        for (v.windows) |*other| if (other != w) a.closeTabOn(s, sid, other.id);
         return true;
     }
 
@@ -5052,7 +5071,41 @@ pub const App = struct {
     fn closePane(a: *App) void {
         if (a.workspace) |ws| if (ws.cancelPicker()) return;
         const t = a.target() orelse return;
-        t[0].closeBlock(t[1], t[2]);
+        a.closePaneOn(t[0], t[1], t[2]);
+    }
+
+    fn unfinishedBrowser(s: *Server, id: []const u8) bool {
+        const info = s.blockInfo(id) orelse return false;
+        return BrowserPage.fromWidget(info.web_view orelse return false).unfinished();
+    }
+
+    fn closePaneOn(a: *App, s: *Server, sid: []const u8, id: []const u8) void {
+        if (unfinishedBrowser(s, id)) return a.confirmBrowserClose(s, sid, "", id);
+        s.closeBlock(sid, id);
+    }
+
+    pub fn closeTabOn(a: *App, s: *Server, sid: []const u8, wid: []const u8) void {
+        if (s.sessionView(sid)) |v| if (v.window(wid)) |w| {
+            for (w.layers) |layer| for (layer.blocks) |block| {
+                if (unfinishedBrowser(s, block.id)) return a.confirmBrowserClose(s, sid, wid, "");
+            };
+        };
+        s.closeWindow(sid, wid);
+    }
+
+    fn confirmBrowserClose(a: *App, s: *Server, sid: []const u8, wid: []const u8, bid: []const u8) void {
+        const ctx = a.renameCtxOn(a.hostOf(s) orelse return, sid, wid, bid) orelse return;
+        const dialog = discardDialog(if (bid.len != 0) "Close this browser pane?" else "Close this workspace tab and all its panes?");
+        const Done = struct {
+            fn run(_: *adw.AlertDialog, response: [*:0]const u8, c: *RenameCtx) callconv(.c) void {
+                defer c.free();
+                if (!std.mem.eql(u8, std.mem.span(response), "close")) return;
+                const h = c.app.liveHost(c.host) orelse return;
+                if (c.block_id.len != 0) h.server.closeBlock(c.session_id, c.block_id) else h.server.closeWindow(c.session_id, c.window_id);
+            }
+        };
+        _ = adw.AlertDialog.signals.response.connect(dialog, *RenameCtx, &Done.run, ctx, .{});
+        dialog.as(adw.Dialog).present(a.window.as(gtk.Widget));
     }
 
     fn zoomPane(a: *App) void {
@@ -5225,7 +5278,7 @@ pub const App = struct {
 
     fn closeWindowAction(a: *App, session: []const u8, window_id: []const u8) void {
         const t = a.sessionTarget(session) orelse return;
-        t.host.server.closeWindow(t.id, window_id);
+        a.closeTabOn(t.host.server, t.id, window_id);
     }
 
     fn renameWindowAction(a: *App, session: []const u8, window_id: []const u8) void {

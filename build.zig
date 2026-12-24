@@ -103,7 +103,7 @@ pub fn build(b: *std.Build) void {
             inline for (.{
                 "tabs.py",                    "native.py",           "downloads.py",          "mirror.py",                "surface.py",
                 "extension/manifest.json",    "extension/worker.js", "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
-                "extension/devtools_page.js",
+                "extension/devtools_page.js", "extension/drafts.js",
             }) |name|
                 b.installFile("src/blocks/web/" ++ name, dir ++ name);
             inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|

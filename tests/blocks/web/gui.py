@@ -15,6 +15,7 @@ import threading
 import time
 
 from Xlib import X, XK, display
+from Xlib.protocol import event
 from Xlib.ext.xtest import fake_input
 
 
@@ -190,7 +191,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
     url = 'unix://' + tmp + '/server.sock'
     Path('init.lua').write_text('rex.plugin{ name="renux", command={' + ','.join(
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
-        'rex.bind("ctrl+b>z", "pane.zoom")\n')
+        'rex.bind("ctrl+b>z", "pane.zoom")\n'
+        'rex.bind("ctrl+b>p", "pane.close")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text('[renux]\nwelcomed=true\n')
     Path('.config/mimeapps.list').write_text('[Default Applications]\nx-scheme-handler/http=fixture.desktop;\n')
@@ -261,6 +263,16 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Right')
         key('Control_L', 'v')
         wait('plain-text clipboard', lambda: '/pasted' in requests)
+        # A local close must not silently discard the edited document.
+        key('Control_L', 'w')
+        wait('tab close warning', lambda: not color('8045bc'))
+        key('Escape')
+        wait('cancel tab close', lambda: color('8045bc'))
+        key('Control_L', 'b')
+        key('p')
+        wait('pane close warning', lambda: not color('8045bc'))
+        key('Escape')
+        wait('cancel pane close', lambda: color('8045bc'))
         access('control')
         assert action('page')['mode'] == 'control'
         action('visual', denied=True)  # The page contains a password field.
@@ -268,6 +280,13 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('new tab', lambda: not color('8045bc'))
         navigate('two')
         wait('second tab', lambda: color('e93d17'))
+        # The unsaved tab is in the background. Closing the application still asks.
+        win.send_event(event.ClientMessage(window=win, client_type=x.intern_atom('WM_PROTOCOLS'),
+                                           data=(32, [x.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0])))
+        x.sync()
+        wait('quit warning', lambda: not color('e93d17'))
+        key('Escape')
+        wait('cancel quit', lambda: color('e93d17'))
         action('page', denied=True)
         if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
             sp.run(['import', '-window', str(win.id), path + '-tabs.png'], timeout=4, check=True)
@@ -391,8 +410,22 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         time.sleep(.3)
         key('Control_L', 'r')
         _, third = profile()
+        navigate('recover')
+        wait('page before crash', lambda: color('275bab'))
+        # Kill the disposable Chromium process, not its helper or the Rex server.
+        chrome_pid, = [pid for pid in children(int(helper()))
+                       if b'--start-fullscreen' in Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')]
+        os.kill(int(chrome_pid), 9)
+        wait('crash cleanup', lambda: not helper() and not third.exists())
+        time.sleep(.3)
+        key('Control_L', 'r')
+        _, fourth = profile()
+        time.sleep(.4)
+        assert requests.count('/recover') == 1
+        key('Return')
+        wait('open previous address on request', lambda: requests.count('/recover') == 2 and color('275bab'))
         rex('block', 'close', block)
-        wait('block close and profile cleanup', lambda: not helper() and not third.exists())
+        wait('block close and profile cleanup', lambda: not helper() and not fourth.exists())
         assert app.poll() is None
         print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout and cleanup passed')
     finally:
