@@ -130,7 +130,7 @@ pub const Page = struct {
     pub fn save(p: *Page) bool {
         if (p.state == .conflict) return false;
         p.state = .failed;
-        if (!p.write()) return false;
+        if (!p.sync(.save)) return false;
         p.state = .saved;
         return true;
     }
@@ -144,7 +144,16 @@ pub const Page = struct {
         return false;
     }
 
-    fn write(p: *Page) bool {
+    /// Check before sending private text, not just when cleaning up after the host accepts it.
+    pub fn readyToShare(p: *Page) bool {
+        return switch (p.state) {
+            .conflict => false,
+            .failed => p.save(),
+            .saved => p.sync(.check),
+        };
+    }
+
+    fn sync(p: *Page, mode: enum { check, save }) bool {
         const dir = folder() orelse return false;
         defer gpa.free(dir);
         const f = p.file(dir) orelse return false;
@@ -156,6 +165,7 @@ pub const Page = struct {
         defer _ = std.c.close(fd);
         if (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return false;
         if (!p.unchanged(f, if (p.adopt_from == null) p.stamp else null)) return false;
+        if (mode == .check) return true;
         // Move the old file first. A failed copy-and-unlink would leave a second draft to adopt later.
         if (p.adopt_from) |old| {
             if (!p.unchanged(old, p.stamp) or std.c.rename(old.ptr, f.ptr) != 0) return false;
@@ -379,6 +389,7 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
         try std.testing.expect(fd >= 0);
         defer _ = std.c.close(fd);
         try std.testing.expectEqual(0, std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB));
+        try std.testing.expect(!first.readyToShare());
         try std.testing.expect(!second.save() and second.state == .failed);
         const moved = adopter.page("/same.md", Blocks{ .open = false });
         try std.testing.expect(moved.state == .failed and moved.adopt_from != null);
@@ -401,6 +412,7 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
     try std.testing.expectEqualStrings("beta", first.notes.items[0].text);
     second.notes.pop().?.free();
     try std.testing.expect(second.save());
+    try std.testing.expect(!first.readyToShare() and first.state == .conflict);
     try std.testing.expect(!first.save() and first.state == .conflict);
     try std.testing.expect(first.reload());
     try std.testing.expectEqual(0, first.notes.items.len);

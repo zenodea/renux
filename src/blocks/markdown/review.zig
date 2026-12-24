@@ -65,6 +65,7 @@ pub const Review = struct {
     history: *gtk.Button,
     gutter: *gtk.Overlay,
     active: ?usize = null,
+    rendered_drafts: usize = 0,
     editing: ?Editor = null,
     composing: bool = false,
     // Per-file so changing a document remotely never sends drafts to a different file.
@@ -197,11 +198,27 @@ pub const Review = struct {
         defer gpa.free(z);
         l.setText(z.ptr);
     }
-    fn tag(b: *gtk.Button, i: usize) void {
-        b.as(gobject.Object).setData("note-index", @ptrFromInt(i + 1));
+    // A retired view can finish sharing and remove drafts before these buttons are redrawn.
+    fn tag(r: *Review, b: *gtk.Button, i: usize) void {
+        const drafts = r.local().items;
+        if (i < drafts.len) return b.as(gobject.Object).setData("draft-id", @ptrFromInt(drafts[i].id));
+        const id = r.threads()[i - drafts.len].id;
+        b.as(gobject.Object).setDataFull("thread-id", glib.strndup(@ptrCast(id.ptr), id.len), &glib.free);
     }
-    fn index(b: *gtk.Button) usize {
-        return @intFromPtr(b.as(gobject.Object).getData("note-index")) - 1;
+    fn threadIndex(r: *Review, b: *gtk.Button) ?usize {
+        if (r.dead or r.doc.retired) return null;
+        const raw: [*:0]const u8 = @ptrCast(b.as(gobject.Object).getData("thread-id") orelse return null);
+        const id = std.mem.span(raw);
+        for (r.threads(), 0..) |thread, i| if (eql(u8, thread.id, id)) return i;
+        return null;
+    }
+    fn index(r: *Review, b: *gtk.Button) ?usize {
+        const drafts = r.local().items;
+        if (b.as(gobject.Object).getData("draft-id")) |id| {
+            for (drafts, 0..) |draft, i| if (draft.id == @intFromPtr(id)) return i;
+            return null;
+        }
+        return drafts.len + (r.threadIndex(b) orelse return null);
     }
     fn local(r: *Review) *Drafts {
         return &r.page.?.notes;
@@ -365,7 +382,12 @@ pub const Review = struct {
         r.poll();
     }
     pub fn poll(r: *Review) void {
-        if (!r.supported or r.fetching or r.pending != null or r.doc.len == 0 or r.doc.clamp.getChild() == null) return;
+        if (r.doc.clamp.getChild() == null) return;
+        if (r.page != null and r.rendered_drafts != r.local().items.len) {
+            r.active = null;
+            r.refresh();
+        }
+        if (!r.supported or r.fetching or r.pending != null or r.doc.len == 0) return;
         const now = glib.getMonotonicTime();
         if (now - r.last_poll < 2_000_000) return;
         r.last_poll = now;
@@ -515,7 +537,7 @@ pub const Review = struct {
                 defer gpa.free(z);
                 button_widget.setTooltipText(z.ptr);
             } else |_| {}
-            tag(b, i);
+            r.tag(b, i);
             b.as(gobject.Object).setDataFull("passage", w.as(gobject.Object).ref(), &unref);
             button_widget.addCssClass("md-pin");
             button_widget.addCssClass(accents[i % 6]);
@@ -524,7 +546,7 @@ pub const Review = struct {
         }
     }
     fn pinClicked(b: *gtk.Button, r: *Review) callconv(.c) void {
-        r.show(index(b));
+        r.show(r.index(b) orelse return);
     }
     fn passageClicked(_: *gtk.GestureClick, n: c_int, x: f64, y: f64, r: *Review) callconv(.c) void {
         if (n != 1 or passages.selected(r.root()) != null) return;
@@ -598,6 +620,7 @@ pub const Review = struct {
     }
     fn refresh(r: *Review) void {
         const drafts = r.local().items;
+        r.rendered_drafts = drafts.len;
         const all = r.threads();
         var marks: [192]passages.Mark = undefined;
         var count: usize = 0;
@@ -627,7 +650,7 @@ pub const Review = struct {
             var time: [64]u8 = undefined;
             if (t == null) {
                 const pick = button(card, "", "Open this note at its passage", r, pinClicked);
-                tag(pick, i);
+                r.tag(pick, i);
                 const summary = gtk.Box.new(.horizontal, 8);
                 const number = std.fmt.bufPrint(&buf, "{d}", .{i + 1}) catch unreachable;
                 _ = label(summary, number, "heading");
@@ -645,7 +668,7 @@ pub const Review = struct {
             const pick = button(card, name, "Jump to passage", r, jump);
             pick.as(gtk.Widget).setHalign(.start);
             pick.as(gtk.Widget).addCssClass(accents[i % 6]);
-            tag(pick, i);
+            r.tag(pick, i);
             if (!attached) {
                 const q = label(card, m.quote, "dim-label");
                 q.setLines(2);
@@ -659,8 +682,8 @@ pub const Review = struct {
                 if (at.len != 0) answer.as(gtk.Widget).setTooltipText(at.ptr);
             }
             const actions = row(card);
-            if (!thread.resolved) tag(button(actions, "Reply", "Reply to this thread", r, reply), i);
-            tag(button(actions, if (thread.resolved) "Reopen" else "Resolve", "Change thread status", r, resolve), i);
+            if (!thread.resolved) r.tag(button(actions, "Reply", "Reply to this thread", r, reply), i);
+            r.tag(button(actions, if (thread.resolved) "Reopen" else "Resolve", "Change thread status", r, resolve), i);
         }
         if (count == 0) _ = label(r.list, "Select a passage and press c to comment. Drafts stay on this computer until you share them.", "dim-label");
         r.history.as(gtk.Widget).setVisible(@intFromBool(history and r.editor.getVisible() == 0 and r.active == null));
@@ -696,7 +719,7 @@ pub const Review = struct {
         r.refresh();
     }
     fn jump(b: *gtk.Button, r: *Review) callconv(.c) void {
-        r.go(index(b));
+        r.go(r.index(b) orelse return);
     }
     fn go(r: *Review, i: usize) void {
         const target = r.mark(i) orelse return;
@@ -739,13 +762,15 @@ pub const Review = struct {
         r.compose(.{ .note = Draft.init(s.quote, s.context, "", passages.placeOf(r.root(), s)) catch return });
     }
     fn reply(b: *gtk.Button, r: *Review) callconv(.c) void {
-        r.active = index(b);
-        const t = r.threads()[index(b) - r.local().items.len];
+        const i = r.threadIndex(b) orelse return;
+        const t = r.threads()[i];
+        if (t.resolved) return;
+        r.active = r.local().items.len + i;
         const note = Draft.init(t.quote, t.context, "", placeIn(t)) catch return;
         r.compose(.{ .note = note, .reply = gpa.dupe(u8, t.id) catch return note.free() });
     }
     fn resolve(b: *gtk.Button, r: *Review) callconv(.c) void {
-        const t = r.threads()[index(b) - r.local().items.len];
+        const t = r.threads()[r.threadIndex(b) orelse return];
         r.send(.resolve, .{ .id = t.id, .resolved = !t.resolved });
     }
     fn compose(r: *Review, e: Editor) void {
@@ -889,7 +914,11 @@ pub const Review = struct {
         return 0;
     }
     fn publish(_: *gtk.Button, r: *Review) callconv(.c) void {
-        if (r.editing != null or r.local().items.len == 0) return;
+        if (r.dead or r.doc.retired or r.editing != null or r.local().items.len == 0) return;
+        if (!r.page.?.readyToShare()) return r.server.notifyMessage(if (r.page.?.state == .conflict)
+            "Drafts changed in another window. Open Notes to reload before sharing."
+        else
+            "Can't check saved drafts. Try sharing again.");
         r.send(.publish, .{ .notes = r.batchNotes(), .revision = r.revision() });
     }
     fn batchNotes(r: *Review) []const Draft {
@@ -1074,4 +1103,53 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     try std.testing.expect(r.editing == null);
     try std.testing.expectEqualStrings("other window", r.local().items[0].text);
     try std.testing.expect(page.save());
+
+    // Both the shortcut and the button must stop before send(), even on a known conflict.
+    try std.testing.expect(r.page.?.readyToShare());
+    page.notes.pop().?.free();
+    try page.notes.append(gpa, try .init("quote", "", "replacement", .{}));
+    try std.testing.expect(page.save());
+    try std.testing.expect(r.key('s', keys.ctrl | keys.shift, 0));
+    try std.testing.expect(r.page.?.state == .conflict);
+    try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "before sharing"));
+    Review.publish(r.share, r);
+    try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "before sharing"));
+    r.reloadDrafts();
+    try std.testing.expectEqualStrings("replacement", r.local().items[0].text);
+    try std.testing.expect(r.page.?.readyToShare());
+    try testRetiredShare(r, box);
+}
+
+fn testRetiredShare(old: *Review, box: *gtk.Box) !void {
+    old.pending = .publish;
+    old.sent_from = old.page;
+    old.sent.clearRetainingCapacity();
+    try old.sent.append(gpa, old.local().items[0].id);
+    old.doc.retired = true;
+    old.retire();
+    var doc: Document = .{ .term = old.doc.term, .root = box.as(gtk.Widget), .path = undefined, .scroll = gtk.ScrolledWindow.new(), .clamp = @import("adw").Clamp.new() };
+    doc.clamp.setChild(gtk.Box.new(.vertical, 0).as(gtk.Widget));
+    const r = Review.create(&doc, box, box);
+    doc.review = r;
+    defer r.destroy();
+    r.load("/a.md", "");
+    r.shared = try std.json.parseFromSlice(Shared, gpa,
+        \\{"version":"1","comments":[
+        \\{"id":"one","quote":"quote","text":"first","resolved":false,"replies":[]},
+        \\{"id":"two","quote":"quote","text":"second","resolved":false,"replies":[]}]}
+    , .{});
+    r.show(null);
+    const draft = r.list.as(gtk.Widget).getFirstChild().?;
+    const draft_button = gobject.ext.cast(gtk.Button, draft.getFirstChild().?).?;
+    const actions = draft.getNextSibling().?.getLastChild().?;
+    const reply_button = gobject.ext.cast(gtk.Button, actions.getFirstChild().?).?;
+    const resolve_button = gobject.ext.cast(gtk.Button, actions.getLastChild().?).?;
+    old.received(.{ .ok = null });
+    try std.testing.expectEqual(0, r.local().items.len);
+    try std.testing.expect(r.index(draft_button) == null);
+    try std.testing.expectEqual(0, r.threadIndex(resolve_button).?);
+    Review.reply(reply_button, r);
+    try std.testing.expectEqualStrings("one", r.editing.?.reply.?);
+    r.poll();
+    try std.testing.expectEqual(0, r.rendered_drafts);
 }
