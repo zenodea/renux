@@ -89,8 +89,8 @@ pub const Event = struct {
     col: usize = 0,
     popup: ?usize = null,
     tab: ?u32 = null,
-    // Local only: PTY keys to send once the host accepts this event.
-    keys_after: usize = 0,
+    // Local only: PTY keys and pastes to send once the host accepts this event.
+    inputs_after: usize = 0,
 
     pub fn jsonStringify(ev: Event, jw: anytype) !void {
         if (ev.tab) |id| return jw.write(.{ "tab", id });
@@ -106,10 +106,24 @@ pub const Queue = struct {
     events: [64]Event = undefined,
     count: usize = 0,
     sent: usize = 0,
-    held: std.ArrayList(keys.Key) = .empty,
+    held: std.ArrayList(Input) = .empty,
+    generation: u64 = 0,
+    delivered: usize = 0,
+
+    const Input = union(enum) {
+        key: keys.Key,
+        paste: ?[]u8,
+
+        fn deinit(item: Input) void {
+            if (item == .paste) if (item.paste) |text| gpa.free(text);
+        }
+    };
 
     pub fn reset(q: *Queue) void {
+        for (q.held.items) |item| item.deinit();
         q.held.clearAndFree(gpa);
+        q.generation +%= 1;
+        q.delivered = 0;
         q.count = 0;
         q.sent = 0;
     }
@@ -120,46 +134,123 @@ pub const Queue = struct {
             const last = q.events[q.count - 1];
             const drag = std.mem.eql(u8, ev.action, "drag") and std.mem.eql(u8, last.action, "drag");
             const move = std.mem.eql(u8, ev.button, "move") and std.mem.eql(u8, last.button, "move");
-            if (last.keys_after == 0 and (drag or move)) q.count -= 1;
+            if (last.inputs_after == 0 and (drag or move)) q.count -= 1;
         }
         if (q.count >= q.events.len - @as(usize, @intFromBool(!std.mem.eql(u8, ev.action, "release")))) return;
         q.events[q.count] = ev;
         q.count += 1;
     }
 
+    fn stage(q: *Queue, item: Input) !bool {
+        // Hover changes no insertion point. Ignore trailing moves unless they
+        // already went out in the same batch as the click we need to wait for.
+        var n = q.count;
+        while (n != 0 and std.mem.eql(u8, q.events[n - 1].button, "move")) n -= 1;
+        if (n == 0) return false;
+        try q.held.append(gpa, item);
+        q.events[@max(n, q.sent) - 1].inputs_after += 1;
+        return true;
+    }
+
     pub fn hold(q: *Queue, key: keys.Key) !bool {
-        if (q.count == 0) return false;
-        try q.held.append(gpa, key);
-        q.events[q.count - 1].keys_after += 1;
+        return q.stage(.{ .key = key });
+    }
+
+    pub const Paste = struct { generation: u64, index: usize };
+
+    // Reserve the paste's place between keys before GTK reads the clipboard.
+    // An unanswered read never holds up typing once the click is confirmed.
+    pub fn reservePaste(q: *Queue) !?Paste {
+        if (!try q.stage(.{ .paste = null })) return null;
+        return .{ .generation = q.generation, .index = q.delivered + q.held.items.len - 1 };
+    }
+
+    pub fn completePaste(q: *Queue, p: Paste, text: []const u8) !bool {
+        if (p.generation != q.generation) return true; // The view reset, discard this paste too.
+        if (p.index < q.delivered) return false; // The click already arrived. Paste normally.
+        q.held.items[p.index - q.delivered].paste = try gpa.dupe(u8, text);
         return true;
     }
 
     pub fn batch(q: *Queue) []const Event {
+        // A batch split at a paste was already accepted. Don't replay it.
+        if (q.sent != 0) return &.{};
         // nvim_input_mouse shares one position across pending events. Let Neovim
         // process a press before a fast drag overwrites its anchor.
         for (q.events[0..q.count]) |ev| {
             const first = q.events[0];
             if (ev.grid != first.grid or ev.row != first.row or ev.col != first.col) break;
             q.sent += 1;
-            if (ev.keys_after != 0) break;
+            if (ev.inputs_after != 0) break;
         }
         return q.events[0..q.sent];
     }
 
-    pub fn ready(q: *Queue) []const keys.Key {
+    pub fn ready(q: *Queue) []const Input {
         if (q.sent == 0) return &.{};
-        return q.held.items[0..q.events[q.sent - 1].keys_after];
+        const items = q.held.items[0..q.events[q.sent - 1].inputs_after];
+        // Nvim can process ordinary keys before a bracketed paste from the
+        // same PTY read. Give the paste a poll before sending more keys.
+        for (items, 0..) |item, i| if (item == .paste and item.paste != null) return items[0 .. i + 1];
+        return items;
     }
 
     pub fn finish(q: *Queue) void {
         if (q.sent == 0) return;
-        const n = q.ready().len;
-        if (n != 0) q.held.replaceRangeAssumeCapacity(0, n, &.{});
+        const items = q.ready();
+        for (items) |item| item.deinit();
+        q.delivered += items.len;
+        if (items.len != 0) q.held.replaceRangeAssumeCapacity(0, items.len, &.{});
+        q.events[q.sent - 1].inputs_after -= items.len;
+        if (q.events[q.sent - 1].inputs_after != 0) return;
         std.mem.copyForwards(Event, &q.events, q.events[q.sent..q.count]);
         q.count -= q.sent;
         q.sent = 0;
     }
 };
+
+test "hover never delays typing, even when it follows a click" {
+    var q: Queue = .{};
+    defer q.reset();
+    const x = keys.forChar('x', 0);
+    q.push(.{ .button = "move" });
+    try std.testing.expect(!try q.hold(x));
+    _ = q.batch();
+    try std.testing.expect(!try q.hold(x));
+    q.finish();
+    q.push(.{ .action = "press" });
+    q.push(.{ .button = "move", .row = 1 });
+    try std.testing.expect(try q.hold(x));
+    try std.testing.expect(q.batch().len == 1 and q.ready().len == 1);
+    q.finish();
+    try std.testing.expect(!try q.hold(x));
+}
+
+test "clipboard text follows the click and retains its place between keys" {
+    var q: Queue = .{};
+    defer q.reset();
+    try std.testing.expect(try q.reservePaste() == null);
+    q.push(.{ .action = "press" });
+    try std.testing.expect(try q.hold(keys.forChar('a', 0)));
+    const p = (try q.reservePaste()).?;
+    try std.testing.expect(try q.hold(keys.forChar('b', 0)));
+    _ = q.batch();
+    try std.testing.expect(try q.completePaste(p, "hi"));
+    try std.testing.expectEqualStrings("a", q.ready()[0].key.text());
+    try std.testing.expectEqualStrings("hi", q.ready()[1].paste.?);
+    try std.testing.expect(q.ready().len == 2);
+    q.finish();
+    try std.testing.expect(q.batch().len == 0);
+    try std.testing.expectEqualStrings("b", q.ready()[0].key.text());
+    q.finish();
+    q.push(.{ .action = "press" });
+    const slow = (try q.reservePaste()).?;
+    _ = q.batch();
+    q.finish();
+    try std.testing.expect(!try q.completePaste(slow, "late"));
+    q.reset();
+    try std.testing.expect(try q.completePaste(slow, "stale"));
+}
 
 test "only keys following a confirmed pointer batch reach the PTY" {
     var q: Queue = .{};
@@ -180,11 +271,11 @@ test "only keys following a confirmed pointer batch reach the PTY" {
     q.push(.{ .action = "drag", .row = 1 });
     try std.testing.expect(q.batch().len == 1); // Don't merge across the key.
     try std.testing.expect(try q.hold(up));
-    try std.testing.expect(q.ready().len == 1 and q.ready()[0].action == .press);
+    try std.testing.expect(q.ready().len == 1 and q.ready()[0].key.action == .press);
     q.finish();
     try std.testing.expect(q.batch().len == 1);
     try std.testing.expect(try q.hold(x)); // The last drag is already in flight.
-    try std.testing.expect(q.ready().len == 2 and q.ready()[0].action == .release and q.ready()[1].action == .press);
+    try std.testing.expect(q.ready().len == 2 and q.ready()[0].key.action == .release and q.ready()[1].key.action == .press);
     q.reset(); // A failed poll must not replay keys after reconnect.
     try std.testing.expect(q.ready().len == 0 and !try q.hold(x));
 }

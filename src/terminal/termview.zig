@@ -2208,7 +2208,15 @@ pub const TermView = struct {
         switch (clipboardKind(clipboard.getFormats())) {
             .files => clipboard.readValueAsync(gdk.FileList.getGObjectType(), 0, null, &pastedFiles, ids),
             .image => clipboard.readTextureAsync(null, &pastedImage, ids),
-            .text => clipboard.readTextAsync(null, &pasted, ids),
+            .text => {
+                if (v.editor) |e| {
+                    ids.paste = e.queue.reservePaste() catch {
+                        ids.destroy();
+                        return v.server.notifyMessage("Couldn't paste: there isn't enough memory");
+                    };
+                }
+                clipboard.readTextAsync(null, &pasted, ids);
+            },
         }
     }
 
@@ -2217,8 +2225,23 @@ pub const TermView = struct {
         session_id: []u8,
         block_id: []u8,
         widget: gobject.WeakRef,
+        paste: ?@import("../blocks/nvim/input.zig").Queue.Paste = null,
+        confirm_text: ?[]u8 = null,
+
+        fn deliver(t: *PasteTarget, text: []const u8) void {
+            if (t.paste) |p| {
+                const obj = t.widget.get() orelse return;
+                defer obj.unref();
+                const canvas: *Canvas = @ptrCast(@alignCast(obj));
+                const v = canvas.view orelse return;
+                const e = v.editor orelse return;
+                if (e.queue.completePaste(p, text) catch return t.server.notifyMessage("Couldn't paste: there isn't enough memory")) return;
+            }
+            t.server.paste(t.session_id, t.block_id, text);
+        }
 
         fn destroy(t: *PasteTarget) void {
+            if (t.confirm_text) |text| gpa.free(text);
             t.widget.clear();
             gpa.free(t.session_id);
             gpa.free(t.block_id);
@@ -2299,8 +2322,6 @@ pub const TermView = struct {
         inserted = v.insertFiles(&.{image}, true);
     }
 
-    const PendingPaste = struct { server: *Server, session_id: []u8, block_id: []u8, text: []u8 };
-
     /// Whether pasted text would run something by itself: without bracketed paste, a program
     /// takes every line break as Enter, one at the very end too.
     fn pasteRuns(text: []const u8, bracketed: bool) bool {
@@ -2324,13 +2345,7 @@ pub const TermView = struct {
     }
 
     fn confirmPaste(t: *PasteTarget, text: []const u8) !void {
-        const pending = try gpa.create(PendingPaste);
-        errdefer gpa.destroy(pending);
-        const session_id = try gpa.dupe(u8, t.session_id);
-        errdefer gpa.free(session_id);
-        const block_id = try gpa.dupe(u8, t.block_id);
-        errdefer gpa.free(block_id);
-        pending.* = .{ .server = t.server, .session_id = session_id, .block_id = block_id, .text = try gpa.dupe(u8, text) };
+        t.confirm_text = try gpa.dupe(u8, text);
 
         const lines = pasteLines(text);
         var buf: [96]u8 = undefined;
@@ -2344,7 +2359,7 @@ pub const TermView = struct {
         dialog.addResponse("paste", "Paste");
         dialog.setResponseAppearance("paste", .destructive);
         dialog.setDefaultResponse("cancel");
-        _ = adw.AlertDialog.signals.response.connect(dialog, *PendingPaste, &pasteAnswered, pending, .{});
+        _ = adw.AlertDialog.signals.response.connect(dialog, *PasteTarget, &pasteAnswered, t, .{});
         // Over the pane, or the app's window if the pane went meanwhile. With neither, the
         // question gets a window of its own.
         const pane: ?*gobject.Object = t.widget.get();
@@ -2359,19 +2374,18 @@ pub const TermView = struct {
         dialog.as(adw.Dialog).present(parent);
     }
 
-    fn pasteAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *PendingPaste) callconv(.c) void {
+    fn pasteAnswered(_: *adw.AlertDialog, response: [*:0]const u8, t: *PasteTarget) callconv(.c) void {
+        defer t.destroy();
+        if (!t.server.isLive()) return;
         const r = std.mem.span(response);
-        const text: ?[]const u8 = if (std.mem.eql(u8, r, "paste")) p.text else if (std.mem.eql(u8, r, "trim")) std.mem.trimEnd(u8, p.text, "\r\n") else null;
-        if (text) |body| if (p.server.isLive()) p.server.paste(p.session_id, p.block_id, body);
-        gpa.free(p.session_id);
-        gpa.free(p.block_id);
-        gpa.free(p.text);
-        gpa.destroy(p);
+        const text = t.confirm_text.?;
+        if (std.mem.eql(u8, r, "paste")) t.deliver(text) else if (std.mem.eql(u8, r, "trim")) t.deliver(std.mem.trimEnd(u8, text, "\r\n"));
     }
 
     fn pasted(source: ?*gobject.Object, result: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
         const t: *PasteTarget = @ptrCast(@alignCast(data.?));
-        defer t.destroy();
+        var confirming = false;
+        defer if (!confirming) t.destroy();
         const clipboard: *gdk.Clipboard = @ptrCast(source orelse return);
         var failure: ?*glib.Error = null;
         defer if (failure) |err| err.free();
@@ -2390,9 +2404,11 @@ pub const TermView = struct {
         if (!t.server.isLive()) return;
         const bracketed = if (t.server.streams.get(t.block_id)) |st| if (st.term) |tm| tm.frame.bracketed_paste else false else false;
         if (settings.current.paste_warning and pasteRuns(body, bracketed)) {
-            return confirmPaste(t, body) catch t.server.notifyMessage("Couldn't paste: there isn't enough memory");
+            confirmPaste(t, body) catch return t.server.notifyMessage("Couldn't paste: there isn't enough memory");
+            confirming = true; // pasteAnswered now owns the target.
+            return;
         }
-        t.server.paste(t.session_id, t.block_id, body);
+        t.deliver(body);
     }
 
     // View coordinates only: magnification never changes the font or terminal grid.

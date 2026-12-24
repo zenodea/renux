@@ -151,7 +151,7 @@ pub const Editor = struct {
     fn cancelQueued(e: *Editor) void {
         const skipped = e.queue.held.items.len != 0;
         e.queue.reset();
-        if (skipped and !e.retired) e.term.server.notifyMessage("Nvim didn't confirm the pointer input. Skipped the following keys to avoid editing the wrong text.");
+        if (skipped and !e.retired) e.term.server.notifyMessage("Nvim didn't confirm the pointer input. Skipped the following input to avoid editing the wrong text.");
     }
 
     fn resetInput(e: *Editor) void {
@@ -436,8 +436,12 @@ pub const Editor = struct {
             }
         }
         // The host accepted this batch against the same attachment. Send the
-        // already translated keys to this pane, not through current bindings.
-        for (e.queue.ready()) |key| e.term.server.sendKey(e.term.session_id, e.term.block_id, key);
+        // queued input to this pane, not through current bindings.
+        const tv = e.term;
+        for (e.queue.ready()) |item| switch (item) {
+            .key => |key| tv.server.sendKey(tv.session_id, tv.block_id, key),
+            .paste => |paste| if (paste) |text| tv.server.paste(tv.session_id, tv.block_id, text),
+        };
         e.queue.finish();
         // Drain a frame split across replies without waiting a full frame between chunks.
         e.poll_ms = nextPoll(e.poll_ms, e.term.active_pane, changed, partial or e.urgent or e.queue.count != 0);
