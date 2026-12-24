@@ -20,15 +20,21 @@ from Xlib.ext.xtest import fake_input
 
 
 scales = sys.argv[-1:] == ['--scale']
+soaking = '--soak' in sys.argv
 if sys.argv[1:2] != ['--isolated']:
-    screen = '4400x1440x24' if scales else '1600x1000x24'
+    if soaking and (len(sys.argv) != 4 or sys.argv[2] != '--soak'
+                    or not sys.argv[3].isdecimal() or not int(sys.argv[3])):
+        raise SystemExit('Usage: gui.py /path/to/renux --soak SECONDS')
+    screen = '4400x1440x24' if scales else '3300x1000x24' if soaking else '1600x1000x24'
     raise SystemExit(sp.call([
         'unshare', '--map-current-user', '--keep-caps', '-n', 'sh', '-ec',
-        'ip link set lo up; exec "$@"', 'sh', 'xvfb-run', '-n', '191', '-a', '-s', '-screen 0 ' + screen,
+        'ip link set lo up; exec "$@"', 'sh', 'xvfb-run', '-a', '-s', '-screen 0 ' + screen,
         sys.executable, '-B', __file__, '--isolated', *sys.argv[1:],
     ]))
 if {name for _, name in socket.if_nameindex()} != {'lo'}:
     raise SystemExit('Expected a private network namespace')
+if soaking:
+    import soak
 
 renux = str(Path(sys.argv[2]).absolute())
 plugin = Path(__file__).resolve().parents[3] / 'scripts/rex_blocks/plugin.py'
@@ -58,6 +64,9 @@ class Site(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.end_headers()
+        if soaking and self.path == '/soak':
+            self.wfile.write(soak.PAGE)
+            return
         if self.path == '/visual':
             self.wfile.write(b'''<!doctype html><title>Canvas</title>
                 <style>body{background:#178167;height:300vh} canvas{position:fixed;inset:0;width:100%;height:100vh}</style>
@@ -96,14 +105,14 @@ class Site(BaseHTTPRequestHandler):
             </script>''')
 
 
-def wait(label, check):
+def wait(label, check, interval=.04):
     deadline = time.monotonic() + 10
     while not (result := check()):
         if time.monotonic() > deadline:
             if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
                 sp.run(['import', '-window', 'root', path + '-failure.png'], timeout=4)
             raise AssertionError('Timed out waiting for ' + label)
-        time.sleep(.04)
+        time.sleep(interval)
     return result
 
 
@@ -170,14 +179,15 @@ def profile():
     return pid, home
 
 
-def window(ignore=None):
+def window(*ignore):
     for w in x.screen().root.query_tree().children:
-        if w != ignore and w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 300:
+        if w not in ignore and w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 300:
             return w
 
 
-def color(rgb, at=920, y=325):
-    return bytes.fromhex(rgb)[::-1] + b'\xff' in win.get_image(at, y, 60, 40, X.ZPixmap, 0xffffffff).data
+def color(rgb, at=920, y=325, target=None):
+    image = (target or win).get_image(at, y, 60, 40, X.ZPixmap, 0xffffffff)
+    return bytes.fromhex(rgb)[::-1] + b'\xff' in image.data
 
 
 with tempfile.TemporaryDirectory(prefix='rx') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Site) as httpd:
@@ -246,7 +256,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
     daemon = sp.Popen(['dbus-daemon', '--config-file=bus.conf', '--nofork', '--address=' + bus], env=env)
     try:
         wait('bus', Path('bus').exists)
-        server = sp.Popen(['rex', 'server', 'run', '--listen', url, '--config', str(root / 'init.lua'),
+        listeners = ['--extra-listen', soak.URL, '--allow-anonymous'] if soaking else []
+        server = sp.Popen(['rex', 'server', 'run', '--listen', url, *listeners, '--config', str(root / 'init.lua'),
                            '--restore=false', '--state-dir', tmp + '/state'], env=env, stderr=sp.DEVNULL)
         wait('socket', Path('server.sock').exists)
         flavor = 'dev.renux.web.browser'
@@ -268,6 +279,9 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         time.sleep(1)
         if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
             sp.run(['import', '-window', str(win.id), path + '-new.png'], timeout=4, check=True)
+        if soaking:
+            soak.run(sys.modules[__name__], int(sys.argv[4]))
+            raise SystemExit(0)
         navigate('one')
         wait('first tab', lambda: color('275bab'))
         wait('automatic Kitty stream under native UI', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
