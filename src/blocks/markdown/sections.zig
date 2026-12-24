@@ -801,6 +801,7 @@ test "Markdown GTK sections: reload, nested navigation, note previews and backli
     const ref = gobject.ext.cast(gtk.Label, heading(updated, "#fnref-n").?).?;
     try std.testing.expect(old_outer.getExpanded() != 0);
     try std.testing.expectEqualStrings("A note[1].", std.mem.span(ref.getText()));
+    try std.testing.expect(std.mem.find(u8, std.mem.span(ref.getLabel()), "Text of the note.") != null);
 
     const linked = render(
         \\See [docs][d].
@@ -818,5 +819,4 @@ test "Markdown GTK sections: reload, nested navigation, note previews and backli
     try std.testing.expectEqualStrings("See <a href=\"https://example.org/docs\">docs</a>.", std.mem.span(link.getLabel()));
     const literal = titled(linked, "# Literal") orelse return error.MissingHeading;
     try std.testing.expect(heading(linked, "#here") == literal);
-    try std.testing.expect(std.mem.find(u8, std.mem.span(ref.getLabel()), "Text of the note.") != null);
 }
