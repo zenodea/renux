@@ -196,12 +196,20 @@ def helper():
 
 def profile():
     pid = wait('automatic Chromium startup', helper)
-    chrome = wait('Chromium process', lambda: next(children(pid), None))
-    proc = Path('/proc', chrome)
-    home = proc.joinpath('cwd').resolve()
+    # The distro launcher may still be a shell script after profile setup.
+    def browser_process():
+        for child in children(pid):
+            proc = Path('/proc', child)
+            try:
+                args = (proc / 'cmdline').read_bytes().split(b'\0')
+                if b'--start-fullscreen' in args:
+                    return proc.joinpath('cwd').resolve(), args
+            except FileNotFoundError:
+                continue
+
+    home, args = wait('Chromium process', browser_process)
     assert home.parent == root and home.name.startswith('renux-tabs-')
     wait('temporary default profile', lambda: (home / '.config/chromium').is_dir())
-    args = (proc / 'cmdline').read_bytes().split(b'\0')
     assert b'--ozone-platform=wayland' in args
     assert not any(arg.startswith((b'--user-data-dir', b'--remote-debugging', b'--no-sandbox',
                                    b'--app=', b'--headless')) for arg in args)
@@ -398,10 +406,16 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         assert '/unexpected-cut' not in requests and x.get_selection_owner(clipboard) == owner
         key('Control_L', 'a')
         key('Control_L', 'c')
-        time.sleep(.25)
         key('Right')
+        key('Control_L', 'v')  # Don't wait for the asynchronous copy.
+        wait('immediate paste', lambda: '/pasted' in requests)
+        wait('copy still reaches desktop', lambda: x.get_selection_owner(clipboard) != owner)
+        key('Control_L', 'a')
+        key('x')
+        wait('reset after paste', lambda: color('278b31'))
+        key('Control_L', 'a')
         key('Control_L', 'v')
-        wait('plain-text clipboard', lambda: '/pasted' in requests)
+        wait('plain-text desktop clipboard', lambda: color('8045bc'))
         # A local close must not silently discard the edited document.
         for shortcut in ('w', 'F4'):
             key('Control_L', shortcut)

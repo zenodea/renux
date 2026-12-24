@@ -179,7 +179,11 @@ void clipboard_key(GtkWidget *widget, struct wlr_seat *seat, GdkEvent *event) {
         !gtk_widget_has_focus(widget) || !gtk_widget_get_mapped(widget))
         return;
     struct transfer *t = g_object_get_data(G_OBJECT(widget), "renux-transfer");
-    if (paste && t && t->offer.impl) {
+    if (paste && t) {
+        // Ctrl+V can outrun the copy to the desktop. Let Chromium paste its
+        // own selection in key order instead of offering the old host text.
+        if (!t->offer.impl)
+            return;
         // Pasting the same text again. A new offer would empty the paste still in progress.
         g_source_remove(t->timer);
         t->timer = g_timeout_add(1500, expired, t);
