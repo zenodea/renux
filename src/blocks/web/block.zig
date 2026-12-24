@@ -30,9 +30,11 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     session.owner = b;
     tv.browser = b;
     _ = b.root.as(gobject.Object).refSink();
+    browserStyle(b.root.getDisplay());
     b.root.addCssClass("background");
     _ = gtk.Widget.signals.unmap.connect(b.root, *Browser, &unmapped, b, .{});
     bar.as(gtk.Widget).addCssClass("toolbar");
+    bar.as(gtk.Widget).addCssClass("browser-toolbar");
     b.back = b.button(bar, "go-previous-symbolic", "Back (Alt+Left)", &backward);
     b.next = b.button(bar, "go-next-symbolic", "Forward (Alt+Right)", &forward);
     b.reload = b.button(bar, "view-refresh-symbolic", "Reload (Ctrl+R)", &refresh);
@@ -94,6 +96,12 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     b.start = start.as(gtk.Widget);
     b.start.addCssClass("background");
     page.addOverlay(b.start);
+    // Draw over both page surfaces so a repaint can't erase the toolbar shadow.
+    const shadow = gtk.Box.new(.vertical, 0).as(gtk.Widget);
+    shadow.addCssClass("browser-shadow");
+    shadow.setValign(.start);
+    shadow.setCanTarget(0);
+    page.addOverlay(shadow);
     b.attachAgent();
     box.append(page.as(gtk.Widget));
     body.addOverlay(b.root);
@@ -157,13 +165,16 @@ const modes = [_]struct { name: [:0]const u8, icon: [:0]const u8 }{
     .{ .name = "Control", .icon = "input-mouse-symbolic" },
 };
 
-fn agentStyle(display: *gdk.Display) void {
+fn browserStyle(display: *gdk.Display) void {
     const obj = display.as(gobject.Object);
-    if (obj.getData("renux-agent-css") != null) return;
+    if (obj.getData("renux-browser-css") != null) return;
     const css = gtk.CssProvider.new();
     defer css.as(gobject.Object).unref();
     css.loadFromString(
-        \\.agent-dock { background: @popover_bg_color; color: @window_fg_color; border-radius: 0 18px 0 0; box-shadow: 2px -3px 10px alpha(black, 0.18), 6px -7px 28px alpha(black, 0.16); }
+        \\.browser-toolbar, .agent-dock { background: @popover_bg_color; color: @window_fg_color; }
+        \\/* Negative spread hides the side edges; 35 - 32 and 39 - 32 mirror the dock's 3px and 7px offsets. */
+        \\.browser-shadow { min-height: 48px; box-shadow: inset 0 35px 10px -32px alpha(black, 0.18), inset 0 39px 28px -32px alpha(black, 0.16); }
+        \\.agent-dock { border-radius: 0 18px 0 0; box-shadow: 2px -3px 10px alpha(black, 0.18), 6px -7px 28px alpha(black, 0.16); }
         \\.agent-dock button { background: transparent; transform: none; box-shadow: none; transition: background-color 120ms; }
         \\.agent-dock button:hover { background: alpha(@window_fg_color, 0.08); }
         \\.agent-dock button.agent-tab { border-radius: 0; padding: 0 19px; min-height: 48px; }
@@ -175,7 +186,7 @@ fn agentStyle(display: *gdk.Display) void {
         \\.agent-options button.current { background: alpha(currentColor, 0.13); }
     );
     gtk.StyleContext.addProviderForDisplay(display, css.as(gtk.StyleProvider), gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
-    obj.setData("renux-agent-css", css);
+    obj.setData("renux-browser-css", css);
 }
 
 fn drawAgent(area: *gtk.DrawingArea, cr: *@import("cairo").Context, _: c_int, _: c_int, _: ?*anyopaque) callconv(.c) void {
@@ -287,7 +298,6 @@ pub const Browser = struct {
         // clipping radius and shadow without resizing Chromium's viewport.
         const dock = gtk.Box.new(.vertical, 0);
         b.dock = dock.as(gtk.Widget);
-        agentStyle(b.dock.getDisplay());
         b.dock.addCssClass("agent-dock");
         b.dock.setHalign(.start);
         b.dock.setValign(.end);
@@ -417,6 +427,9 @@ pub const Browser = struct {
             b.address.as(gtk.Widget).setSensitive(0);
             b.agent.setActive(0);
         }
+        // Keep Chromium sized and focusable, but don't let its white page bleed
+        // through the start screen's edge at fractional display scales.
+        b.view.setOpacity(if (blank) 0 else 1);
         b.start.setVisible(@intFromBool(blank));
         b.reload.as(gtk.Widget).setSensitive(@intFromBool(!running or !blank or loading));
         b.reload.setIconName(if (loading) "process-stop-symbolic" else "view-refresh-symbolic");
