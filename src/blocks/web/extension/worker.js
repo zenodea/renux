@@ -11,12 +11,7 @@ const observe = new Set(['page', 'read', 'snapshot', 'links', 'forms', 'selectio
                          'console', 'network', 'performance']);
 const history = new Map();
 const inspectors = new Set();
-let sharing = null;
-
-function stopSharing() {
-    if (sharing) send({event: 'stopSharing', stream: sharing.stream});
-    sharing = null;
-}
+let stream = null;
 
 function access(command) {
     grant = !inspectors.size && ['observe', 'control'].includes(command?.mode) ? command : null;
@@ -27,7 +22,7 @@ chrome.runtime.onConnect.addListener(client => {
     if (client.name !== 'inspector' || client.sender?.url !== chrome.runtime.getURL('devtools_page.html')) return;
     inspectors.add(client);
     if (inspectors.size === 1) {
-        stopSharing();
+        stream = null;
         access(null);
         send({event: 'inspector', active: true});
     }
@@ -87,13 +82,11 @@ chrome.webNavigation.onCommitted.addListener(committed);
 chrome.webNavigation.onHistoryStateUpdated.addListener(committed);
 chrome.webNavigation.onReferenceFragmentUpdated.addListener(committed);
 chrome.tabs.onRemoved.addListener(id => {
-    if (sharing?.tabId === id) stopSharing();
     if (grant?.tabId === id) access(null);
     history.delete(id);
     publish();
 });
 chrome.tabs.onActivated.addListener(({tabId}) => {
-    if (sharing && sharing.tabId !== tabId) stopSharing();
     if (grant && grant.tabId !== tabId) access(null);
 });
 for (const event of [chrome.tabs.onUpdated, chrome.tabs.onActivated, chrome.tabs.onAttached,
@@ -113,7 +106,7 @@ chrome.downloads.onChanged.addListener(async delta => {
 
 async function perform(command, issued) {
     const [tab] = await chrome.tabs.query({windowId, active: true});
-    if (command.stream && (command.stream !== sharing?.stream || sharing.tabId !== tab?.id)) throw Error('Sharing stopped');
+    if (command.stream && command.stream !== stream) throw Error('Sharing stopped');
     if (command.request && (!issued || issued !== grant || issued.tabId !== tab?.id ||
         (issued.mode !== 'control' && !observe.has(command.op)))) throw Error('Access changed');
     if (!tab || (command.tabId !== undefined && command.tabId !== tab.id)) {
@@ -158,12 +151,11 @@ let queue = Promise.resolve();
 port.onMessage.addListener(command => {
     // Revoke queued operations immediately, not after awaiting a slow page.
     if (command.op === 'sharing') {
-        sharing = command.stream ? command : null;
-        if (inspectors.size) stopSharing();
+        stream = inspectors.size ? null : command.stream;
         return;
     }
     if (command.op === 'agentAccess') {
-        access(sharing ? null : command);
+        access(command);
         return;
     }
     const issued = grant;

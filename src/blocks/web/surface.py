@@ -22,6 +22,7 @@ class Surface:
     def invalidate(self):
         self.revision = None
         self.document = object()
+        self.png = None
 
     async def _reply(self, op):
         loop = asyncio.get_running_loop()
@@ -40,7 +41,9 @@ class Surface:
                 serial, ok, width, height, token, _, _, _ = _PACKET.unpack(data)
                 if serial != self.serial:
                     continue  # Response to a cancelled frame, including its descriptor.
-                if not ok:
+                if op == 1 and ok == 2 and not fds:
+                    return None  # Unchanged since the requested PNG serial.
+                if ok != 1:
                     raise RuntimeError('Surface changed or unavailable')
                 if op not in (1, 2):
                     return
@@ -66,8 +69,19 @@ class Surface:
             return await self._reply(op)
 
     async def capture(self, width, height):
-        image, *_ = await self._request(1, width=min(width, 1280), height=min(height, 900))
-        return image
+        while True:
+            # Drop the reference before awaiting so cancellation forces a fresh PNG.
+            previous, self.png = self.png, None
+            document = self.document
+            token = previous[0] if previous else 0
+            frame = await self._request(1, width=min(width, 1280), height=min(height, 900), token=token)
+            if document is not self.document:
+                continue
+            if frame is None and not token:
+                raise RuntimeError('Missing cached frame')
+            image = frame[0] if frame else previous[1]
+            self.png = self.serial, image
+            return image
 
     async def point(self, x, y, w, h, dy=0):
         await self._request(6 if dy else 5, x, y, w, h, dy)

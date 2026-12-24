@@ -16,7 +16,7 @@ from . import actions, runtime
 _ENTER = b'\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?2004h'
 _LEAVE = (b'\033\\\033_Ga=d,d=I,i=1,q=2;\033\\\033_Ga=d,d=I,i=2,q=2;\033\\'
           b'\033[?2026l\033[?2004l\033[?1006l\033[?1000l\033[?25h\033[?1049l')
-_HINT = 'Ctrl+L URL   Ctrl+Q exit   Alt+Left/Right history   Ctrl+R reload'
+_HINT = 'Ctrl+L URL   Alt+Left/Right history   Ctrl+R reload'
 _COMMANDS = {'\x12': 'reload', '\x1b[1;3D': 'back', '\x1b[1;3C': 'forward'}
 _CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _MOUSE = re.compile(r'\x1b\[<(0|64|65);([0-9]{1,5});([0-9]{1,5})M')
@@ -113,8 +113,6 @@ async def _controls(send, write, blank):
             pending = pending[len(token):]
             if token in ('\x1b[200~', '\x1b[201~'):
                 paste = token == '\x1b[200~'
-            elif not paste and token == '\x11':
-                return
             elif not paste and token == '\x0c':
                 address = ''
                 await hint()
@@ -197,7 +195,7 @@ def _pid(writer):
 
 
 async def _owner(block, writer):
-    # Other windows may run under our UID. Only the block's actions owner can opt in.
+    # Only the window that owns this block can supply its frames.
     path = runtime.endpoint(block, '.actions.sock')
     if not path:
         return False

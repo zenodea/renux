@@ -31,15 +31,15 @@ Tabs in a pane share one temporary Chromium profile. Changing the layout or swit
 
 ## Kitty view
 
-By default the Rex terminal only shows a notice. Press `Ctrl+Shift+U` in Renux and choose **Show in Kitty** to send the live page to that block. **Everyone attached to the terminal can see and control the page**, including pages you navigate to while sharing. Do not share sensitive pages. This is separate from Agent access. You are asked on the first switch for a tab, with Cancel as the default.
+The active tab streams automatically to the Rex block, even while Renux shows the native view. **Attached clients with Kitty graphics can see the page, and clients with terminal input can control it.** This includes remote clients connected to the same Rex server. Network connectivity alone does not grant Rex access. The Chromium owner must stay running on the Rex host with a local Unix-socket connection.
 
-Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`. Press `Ctrl+Shift+U` in Renux or `Ctrl+Q` in the terminal to stop sharing. The same Chromium process and page stay open. Switching tabs stops sharing. Close DevTools before switching to Kitty. This is a lower-frame-rate view of a local browser, not a separate engine or a way to start a browser on a remote Rex host. A local Unix-socket Rex connection and a running Renux owner are still required.
+`Ctrl+Shift+U` switches only your local display. It does not interrupt other clients, restart Chromium or change the Agent mode. The stream follows tab switches and pauses while DevTools is open. `Ctrl+Q` also returns from the local Kitty view. Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`.
 
 ## Agent access
 
-Only the **Agent** panel at the bottom left can grant access. It follows navigation in the current tab. Switching tabs, opening DevTools or entering Kitty resets access to **Private**. Leaving those views does not restore the previous grant.
+The **Agent** panel at the bottom left controls the browser command API, not access to the Rex terminal. The grant follows navigation in the current tab. Switching tabs or opening DevTools resets it to **Private**.
 
-- **Private** (default) denies browser actions through Rex.
+- **Private** (default) denies browser API calls. It does not hide the page from attached terminals.
 - **Observe** allows reading page text, links, controls, selection and viewport data. It also allows page timing and recent diagnostics. Console data is best-effort level counts and source positions, not message text. Network data includes method, type, status and timing, not URLs, headers or bodies. Collection starts with the grant and resets on navigation or revocation.
 - **Control** adds navigation, scrolling, clicks, filling supported fields and images of the visible page. Visual input uses the pixel coordinates of a fresh capture. A point is valid once for up to 45 seconds and is rejected if the document or pixels changed. Capture is restricted to loaded web pages without forms, editable fields, unverified frames or popups. These checks cannot tell whether ordinary page text or images are sensitive. Grant Control only on pages you are comfortable sharing.
 
@@ -47,7 +47,7 @@ The bundled extension and local native messaging host manage tab and document ac
 
 ## Build and check
 
-Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Keep `bin/renux` and `lib/renux/browser-v4/` in the same prefix.
+Install the [Renux plugin](README.md#native-blocks) on the local Rex host. Update the whole plugin together, not just `plugin.py`. Close any plugin panes before restarting the plugin. Install `chromium` or `chromium-browser` and Python 3.11+ on Linux. In addition to the usual Renux dependencies, the renderer requires development files for wlroots 0.20, Wayland server, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Keep `bin/renux` and `lib/renux/browser-v5/` in the same prefix.
 
 ```sh
 pkg-config --modversion wlroots-0.20
@@ -56,4 +56,4 @@ python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
 
-The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It tests tabs, clipboard, layout changes, Agent permissions and visual actions, diagnostics, DevTools, Kitty, restart and profile cleanup. Both desktop launches go to test handlers. This does not verify physical Wayland setups, upload dialogs, downloads, complex popup workflows or recovery of unsaved state after a crash.
+The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It tests tabs, clipboard, layout changes, Agent permissions and visual actions, diagnostics, DevTools, Kitty, restart and profile cleanup. Both desktop launches go to test handlers. Set `RENUX_TEST_TERMINAL_CLIENT` to the absolute path of a Renux build without Chromium to also check that a second client joining later sees the live page without a local view switch. This does not verify physical Wayland setups, upload dialogs, downloads, complex popup workflows or recovery of unsaved state after a crash.

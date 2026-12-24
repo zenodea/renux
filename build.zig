@@ -97,7 +97,7 @@ pub fn build(b: *std.Build) void {
             for ([_][]const u8{ "gtk4", "gio-unix-2.0", "wayland-server", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" }) |lib|
                 pane.linkSystemLibrary(lib, .{});
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
-            const dir = "lib/renux/browser-v4/";
+            const dir = "lib/renux/browser-v5/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
                 "tabs.py",                    "native.py",           "downloads.py",          "mirror.py",                "surface.py",

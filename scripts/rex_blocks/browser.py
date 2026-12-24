@@ -1,4 +1,4 @@
-"""Private notice until the local browser owner enables the Kitty view."""
+"""Serve the local Chromium page to attached Rex clients."""
 import asyncio
 from pathlib import Path
 import signal
@@ -15,7 +15,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from web import terminal
 
-    print('This page runs in local Renux.\nUse Ctrl+Shift+U in Renux to share it here.', flush=True)
+    print('Waiting for the local Renux browser.', flush=True)
 
     async def run():
         asyncio.get_running_loop().add_signal_handler(signal.SIGHUP, asyncio.current_task().cancel)

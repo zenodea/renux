@@ -69,7 +69,7 @@ class Toolbar:
         return await self.extension(method, args)
 
     async def extension(self, method, args):
-        if self.active is None or self.mirroring or self.inspecting:
+        if self.active is None or self.inspecting:
             raise RuntimeError('Page is unavailable')
         self.serial += 1
         future = self.pending = asyncio.get_running_loop().create_future()
@@ -84,32 +84,33 @@ class Toolbar:
 
     async def access(self, mode):
         self.surface.invalidate()
-        allowed = self.actions.available and not self.mirroring and not self.inspecting
+        allowed = self.actions.available and not self.inspecting
         self.actions.access(mode if allowed else 'private')
         await self.send(dict(op='agentAccess', mode=self.actions.mode, tabId=self.active))
         await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available))
 
-    async def share(self, tab, blank):
-        self.session += 1
-        session = self.session
+    def start_sharing(self):
+        if self.actions.available and not self.inspecting and self.mirroring is None:
+            self.mirroring = asyncio.create_task(self.share())
 
+    async def share(self):
+        # The PTY may start later than Chromium or reconnect after a slow transfer.
         async def started():
-            await self.send(dict(op='sharing', stream=session, tabId=tab))
-            await self.emit(dict(event='mirror', active=True))
+            await self.send(dict(op='sharing', stream=self.session))
 
         async def navigate(command):
-            await self.send(dict(command, stream=session, tabId=tab))
+            await self.send(dict(command, stream=self.session, tabId=self.active))
 
-        try:
-            if tab != self.active or not self.actions.available or self.inspecting:
-                raise RuntimeError
-            await mirror.run(self.block, self.surface, navigate, started, blank)
-        except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
-            await self.emit(dict(event='error', message='Kitty view unavailable. Check the local Rex plugin.'))
-        finally:
-            self.mirroring = None
-            await self.send(dict(op='sharing', stream=None))
-            await self.emit(dict(event='mirror', active=False))
+        while not self.inspecting:
+            self.session += 1
+            try:
+                await mirror.run(self.block, self.surface, navigate, started)
+            except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                if not self.writer.is_closing():
+                    await self.send(dict(op='sharing', stream=None))
+            await asyncio.sleep(1)
 
     async def stop_sharing(self):
         if self.mirroring:
@@ -122,6 +123,7 @@ class Toolbar:
         self.inspecting = True  # Remain private until the extension confirms closure.
         self.inspector_change.clear()
         await self.access('private')
+        await self.stop_sharing()
         try:
             await self.surface.inspector()
             # The extension page's port, not the keypress, confirms DevTools.
@@ -154,21 +156,20 @@ class Toolbar:
                     if msg.get('tabId') == self.active:
                         self.surface.invalidate()
                     continue
-                if msg['event'] == 'stopSharing':
-                    if msg['stream'] == self.session:
-                        await self.stop_sharing()
-                    continue
                 if msg['event'] == 'inspector':
                     self.inspecting = msg['active']
                     self.inspector_change.set()
-                    await self.stop_sharing()
                     await self.access('private')
+                    if self.inspecting:
+                        await self.stop_sharing()
+                    else:
+                        self.start_sharing()
                 if msg['event'] == 'state':
                     if self.active != msg['active']:
                         self.active = msg['active']
-                        await self.stop_sharing()
                         await self.actions.ready.wait()
                         await self.access('private')
+                        self.start_sharing()
                     self.connected.set()
                 if msg['event'] == 'download':
                     item = downloads.offer(self.folder, msg)
@@ -188,16 +189,6 @@ class Toolbar:
             if op == 'agentAccess':
                 # A click on a disappearing tab must never grant its successor access.
                 await self.access(command['mode'] if command.get('tabId') == self.active else 'private')
-            elif op == 'terminal':
-                await self.access('private')
-                if command.get('show'):
-                    if not self.mirroring:
-                        self.mirroring = asyncio.create_task(self.share(command.get('tabId'), command.get('blank', False)))
-                else:
-                    await self.stop_sharing()
-                    await self.emit(dict(event='mirror', active=False))
-            elif self.mirroring:
-                continue
             elif op == 'inspector':
                 await self.inspect()
             elif op in ('save', 'discard'):

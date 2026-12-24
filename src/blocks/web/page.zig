@@ -39,9 +39,7 @@ pub const Page = struct {
     blank: bool = true,
     access: Access = .private,
     view: View = .native,
-    switching: ?View = null,
-    kitty_allowed: bool = false,
-    kitty_prompt: ?i64 = null,
+    inspector_pending: bool = false,
     download: [:0]const u8 = "",
     guid: [:0]const u8 = "",
     ready: bool = false,
@@ -52,7 +50,7 @@ pub const Page = struct {
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
         var buf: [4200]u8 = undefined;
-        const folder = "{s}/../lib/renux/browser-v4/";
+        const folder = "{s}/../lib/renux/browser-v5/";
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;
@@ -113,32 +111,21 @@ pub const Page = struct {
         gpa.destroy(p);
     }
     pub fn native(p: *const Page) bool {
-        return p.view == .native and p.switching == null;
+        return p.view == .native and !p.inspector_pending;
     }
     pub fn toggle(p: *Page, view: View) void {
-        if (p.stopped or p.switching != null or (p.view != view and p.view != .native)) return;
-        const show = p.view != view;
-        if (view == .kitty and show and !p.kitty_allowed) return;
-        p.switching = view;
-        // Revoke even if a previous grant has not been acknowledged yet.
-        if (show) p.send(.{ .op = "agentAccess", .mode = "private", .tabId = p.active });
+        if (p.stopped or p.inspector_pending or (p.view != view and p.view != .native)) return;
         switch (view) {
-            .kitty => p.send(.{ .op = "terminal", .show = show, .blank = p.blank, .tabId = p.active }),
-            .inspector => p.send(.{ .op = "inspector" }),
+            // The terminal stream belongs to the block, not the local view.
+            .kitty => p.view = if (p.view == .kitty) .native else .kitty,
+            .inspector => {
+                p.inspector_pending = true;
+                p.access = .private;
+                p.send(.{ .op = "inspector" });
+            },
             .native => unreachable,
         }
         if (p.owner) |b| b.sync();
-    }
-    fn switched(p: *Page, view: View, active: bool) void {
-        if (active and view == .kitty and p.view != .kitty and (!p.kitty_allowed or p.switching != .kitty)) {
-            p.send(.{ .op = "terminal", .show = false, .blank = p.blank });
-            return;
-        }
-        if (p.switching == view) p.switching = null;
-        if (active) {
-            p.view = view;
-            p.access = .private;
-        } else if (p.view == view) p.view = .native;
     }
     pub fn send(p: *Page, command: anytype) void {
         if (p.closed or p.stopped or p.owner == null) return;
@@ -193,14 +180,14 @@ pub const Page = struct {
         } else if (std.mem.eql(u8, event, "find")) {
             if (p.owner) |b| b.findResult(json.str(msg, "text") orelse "", json.boolean(msg, "matched") orelse false);
             return;
-        } else if (std.mem.eql(u8, event, "mirror")) {
-            p.switched(.kitty, json.boolean(msg, "active") orelse return);
         } else if (std.mem.eql(u8, event, "inspector")) {
-            p.switched(.inspector, json.boolean(msg, "active") orelse return);
+            p.view = if (json.boolean(msg, "active") orelse return) .inspector else .native;
+            p.inspector_pending = false;
+            p.access = .private;
         } else if (std.mem.eql(u8, event, "agent")) {
             p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
             p.available = json.boolean(msg, "available") orelse true;
-            if (!p.available or !p.native()) p.access = .private;
+            if (!p.available or p.inspector_pending or p.view == .inspector) p.access = .private;
         } else if (std.mem.eql(u8, event, "download")) {
             const state = json.str(msg, "state") orelse return;
             p.ready = std.mem.eql(u8, state, "ready");
@@ -215,9 +202,7 @@ pub const Page = struct {
         } else if (std.mem.eql(u8, event, "closed")) {
             p.stopped = true;
         } else if (std.mem.eql(u8, event, "state")) {
-            const active = json.int(msg, "active");
-            if (p.active != active) p.kitty_allowed = false;
-            p.active = active;
+            p.active = json.int(msg, "active");
             const tabs = json.array(msg, "tabs");
             p.tabs.ensureTotalCapacity(gpa, tabs.len) catch return p.fail();
             p.tabs.clearRetainingCapacity();
@@ -239,26 +224,16 @@ pub const Page = struct {
     }
 };
 
-test "only an acknowledged switch uncovers Kitty and re-enables Agent on exit" {
+test "Kitty switches the local view immediately without changing the Agent grant" {
     var p: Page = .{ .root = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
-    p.switched(.kitty, true);
-    try std.testing.expect(p.native());
-    p.kitty_allowed = true;
     p.access = .control;
     p.toggle(.kitty);
-    try std.testing.expect(p.view == .native and !p.native());
-    p.switched(.kitty, true);
-    try std.testing.expect(p.view == .kitty and p.access == .private);
+    try std.testing.expect(p.view == .kitty and p.access == .control);
     p.toggle(.kitty);
-    try std.testing.expect(p.view == .kitty and !p.native());
-    p.switched(.kitty, false);
-    try std.testing.expect(p.native());
+    try std.testing.expect(p.native() and p.access == .control);
     p.toggle(.inspector);
-    p.switched(.inspector, true);
     p.toggle(.kitty);
-    try std.testing.expect(p.view == .inspector and p.switching == null and !p.native());
-    p.switched(.inspector, false);
-    try std.testing.expect(p.native());
+    try std.testing.expect(p.inspector_pending and p.view != .kitty and p.access == .private);
 }
 
 test "tab cycling uses Chromium order and wraps both ways" {

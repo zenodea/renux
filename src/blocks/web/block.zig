@@ -428,7 +428,6 @@ pub const Browser = struct {
         const text = std.mem.span(field.getText());
         if ((!b.editing() or (!b.edited and text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.page.url)) b.setAddress(b.page.url.ptr);
         b.syncExternal();
-        // Leave the PTY covered until the helper confirms the mirror is live.
         if (switched) {
             b.root.setVisible(@intFromBool(!kitty));
             const term = b.term.widget();
@@ -539,32 +538,14 @@ pub const Browser = struct {
         if (!b.page.stopped) b.page.zoom(if (step > 0) 1 else if (step < 0) -1 else 0);
     }
     fn toggleKitty(b: *Browser) void {
-        if (b.page.stopped or b.page.switching != null or b.page.active == null) return;
         if (b.page.view == .inspector) return b.term.server.notifyMessage("Close DevTools with F12 before switching to Kitty");
-        if (b.page.kitty_allowed) return b.page.toggle(.kitty);
-        const dialog = adw.AlertDialog.new("Show this page in Kitty?", "Anyone attached to this terminal can view and control this page while Kitty is active. Press Ctrl+Shift+U to return to the browser.");
-        dialog.addResponse("cancel", "Cancel");
-        dialog.addResponse("show", "Show in Kitty");
-        dialog.setDefaultResponse("cancel");
-        dialog.setCloseResponse("cancel");
-        // Don't transfer confirmation to a tab opened while the dialog is up.
-        b.page.kitty_prompt = b.page.active;
-        b.page.refs += 1;
-        _ = adw.AlertDialog.signals.response.connect(dialog, *Page, &kittyAnswered, b.page, .{});
-        dialog.as(adw.Dialog).present(b.root);
-    }
-    fn kittyAnswered(_: *adw.AlertDialog, response: [*:0]const u8, p: *Page) callconv(.c) void {
-        defer p.release();
-        const b = p.owner orelse return;
-        if (!b.visible() or !b.term.active_pane or p.stopped or !p.native() or p.kitty_prompt != p.active or !std.mem.eql(u8, std.mem.span(response), "show")) return;
-        p.kitty_allowed = true;
-        p.toggle(.kitty);
+        b.page.toggle(.kitty);
     }
     pub fn key(b: *Browser, keyval: c_uint, mods: u4) bool {
         if (b.retired or b.term.copy_mode != null) return false;
         const k = gdk.keyvalToLower(keyval);
         const ctrl_shift = keys.ctrl | keys.shift;
-        if (mods == ctrl_shift and k == 'u') {
+        if ((mods == ctrl_shift and k == 'u') or (b.page.view == .kitty and mods == keys.ctrl and k == 'q')) {
             b.toggleKitty();
             return true;
         }

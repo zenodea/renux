@@ -28,6 +28,19 @@ struct capture {
     bool failed;
     struct tile tiles[64];
 };
+struct kitty_tile {
+    struct wl_listener unmap;
+    struct wlr_surface *surface;
+    struct wlr_box dest;
+    struct wlr_fbox src;
+    uint32_t seq;
+};
+struct kitty_cache {
+    uint32_t serial, width, height;
+    unsigned count, index;
+    bool same;
+    struct kitty_tile tiles[64];
+};
 struct surface_bridge {
     GtkWidget *picture;
     struct wlr_surface **target;
@@ -35,7 +48,67 @@ struct surface_bridge {
     guint watch;
     uint32_t generation;
     struct capture *visual;
+    struct kitty_cache kitty;
 };
+
+static void forget_tile(struct wl_listener *listener, void *data) {
+    struct kitty_tile *tile = wl_container_of(listener, tile, unmap);
+    wl_list_remove(&listener->link);
+    tile->surface = NULL;
+}
+
+static void forget_tiles(struct kitty_cache *cache, unsigned first) {
+    while (cache->count > first) {
+        struct kitty_tile *tile = &cache->tiles[--cache->count];
+        if (tile->surface)
+            forget_tile(&tile->unmap, NULL);
+    }
+}
+
+// The listener prevents a newly mapped surface at a reused address from matching.
+static void check_tile(struct wlr_surface *surface, int x, int y, void *data) {
+    struct kitty_cache *cache = data;
+    if (cache->index == G_N_ELEMENTS(cache->tiles)) {
+        cache->same = false;
+        return;
+    }
+    struct kitty_tile *tile = &cache->tiles[cache->index++];
+    if (tile->surface != surface) {
+        cache->same = false;
+        if (tile->surface)
+            forget_tile(&tile->unmap, NULL);
+        tile->surface = surface;
+        tile->unmap.notify = forget_tile;
+        wl_signal_add(&surface->events.unmap, &tile->unmap);
+    }
+    struct wlr_box dest = {x, y, surface->current.width, surface->current.height};
+    struct wlr_fbox src;
+    wlr_surface_get_buffer_source_box(surface, &src);
+    if (tile->seq != surface->current.seq || !wlr_box_equal(&dest, &tile->dest) ||
+        !wlr_fbox_equal(&src, &tile->src))
+        cache->same = false;
+    tile->seq = surface->current.seq;
+    tile->dest = dest;
+    tile->src = src;
+}
+
+static bool same_kitty_frame(struct surface_bridge *bridge, const struct surface_request *r) {
+    struct kitty_cache *cache = &bridge->kitty;
+    struct wlr_surface *target = *bridge->target;
+    struct wlr_xdg_surface *base = target && target->mapped ? wlr_xdg_surface_try_from_wlr_surface(target) : NULL;
+    cache->index = 0;
+    cache->same = r->token && r->token == cache->serial &&
+                  r->width == cache->width && r->height == cache->height;
+    if (base)
+        wlr_xdg_surface_for_each_surface(base, check_tile, cache);
+    bool same = cache->same && cache->index && cache->index == cache->count;
+    forget_tiles(cache, cache->index);
+    cache->count = cache->index;
+    cache->width = r->width;
+    cache->height = r->height;
+    cache->serial = r->serial;
+    return same;
+}
 
 static void discard(struct capture *frame) {
     for (unsigned i = 0; i < frame->count; i++)
@@ -47,6 +120,8 @@ void surface_reset(struct surface_bridge *bridge) {
     if (!bridge)
         return;
     g_clear_pointer(&bridge->visual, discard);
+    bridge->kitty.serial = 0;
+    forget_tiles(&bridge->kitty, 0);
     if (!++bridge->generation)
         ++bridge->generation;
 }
@@ -235,7 +310,7 @@ static void encode(GTask *task, gpointer source, gpointer data, GCancellable *ca
     g_task_return_int(task, fd);
 }
 
-static bool reply(int fd, uint32_t serial, bool ok, const struct capture *frame, int image) {
+static bool reply(int fd, uint32_t serial, uint32_t ok, const struct capture *frame, int image) {
     uint32_t header[8] = {serial, ok};
     struct iovec iov = {header, sizeof header};
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
@@ -269,6 +344,8 @@ static void encoded(GObject *source, GAsyncResult *result, gpointer data) {
     struct capture *frame = g_task_get_task_data(G_TASK(result));
     int image = g_task_propagate_int(G_TASK(result), NULL);
     bool ok = image >= 0 && frame->generation == bridge->generation;
+    if (!ok)
+        bridge->kitty.serial = 0;
     if (bridge->fd >= 0) {
         if (reply(bridge->fd, frame->serial, ok, frame, ok ? image : -1)) {
             if (ok && frame->token)
@@ -292,6 +369,11 @@ static gboolean request(int fd, GIOCondition cond, gpointer data) {
     if (r.op == KITTY_FRAME || r.op == VISUAL) {
         if (r.op == VISUAL)
             surface_reset(bridge);
+        else if (same_kitty_frame(bridge, &r)) {
+            if (reply(fd, r.serial, 2, NULL, -1))
+                return G_SOURCE_CONTINUE;
+            goto stop;
+        }
         struct capture *frame = r.width && r.height ? capture(bridge, r.op == VISUAL) : NULL;
         if (frame) {
             frame->serial = r.serial;
@@ -322,6 +404,8 @@ static gboolean request(int fd, GIOCondition cond, gpointer data) {
         surface_reset(bridge);
         ok = surface_input(bridge->picture, &r);
     }
+    if (!ok)
+        bridge->kitty.serial = 0;
     if (reply(fd, r.serial, ok, NULL, -1))
         return G_SOURCE_CONTINUE;
 stop:

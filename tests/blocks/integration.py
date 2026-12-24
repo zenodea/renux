@@ -74,7 +74,7 @@ end})
             flavor = 'dev.renux.nvim.editor'
             wait(lambda: flavor in rex('block', 'types'))
             browser = rex('block', 'new', '-s', sid, 'dev.renux.web.browser')
-            status = 'This page runs in local Renux.\nUse Ctrl+Shift+U in Renux to share it here.'
+            status = 'Waiting for the local Renux browser.'
             rex('send', '--submit', '-b', browser, 'https://example.invalid/private')
             wait(lambda: rex('capture', '-b', browser) == status)
             info = json.loads(rex('block', 'inspect', browser, '--json'))

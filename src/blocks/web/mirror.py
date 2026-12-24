@@ -1,4 +1,4 @@
-"""Opt-in Kitty transport for the same running Wayland surface."""
+"""Stream the active Wayland surface to the browser block's Rex terminal."""
 import asyncio
 import json
 import struct
@@ -63,7 +63,7 @@ async def _frames(writer, surface, requests):
         await asyncio.sleep(.15)
 
 
-async def run(block, surface, send, started, blank=False):
+async def run(block, surface, send, started):
     path = runtime.endpoint(block, '.kitty.sock')
     if not path:
         raise RuntimeError('Kitty view requires a local browser block')
@@ -79,13 +79,17 @@ async def run(block, surface, send, started, blank=False):
                 case ['frame', w, h] if _dimensions(w, h) and not requests.full():
                     requests.put_nowait((w, h))
                 case _:
-                    async with asyncio.timeout(4):
-                        await _dispatch(event, surface, send)
+                    try:
+                        async with asyncio.timeout(4):
+                            await _dispatch(event, surface, send)
+                    except RuntimeError:
+                        # The local keyboard may be held or a popup may own the seat.
+                        continue
 
     try:
         if not runtime.same_user(writer):
             raise RuntimeError('Untrusted browser terminal')
-        writer.write(b'B' if blank else b'P')
+        writer.write(b'P')
         async with asyncio.timeout(3):
             line = await reader.readline()
             if not line:

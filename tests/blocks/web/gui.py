@@ -127,7 +127,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-v4/tabs.py') for arg in args):
+            if any(arg.endswith(b'/browser-v5/tabs.py') for arg in args):
                 return pid
         except FileNotFoundError:
             continue
@@ -149,9 +149,9 @@ def profile():
     return pid, home
 
 
-def window():
+def window(ignore=None):
     for w in x.screen().root.query_tree().children:
-        if w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 300:
+        if w != ignore and w.get_attributes().map_state == X.IsViewable and w.get_geometry().width > 300:
             return w
 
 
@@ -244,6 +244,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
             sp.run(['import', '-window', str(win.id), path + '-new.png'], timeout=4, check=True)
         navigate('one')
         wait('first tab', lambda: color('275bab'))
+        wait('automatic Kitty stream under native UI', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
         click(px=765, py=117)
         key('x')
         wait('input', lambda: color('278b31'))
@@ -292,6 +293,27 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('scroll', lambda: '/scrolled' in requests)
         navigate('visual')
         wait('visual fixture', lambda: color('178167'))
+        if viewer_path := os.environ.get('RENUX_TEST_TERMINAL_CLIENT'):
+            # A build without Chromium can only display images sent over Rex.
+            native = win
+            viewer = sp.Popen([viewer_path], env=env)
+            try:
+                win = wait('late client', lambda: window(native))
+                win.configure(x=480, y=300, width=1100, height=680, stack_mode=X.Above)
+                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                x.sync()
+                wait('Kitty frame on attach', lambda: color('178167', y=55))
+                rex('block', 'send', '-b', block, 'b')
+                wait('live second client repaint', lambda: color('275bab'))
+                rex('block', 'send', '-b', block, 'g')
+                wait('second client restore', lambda: color('178167'))
+                assert helper() == pid and requests.count('/visual') == 1
+            finally:
+                viewer.terminate()
+                viewer.wait(timeout=5)
+                win = native
+                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                x.sync()
         key('Control_L', 'Shift_L', 'Return')
         wait('desktop Chromium handoff', Path('desktop-urls').exists)
         expected = f'http://127.0.0.1:{httpd.server_port}/visual'
@@ -332,6 +354,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('visual wheel', lambda: '/moved' in requests)
         key('F12')
         wait('docked DevTools', lambda: not color('178167', y=535))
+        wait('terminal paused for DevTools', lambda: 'Ctrl+L URL' not in rex('capture', '-b', block))
         time.sleep(1)
         action('page', denied=True)
         key('F12')
@@ -339,16 +362,14 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         time.sleep(.5)
         access('control')
         assert action('page')['mode'] == 'control'
+        wait('stream resumed after DevTools', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+        # A second Rex client can use the same running tab before any local toggle.
+        rex('block', 'send', '-b', block, 'k')
+        wait('Rex terminal input under GTK', lambda: '/typed' in requests)
+        assert not color('178167', y=55)
         key('Control_L', 'Shift_L', 'u')
-        time.sleep(.5)
-        key('Up')  # Explicitly choose Show in Kitty, never the default Cancel.
-        key('Return')
-        wait('Kitty protocol status', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
-        wait('Kitty pixels', lambda: color('178167', y=55))
-        action('page', denied=True)
-        action('screenshot', denied=True)
-        key('k')
-        wait('Kitty input', lambda: '/typed' in requests)
+        wait('Kitty pixels without a dialog', lambda: color('178167', y=55))
+        assert action('page')['mode'] == 'control'
         click()
         wait('Kitty click', lambda: requests.count('/hit?never-export-url') == 3)
         key('b')
@@ -356,7 +377,9 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Control_L', 'Shift_L', 'u')
         wait('back to GTK', lambda: not color('275bab', y=55) and color('275bab'))
         assert helper() == pid and requests.count('/visual') == 1
-        action('page', denied=True)
+        assert action('page')['mode'] == 'control'
+        rex('block', 'send', '-b', block, 'g')
+        wait('terminal still live in GTK', lambda: color('178167'))
         key('Control_L', 'Shift_L', 'w')
         wait('normal close and profile cleanup', lambda: not helper() and not home.exists())
         time.sleep(.3)

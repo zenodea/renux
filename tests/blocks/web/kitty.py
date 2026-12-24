@@ -24,18 +24,30 @@ async def permissions():
     toolbar.active = 7
     toolbar.send = AsyncMock()
     toolbar.actions.available = True
-    # A stale GTK confirmation must not share another tab.
-    with patch.object(mirror, 'run', new_callable=AsyncMock) as run:
-        await toolbar.share(8, False)
-        run.assert_not_awaited()
+    toolbar.writer = Mock()
+    toolbar.writer.is_closing.return_value = False
+    live = asyncio.Event()
+
+    async def stream(block, surface, send, started):
+        await started()
+        await send(dict(op='reload'))
+        live.set()
+        await asyncio.Future()
+
+    with patch.object(mirror, 'run', side_effect=stream) as run:
+        toolbar.start_sharing()
+        toolbar.start_sharing()
+        await asyncio.wait_for(live.wait(), 1)
+        toolbar.send.assert_awaited_with(dict(op='reload', stream=1, tabId=7))
+        assert toolbar.actions.mode == 'private'
         await toolbar.access('control')
         assert toolbar.actions.mode == 'control'
         # A missed inspector confirmation is not evidence DevTools closed.
         await toolbar.inspect()
         await toolbar.access('control')
-        await toolbar.share(7, False)
-        assert toolbar.actions.mode == 'private'
-        run.assert_not_awaited()
+        toolbar.start_sharing()
+        assert toolbar.actions.mode == 'private' and toolbar.mirroring is None
+        run.assert_awaited_once()
 
 
 async def exercise():
@@ -67,7 +79,7 @@ async def exercise():
         await input_bytes(b'private\r\x03')
         path = runtime.endpoint(bid, '.kitty.sock')
         await until(lambda: path.is_socket() and block.pending)
-        assert bytes(block.pending) == b'This page runs in local Renux.\r\nUse Ctrl+Shift+U in Renux to share it here.\r\n'
+        assert bytes(block.pending) == b'Waiting for the local Renux browser.\r\n'
         assert not termios.tcgetattr(block.master)[3] & termios.ECHO
         # A second process with the correct UID but no ownership cannot activate the PTY.
         probe = await asyncio.create_subprocess_exec(sys.executable, '-IB', '-c',
@@ -92,8 +104,8 @@ async def exercise():
         assert [call.args for call in surface.key.await_args_list] == [(30, True), (2, True)]
         assert [call.args for call in surface.point.await_args_list] == [(4, 8, 640, 368, 0), (636, 360, 640, 368, 100)]
         assert [call.args[0] for call in send.await_args_list] == [dict(op='navigate', url='https://example.org/'), dict(op='reload')]
-        await input_bytes(b'\x11')
-        await asyncio.wait_for(task, 2)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await until(lambda: block.pending.endswith(terminal._LEAVE))
         await input_bytes(b'still private\r')
         assert termios.tcgetattr(block.master)[3] & termios.ICANON
@@ -101,7 +113,7 @@ async def exercise():
         for event in (['agentAccess', 'control'], ['key', 116], ['point', -1, 1, 80, 24, 0]):
             await mirror._dispatch(event, surface, send)
         assert send.await_count == surface.key.await_count == surface.point.await_count == 2
-        task = asyncio.create_task(mirror.run(bid, surface, send, started, blank=True))
+        task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: started.await_count == 2)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
