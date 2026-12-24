@@ -87,6 +87,7 @@ uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web
 The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, local file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, close warnings, crash restart and profile cleanup. Both desktop launches go to test handlers.
 
 - Set `RENUX_TEST_X11_KEYMAP=1` with `setxkbmap` installed to switch layouts during the test. This is not an IME test.
+- Set `RENUX_TEST_A11Y` to the path of `at-spi-bus-launcher` (on Arch, `/usr/lib/at-spi-bus-launcher`) to disable animations and check accessible names, keyboard focus and Agent expansion on a private accessibility bus. This needs `gdbus` and the AT-SPI bindings for `/usr/bin/python3`.
 - Set `RENUX_TEST_TERMINAL_CLIENT` to the absolute path of a build without Chromium to test a second client joining mid-session.
 - Append `--scale` to the GUI command for a separate test on two nested Sway outputs. It checks the toolbar at 100%, 125%, 150%, 167% and 200%. Install `sway` and `swaymsg` first.
 - Append `--soak 7200` instead for at least two hours with two panes and two HTTP clients. It measures idle CPU, resident memory and time from a scroll to changed pixels, then checks reconnects and cleanup. Memory totals include shared pages more than once.

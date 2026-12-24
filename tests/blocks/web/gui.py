@@ -292,11 +292,20 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Return')
         time.sleep(.4)
 
-    server = app = None
+    server = app = launcher = None
+    a11y = os.environ.get('RENUX_TEST_A11Y') if not soaking and not scales else None
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     daemon = sp.Popen(['dbus-daemon', '--config-file=bus.conf', '--nofork', '--address=' + bus], env=env)
     try:
         wait('bus', Path('bus').exists)
+        if a11y:
+            env.pop('GTK_A11Y')
+            Path('.config/gtk-4.0').mkdir()
+            Path('.config/gtk-4.0/settings.ini').write_text('[Settings]\ngtk-enable-animations=false\n')
+            launcher = sp.Popen([a11y, '--launch-immediately'], env=env)
+            wait('private accessibility bus', lambda: sp.run([
+                'gdbus', 'call', '--session', '--dest', 'org.a11y.Bus', '--object-path', '/org/a11y/bus',
+                '--method', 'org.a11y.Bus.GetAddress'], env=env, capture_output=True, timeout=2).returncode == 0)
         listeners = ['--extra-listen', soak.URL, '--allow-anonymous'] if soaking else []
         server = sp.Popen(['rex', 'server', 'run', '--listen', url, *listeners, '--config', str(root / 'init.lua'),
                            '--restore=false', '--state-dir', tmp + '/state'], env=env, stderr=sp.DEVNULL)
@@ -433,6 +442,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Shift_L', 'F6')
         key('space')
         time.sleep(.25)
+        if a11y:
+            sp.run(['/usr/bin/python3', '-IB', Path(__file__).with_name('a11y.py')], env=env, check=True, timeout=10)
         key('Escape')
         key('space')
         time.sleep(.25)
@@ -660,7 +671,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout and cleanup passed')
     finally:
         httpd.shutdown()
-        for proc in (app, server, daemon):
+        for proc in (app, server, launcher, daemon):
             if proc and proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=6)
