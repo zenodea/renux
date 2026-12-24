@@ -288,8 +288,18 @@ pub const Review = struct {
         r.stopSaving();
         r.readInput();
         const page = r.page orelse return;
-        const warned = page.unsaved;
-        if (!page.save() and !warned and !r.dead) r.doc.term.server.notifyMessage("Can't save notes to disk. Copy your edits before quitting.");
+        const before = page.state;
+        if (!page.save() and before != page.state and !r.dead) r.saveWarning();
+    }
+    fn saveWarning(r: *Review) void {
+        if (r.page.?.state == .conflict) return r.server.notifyMessage(if (r.editing != null)
+            "Drafts changed in another window. Copy your edits, then press Esc to reload."
+        else
+            "Drafts changed in another window. Open Notes to reload.");
+        r.server.notifyMessage(if (r.editing != null and r.editing.?.reply == null)
+            "Can't save notes to disk. Press Enter to retry or copy your edits."
+        else
+            "Can't save notes to disk. Copy your edits before quitting.");
     }
     pub fn load(r: *Review, path: []const u8, inline_id: []const u8) void {
         const page = r.drafts.page(path, Blocks{ .server = r.doc.term.server });
@@ -326,8 +336,8 @@ pub const Review = struct {
                 if (!r.doc.term.active_pane) if (focused) |w| {
                     _ = w.grabFocus();
                 };
-            } else if (unfinished and !previous.?.unsaved) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
-            if (page.unsaved and !page.save()) r.doc.term.server.notifyMessage("Can't save notes to disk. Copy your edits before quitting.");
+            } else if (unfinished and previous.?.state == .saved) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
+            if (page.state != .saved and !page.save()) r.saveWarning();
         } else if (new_text) {
             gpa.free(r.inline_id);
             r.inline_id = gpa.dupe(u8, inline_id) catch @panic("out of memory");
@@ -439,7 +449,10 @@ pub const Review = struct {
         const saved = !accepted or action == .resolve or r.forgetSent();
         // A reply can arrive after the document widget has gone away.
         if (!r.dead or r.server.isLive()) {
-            if (!saved) r.server.notifyMessage("Shared, but local drafts couldn't be updated. They may reappear after restart.");
+            if (!saved) r.server.notifyMessage(if (r.sent_from.?.state == .conflict)
+                "Shared. Drafts changed in another window and were left untouched."
+            else
+                "Shared, but local drafts couldn't be updated. They may reappear after restart.");
             if (!accepted) r.server.notifyMessage(result.err.message);
         }
         if (r.dead) return if (!r.fetching) r.free();
@@ -671,6 +684,7 @@ pub const Review = struct {
     }
     fn toggle(b: *gtk.Button, r: *Review) callconv(.c) void {
         if (r.editing != null) return r.show(null);
+        if (r.page.?.state == .conflict) return r.reloadDrafts();
         if (r.panel.getVisible() != 0 and (b != r.menu or r.active == null)) {
             r.panel.setVisible(0);
             r.doc.syncCaret();
@@ -787,16 +801,32 @@ pub const Review = struct {
         if (r.editor.getVisible() != 0 and r.reveal.getChildRevealed() == 0) r.finishClose();
         passages.restore(r.root());
     }
+    fn reloadDrafts(r: *Review) void {
+        if (r.pending != null) return r.server.notifyMessage("Comments are updating. Try again.");
+        const page = r.page.?;
+        if (!page.reload()) return r.server.notifyMessage("Can't reload drafts. Copy your edits and try again.");
+        if (r.editing != null) r.closeEditor();
+        r.active = null;
+        if (page.editor) |editor| {
+            page.editor = null;
+            r.compose(editor);
+            r.refresh();
+        } else r.show(null);
+    }
     fn cancel(r: *Review) void {
         if (r.pending == .reply and !r.stale) return;
+        if (r.page.?.state == .conflict) return r.reloadDrafts();
         r.closeEditor();
-        if (!r.page.?.save()) r.doc.term.server.notifyMessage("Can't remove the saved edit. It may reappear after restart.");
+        if (!r.page.?.save()) r.server.notifyMessage(if (r.page.?.state == .conflict)
+            "Drafts changed in another window. Open Notes to reload."
+        else
+            "Can't remove the saved edit. It may reappear after restart.");
     }
     fn saveClosed(r: *Review) bool {
         r.leavePage();
         if (r.page.?.save()) return true;
         r.page.?.open = r;
-        r.doc.term.server.notifyMessage("Can't save notes to disk. Press Enter to retry or copy your edits.");
+        r.saveWarning();
         return false;
     }
     fn saveNote(r: *Review) void {
@@ -943,9 +973,11 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
     const adw = @import("adw");
     adw.init();
-    const dir = glib.Dir.makeTmp("renux-review-XXXXXX", null) orelse return error.SkipZigTest;
-    defer glib.free(dir);
-    private.test_dir = std.mem.span(dir);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(dir);
+    private.test_dir = dir;
     defer private.test_dir = null;
     const server = try gpa.create(Server);
     server.* = .{ .url = try gpa.dupe(u8, "unix:///test"), .client_label = &.{} };
@@ -998,7 +1030,7 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.saveNote();
     try std.testing.expect(r.editing != null and r.local().items.len == 0);
     try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "retry"));
-    private.test_dir = std.mem.span(dir);
+    private.test_dir = dir;
     r.saveNote();
     try std.testing.expect(r.editing == null and r.local().items.len == 1);
     r.show(0);
@@ -1011,7 +1043,7 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.saveNote();
     try std.testing.expect(r.editing != null);
     try std.testing.expectEqualStrings("first", r.local().items[0].text);
-    private.test_dir = std.mem.span(dir);
+    private.test_dir = dir;
     r.cancel();
 
     // The host accepted the note. A failed cleanup must not invite another Share.
@@ -1020,10 +1052,26 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     try r.sent.append(gpa, r.local().items[0].id);
     private.test_dir = blocked;
     r.received(.{ .ok = null });
-    try std.testing.expect(r.local().items.len == 0 and r.page.?.unsaved);
+    try std.testing.expect(r.local().items.len == 0 and r.page.?.state == .failed);
     try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "reappear"));
-    private.test_dir = std.mem.span(dir);
+    private.test_dir = dir;
     r.load("/b.md", "");
     r.load("/a.md", "");
-    try std.testing.expect(!r.page.?.unsaved);
+    try std.testing.expect(r.page.?.state == .saved);
+
+    const other = private.Store.create(server.url, tv.block_id);
+    defer other.release();
+    const page = other.page("/a.md", Blocks{ .server = server });
+    try page.notes.append(gpa, try .init("quote", "", "other window", .{}));
+    try std.testing.expect(page.save());
+    r.compose(.{ .note = try Draft.init("quote", "", "my edit", .{}) });
+    r.saveNote();
+    try std.testing.expectEqualStrings("my edit", r.editing.?.note.text);
+    try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "Esc to reload"));
+    r.saveNote();
+    try std.testing.expect(r.editing != null and r.local().items.len == 0);
+    r.cancel();
+    try std.testing.expect(r.editing == null);
+    try std.testing.expectEqualStrings("other window", r.local().items[0].text);
+    try std.testing.expect(page.save());
 }

@@ -78,14 +78,35 @@ const Saved = struct {
     editing: ?usize = null,
     reply: ?[]const u8 = null,
 
-    fn read(file: [:0]const u8) ?std.json.Parsed(Saved) {
-        var contents: [*]u8 = undefined;
-        var len: usize = 0;
-        if (glib.fileGetContents(file.ptr, &contents, &len, null) == 0) return null;
-        defer glib.free(contents);
-        return std.json.parseFromSlice(Saved, gpa, contents[0..len], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+    fn read(file: [:0]const u8, stamp: *?Stamp) !?std.json.Parsed(Saved) {
+        const bytes = try contents(file) orelse return null;
+        defer glib.free(bytes.ptr);
+        const saved = try std.json.parseFromSlice(Saved, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        stamp.* = fingerprint(bytes);
+        return saved;
     }
 };
+
+const Stamp = [32]u8;
+
+fn fingerprint(bytes: []const u8) Stamp {
+    var hash: Stamp = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+    return hash;
+}
+
+// Only a missing file counts as an empty page. Never overwrite one we couldn't read.
+fn contents(file: [:0]const u8) !?[]u8 {
+    var bytes: [*]u8 = undefined;
+    var len: usize = 0;
+    var err: ?*glib.Error = null;
+    if (glib.fileGetContents(file.ptr, &bytes, &len, &err) != 0) return bytes[0..len];
+    if (err) |e| {
+        defer e.free();
+        if (e.matches(glib.fileErrorQuark(), @backingInt(glib.FileError.noent)) != 0) return null;
+    }
+    return error.ReadFailed;
+}
 
 fn folder() ?[:0]u8 {
     if (@import("builtin").is_test and test_dir == null) return null;
@@ -101,13 +122,26 @@ pub const Page = struct {
     editor: ?Editor = null,
     /// The editor open in a view right now, which has taken `editor`.
     open: ?*@import("review.zig").Review = null,
-    unsaved: bool = false,
+    state: enum { saved, failed, conflict } = .saved,
+    stamp: ?Stamp = null,
     adopt_from: ?[:0]u8 = null,
 
     /// Writes what has not been shared, or removes the file when nothing is left. False if that failed.
     pub fn save(p: *Page) bool {
-        p.unsaved = !p.write();
-        return !p.unsaved;
+        if (p.state == .conflict) return false;
+        p.state = .failed;
+        if (!p.write()) return false;
+        p.state = .saved;
+        return true;
+    }
+
+    fn unchanged(p: *Page, file_name: [:0]const u8, expected: ?Stamp) bool {
+        const bytes = contents(file_name) catch return false;
+        defer if (bytes) |b| glib.free(b.ptr);
+        const actual: ?Stamp = if (bytes) |b| fingerprint(b) else null;
+        if (std.meta.eql(expected, actual)) return true;
+        p.state = .conflict;
+        return false;
     }
 
     fn write(p: *Page) bool {
@@ -115,9 +149,16 @@ pub const Page = struct {
         defer gpa.free(dir);
         const f = p.file(dir) orelse return false;
         defer gpa.free(f);
+        // Lock the directory, not the file: the atomic write replaces its inode. Never wait in GTK.
+        if (glib.mkdirWithParents(dir.ptr, 0o700) != 0) return false;
+        const fd = std.c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true });
+        if (fd < 0) return false;
+        defer _ = std.c.close(fd);
+        if (std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return false;
+        if (!p.unchanged(f, if (p.adopt_from == null) p.stamp else null)) return false;
         // Move the old file first. A failed copy-and-unlink would leave a second draft to adopt later.
         if (p.adopt_from) |old| {
-            if (std.c.rename(old.ptr, f.ptr) != 0) return false;
+            if (!p.unchanged(old, p.stamp) or std.c.rename(old.ptr, f.ptr) != 0) return false;
             gpa.free(old);
             p.adopt_from = null;
         }
@@ -126,13 +167,15 @@ pub const Page = struct {
             typing = null;
         };
         if (typing == null and p.notes.items.len == 0) {
-            return switch (std.c.errno(glib.unlink(f.ptr))) {
-                .SUCCESS, .NOENT => true,
+            if (p.stamp == null) return true;
+            switch (std.c.errno(glib.unlink(f.ptr))) {
+                .SUCCESS, .NOENT => p.stamp = null,
                 else => |err| {
                     log.warn("review drafts can't be removed: {t}", .{err});
                     return false;
                 },
-            };
+            }
+            return true;
         }
         const text = std.json.Stringify.valueAlloc(gpa, .{
             .server = p.store.server,
@@ -144,9 +187,11 @@ pub const Page = struct {
             .reply = if (typing) |e| e.reply else null,
         }, .{}) catch return false;
         defer gpa.free(text);
-        _ = glib.mkdirWithParents(dir.ptr, 0o700);
         var err: ?*glib.Error = null;
-        if (glib.fileSetContentsFull(f.ptr, text.ptr, @intCast(text.len), .{ .consistent = true }, 0o600, &err) != 0) return true;
+        if (glib.fileSetContentsFull(f.ptr, text.ptr, @intCast(text.len), .{ .consistent = true }, 0o600, &err) != 0) {
+            p.stamp = fingerprint(text);
+            return true;
+        }
         if (err) |e| {
             log.warn("review drafts can't be saved: {s}", .{if (e.f_message) |m| std.mem.span(m) else "unknown error"});
             e.free();
@@ -167,6 +212,32 @@ pub const Page = struct {
         }
         const name = std.fmt.bytesToHex(hash.finalResult(), .lower);
         return std.fmt.allocPrintSentinel(gpa, "{s}/{s}.json", .{ dir, &name }, 0) catch null;
+    }
+
+    fn clear(p: *Page) void {
+        if (p.adopt_from) |old| gpa.free(old);
+        p.adopt_from = null;
+        if (p.editor) |e| e.free();
+        p.editor = null;
+        for (p.notes.items) |note| note.free();
+        p.notes.clearRetainingCapacity();
+    }
+
+    pub fn reload(p: *Page) bool {
+        const dir = folder() orelse return false;
+        defer gpa.free(dir);
+        const f = p.file(dir) orelse return false;
+        defer gpa.free(f);
+        var stamp: ?Stamp = null;
+        const saved = Saved.read(f, &stamp) catch return false;
+        p.clear();
+        p.stamp = stamp;
+        p.state = .saved;
+        if (saved) |s| {
+            defer s.deinit();
+            p.load(s.value);
+        }
+        return true;
     }
 
     fn load(p: *Page, saved: Saved) void {
@@ -191,12 +262,15 @@ pub const Page = struct {
         while (g_dir_read_name(listing)) |name| {
             const f = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, std.mem.span(name) }, 0) catch return;
             defer gpa.free(f);
-            const saved = Saved.read(f) orelse continue;
+            if (!std.mem.endsWith(u8, f, ".json")) continue;
+            var stamp: ?Stamp = null;
+            const saved = (Saved.read(f, &stamp) catch continue) orelse continue;
             defer saved.deinit();
             const v = saved.value;
             if (!std.mem.eql(u8, v.path, p.path) or !std.mem.eql(u8, v.server, p.store.server) or blocks.mayBeOpen(v.block)) continue;
-            p.load(v);
             p.adopt_from = gpa.dupeSentinel(u8, f, 0) catch return;
+            p.stamp = stamp;
+            p.load(v);
             _ = p.save();
             return;
         }
@@ -231,14 +305,13 @@ pub const Store = struct {
             const p = gpa.create(Page) catch @panic("out of memory");
             e.value_ptr.* = p;
             p.* = .{ .store = s, .path = e.key_ptr.* };
-            const dir = folder() orelse return p;
-            defer gpa.free(dir);
-            const f = p.file(dir) orelse return p;
-            defer gpa.free(f);
-            if (Saved.read(f)) |saved| {
-                defer saved.deinit();
-                p.load(saved.value);
-            } else if (path.len != 0) p.adopt(dir, blocks);
+            if (!p.reload()) {
+                p.state = .failed;
+            } else if (path.len != 0 and p.stamp == null) {
+                const dir = folder() orelse return p;
+                defer gpa.free(dir);
+                p.adopt(dir, blocks);
+            }
             return p;
         }
         return e.value_ptr.*;
@@ -250,12 +323,8 @@ pub const Store = struct {
         var it = s.pages.iterator();
         while (it.next()) |entry| {
             const p = entry.value_ptr.*;
-            if (p.unsaved and !(s.closed and p.path.len == 0)) _ = p.save();
-            if (p.adopt_from) |old| gpa.free(old);
-            if (p.editor) |e| e.free();
-            p.editor = null;
-            for (p.notes.items) |note| note.free();
-            p.notes.clearRetainingCapacity();
+            if (p.state == .failed and !(s.closed and p.path.len == 0)) _ = p.save();
+            p.clear();
             // An inline document can't be opened again once its block has closed.
             if (s.closed and p.path.len == 0) _ = p.save();
             p.notes.deinit(gpa);
@@ -268,6 +337,74 @@ pub const Store = struct {
         gpa.destroy(s);
     }
 };
+
+test "Markdown stale windows cannot overwrite, remove or resurrect another writer's drafts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    test_dir = root;
+    defer test_dir = null;
+    const Blocks = struct {
+        open: bool,
+        pub fn mayBeOpen(b: @This(), _: []const u8) bool {
+            return b.open;
+        }
+    };
+    const blocks: Blocks = .{ .open = true };
+    const a = Store.create("unix:///test", "block");
+    defer a.release();
+    const b = Store.create("unix:///test", "block");
+    defer b.release();
+    const first = a.page("/same.md", blocks);
+    const second = b.page("/same.md", blocks);
+    try std.testing.expect(first.save() and second.save());
+    try first.notes.append(gpa, try .init("q", "", "alpha", .{}));
+    try std.testing.expect(first.save());
+    try second.notes.append(gpa, try .init("q", "", "beta", .{}));
+    try std.testing.expect(!second.save() and second.state == .conflict);
+    try std.testing.expectEqualStrings("beta", second.notes.items[0].text);
+    try std.testing.expect(second.reload());
+    try std.testing.expectEqualStrings("alpha", second.notes.items[0].text);
+    second.notes.pop().?.free();
+    try second.notes.append(gpa, try .init("q", "", "beta", .{}));
+
+    // Neither contention nor a failed write should advance our snapshot.
+    const adopter = Store.create("unix:///test", "new-block");
+    defer adopter.release();
+    const dir = folder().?;
+    defer gpa.free(dir);
+    {
+        const fd = std.c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        try std.testing.expectEqual(0, std.c.flock(fd, std.c.LOCK.EX | std.c.LOCK.NB));
+        try std.testing.expect(!second.save() and second.state == .failed);
+        const moved = adopter.page("/same.md", Blocks{ .open = false });
+        try std.testing.expect(moved.state == .failed and moved.adopt_from != null);
+    }
+    if (std.c.geteuid() != 0) {
+        try std.testing.expectEqual(0, std.c.chmod(dir.ptr, 0o500));
+        defer _ = std.c.chmod(dir.ptr, 0o700);
+        try std.testing.expect(!second.save() and second.state == .failed);
+        first.notes.pop().?.free();
+        try std.testing.expect(!first.save() and first.state == .failed);
+        try std.testing.expect(first.reload());
+        try std.testing.expectEqualStrings("alpha", first.notes.items[0].text);
+    }
+    try std.testing.expect(second.save());
+    const moved = adopter.page("/same.md", blocks);
+    try std.testing.expect(!moved.save() and moved.state == .conflict);
+    first.notes.pop().?.free(); // delayed Share of alpha
+    try std.testing.expect(!first.save() and first.state == .conflict);
+    try std.testing.expect(first.reload());
+    try std.testing.expectEqualStrings("beta", first.notes.items[0].text);
+    second.notes.pop().?.free();
+    try std.testing.expect(second.save());
+    try std.testing.expect(!first.save() and first.state == .conflict);
+    try std.testing.expect(first.reload());
+    try std.testing.expectEqual(0, first.notes.items.len);
+}
 
 test "Markdown drafts survive a restart, and move on when their block has closed" {
     const root = glib.Dir.makeTmp("renux-drafts-XXXXXX", null) orelse return error.SkipZigTest;
