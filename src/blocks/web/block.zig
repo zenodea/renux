@@ -75,9 +75,10 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     b.transfer.append(b.filename.as(gtk.Widget));
     b.save = gtk.Button.newWithLabel("Save");
     b.save.as(gtk.Widget).setTooltipText("Save to Downloads");
+    b.save.as(gtk.Accessible).updateProperty(.label, @as([*:0]const u8, "Save to Downloads"), @as(c_int, -1));
     _ = gtk.Button.signals.clicked.connect(b.save, *Browser, &saveDownload, b, .{});
     b.transfer.append(b.save.as(gtk.Widget));
-    _ = b.button(b.transfer, "window-close-symbolic", "Discard download", &discardDownload);
+    b.discard = b.button(b.transfer, "window-close-symbolic", "Discard download", &discardDownload);
     box.append(b.transfer.as(gtk.Widget));
     const page = gtk.Overlay.new();
     page.as(gtk.Widget).setVexpand(1);
@@ -211,7 +212,7 @@ fn browserStyle(display: *gdk.Display) void {
         \\.agent-dock button:hover { background: alpha(@window_fg_color, 0.08); }
         \\.agent-dock button.agent-tab { border-radius: 0; padding: 0 19px; min-height: 48px; }
         \\.agent-dock button.agent-tab:checked { background: transparent; box-shadow: inset 0 1px alpha(@window_fg_color, 0.12); }
-        \\.agent-tab .chevron { transition: transform 180ms ease-out; }
+        \\.agent-tab.animate .chevron { transition: transform 180ms ease-out; }
         \\.agent-tab:checked .chevron { transform: rotate(180deg); }
         \\.agent-options { padding: 8px; }
         \\.agent-options button { padding: 0 10px; min-height: 44px; }
@@ -239,7 +240,10 @@ fn drawAgent(area: *gtk.DrawingArea, cr: *@import("cairo").Context, _: c_int, _:
 }
 fn toggleAgent(btn: *gtk.ToggleButton, b: *Browser) callconv(.c) void {
     const open = btn.getActive();
-    b.panel.setTransitionDuration(if (open != 0) 195 else 155);
+    const motion = adw.getEnableAnimations(b.dock) != 0;
+    if (motion) btn.as(gtk.Widget).addCssClass("animate") else btn.as(gtk.Widget).removeCssClass("animate");
+    btn.as(gtk.Accessible).updateState(.expanded, open, @as(c_int, -1));
+    b.panel.setTransitionDuration(if (!motion) 0 else if (open != 0) 195 else 155);
     b.panel.setRevealChild(open);
     b.panel.as(gtk.Widget).setCanTarget(open);
     if (open != 0) _ = b.options[0].as(gtk.Widget).grabFocus();
@@ -293,6 +297,7 @@ pub const Browser = struct {
     transfer: *gtk.Box = undefined,
     filename: *gtk.Label = undefined,
     save: *gtk.Button = undefined,
+    discard: *gtk.Button = undefined,
     canvas: *gtk.Overlay = undefined,
     selected: ?i64 = null,
     opening: bool = false,
@@ -344,6 +349,7 @@ pub const Browser = struct {
         dock.append(b.panel.as(gtk.Widget));
         b.agent = gtk.ToggleButton.new();
         b.agent.as(gtk.Widget).addCssClass("agent-tab");
+        b.agent.as(gtk.Accessible).updateState(.expanded, @as(c_int, 0), @as(c_int, -1));
         _ = gtk.ToggleButton.signals.toggled.connect(b.agent, *Browser, &toggleAgent, b, .{});
         dock.append(b.agent.as(gtk.Widget));
         const current = gtk.Box.new(.horizontal, 6);
@@ -425,6 +431,9 @@ pub const Browser = struct {
             const row = btn.as(gtk.Widget);
             row.setSensitive(@intFromBool(option == .private or reason == null));
             row.setTooltipText(if (option == .private) null else reason);
+            const name = modes[@backingInt(option)].name;
+            const label = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ name, if (option == access) ", current mode" else "" }, 0) catch unreachable;
+            btn.as(gtk.Accessible).updateProperty(.label, label.ptr, @as(c_int, -1));
             if (option == access) row.addCssClass("current") else row.removeCssClass("current");
             if (option == access and option != .private) row.addCssClass("accent") else row.removeCssClass("accent");
             check.setOpacity(if (option == access) 1 else 0);
@@ -443,7 +452,10 @@ pub const Browser = struct {
         b.agent.as(gtk.Widget).setSensitive(@intFromBool(running and b.page.native()));
         b.syncActiveTab();
         b.syncAgent();
-        b.transfer.as(gtk.Widget).setVisible(@intFromBool(b.page.download.len != 0 and running));
+        const transfer = b.transfer.as(gtk.Widget);
+        const had_transfer_focus = b.save.as(gtk.Widget).hasFocus() != 0 or b.discard.as(gtk.Widget).hasFocus() != 0;
+        transfer.setVisible(@intFromBool(b.page.download.len != 0 and running));
+        if (had_transfer_focus and transfer.getVisible() == 0 and running) _ = b.focusTarget().grabFocus();
         if (b.page.download.len != 0) {
             var buf: [1024]u8 = undefined;
             const label = std.fmt.bufPrintSentinel(&buf, "{s} · {d} KiB", .{ b.page.download, @divTrunc(b.page.received_bytes, 1024) }, 0) catch b.page.download;
@@ -467,6 +479,9 @@ pub const Browser = struct {
         // Keep Chromium sized and focusable, but don't let its white page bleed
         // through the start screen's edge at fractional display scales.
         b.view.setOpacity(if (blank) 0 else 1);
+        b.view.as(gtk.Accessible).updateProperty(.label, b.title(), @as(c_int, -1));
+        b.view.as(gtk.Accessible).updateProperty(.description, @as([*:0]const u8, "Web page. Press F6 for browser controls."), @as(c_int, -1));
+        b.view.as(gtk.Accessible).updateState(.busy, @as(c_int, @intFromBool(loading)), @as(c_int, -1));
         b.start.setVisible(@intFromBool(blank));
         b.reload.as(gtk.Widget).setSensitive(@intFromBool(!running or !blank or loading));
         b.reload.setIconName(if (loading) "process-stop-symbolic" else "view-refresh-symbolic");
@@ -598,6 +613,31 @@ pub const Browser = struct {
         if (b.page.view == .inspector) return b.term.server.notifyMessage("Close DevTools with F12 before switching to Kitty");
         b.page.toggle(.kitty);
     }
+    // Tab belongs to the website. F6 leaves it without sending a key to Chromium.
+    fn cycleFocus(b: *Browser, reverse: bool) void {
+        const focus = (b.root.getRoot() orelse return).getFocus();
+        const address_bar = if (b.find.as(gtk.Widget).getVisible() != 0) b.find else b.address;
+        const regions = [_]*gtk.Widget{ b.view, address_bar.as(gtk.Widget), b.transfer.as(gtk.Widget), b.dock };
+        var at: usize = 0;
+        if (focus) |f| {
+            for (regions, 0..) |region, i| if (f == region or f.isAncestor(region) != 0) {
+                at = i;
+                break;
+            };
+        }
+        for (0..regions.len) |_| {
+            at = (at + (if (reverse) regions.len - 1 else @as(usize, 1))) % regions.len;
+            const region = regions[at];
+            if (region.getMapped() == 0 or region.isSensitive() == 0) continue;
+            if (region == b.view and b.start.getVisible() != 0) continue;
+            if (region == b.dock) {
+                b.agent.setActive(0);
+                if (b.agent.as(gtk.Widget).grabFocus() != 0) return;
+            } else if (region == b.transfer.as(gtk.Widget)) {
+                if (b.save.as(gtk.Widget).grabFocus() != 0 or b.discard.as(gtk.Widget).grabFocus() != 0) return;
+            } else if (region.grabFocus() != 0) return;
+        }
+    }
     pub fn key(b: *Browser, keyval: c_uint, mods: u4) bool {
         if (b.retired or b.term.copy_mode != null) return false;
         const k = gdk.keyvalToLower(keyval);
@@ -607,6 +647,10 @@ pub const Browser = struct {
             return true;
         }
         if (!b.visible()) return false;
+        if (k == gdk.KEY_F6 and (mods == 0 or mods == keys.shift)) {
+            b.cycleFocus(mods == keys.shift);
+            return true;
+        }
         if (k == gdk.KEY_F12) {
             if (mods == 0 and !b.page.stopped) b.toggleInspector();
             return true;

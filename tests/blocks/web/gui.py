@@ -279,6 +279,18 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('pane close warning', lambda: not color('8045bc'))
         key('Escape')
         wait('cancel pane close', lambda: color('8045bc'))
+        # Return from the page to Agent without sending a Tab to the document.
+        key('Shift_L', 'F6')
+        key('space')
+        time.sleep(.25)
+        key('Escape')
+        key('space')
+        time.sleep(.25)
+        key('Down')
+        key('Return')
+        time.sleep(.35)
+        assert action('page')['mode'] == 'observe'
+        key('F6')
         access('control')
         assert action('page')['mode'] == 'control'
         action('visual', denied=True)  # The page contains a password field.
