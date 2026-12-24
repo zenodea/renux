@@ -34,6 +34,8 @@ renux = str(Path(sys.argv[2]).absolute())
 plugin = Path(__file__).resolve().parents[3] / 'scripts/rex_blocks/plugin.py'
 x = display.Display()
 requests = []
+download = b'test' * 16384
+interrupt = threading.Event()
 
 
 class Site(BaseHTTPRequestHandler):
@@ -42,6 +44,17 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append(self.path)
+        if self.path in ('/download', '/slow'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Disposition', 'attachment; filename="fixture.txt"')
+            if self.path == '/slow':
+                self.send_header('Content-Length', str(2 * len(download)))
+            self.end_headers()
+            self.wfile.write(download)
+            if self.path == '/slow':
+                interrupt.wait(20)  # Close before sending the advertised length.
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.end_headers()
@@ -253,6 +266,47 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         navigate('one')
         wait('first tab', lambda: color('275bab'))
         wait('automatic Kitty stream under native UI', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+
+        scratch = home / 'Downloads'
+        saved = root / 'My "downloads"'
+        dirs = Path('.config/user-dirs.dirs')
+        dirs.write_text(r'XDG_DOWNLOAD_DIR="$HOME/My \"downloads\""')
+
+        def start_download(path):
+            navigate(path)
+            wait('download bar', lambda: not color('275bab', at=990, y=100))
+            pattern = 'fixture.txt' if path == 'download' else '*.crdownload'
+            wait('private Chromium download', lambda: any(scratch.glob(pattern)))
+            time.sleep(.2)
+
+        def cleared():
+            return not any(scratch.iterdir()) and color('275bab', at=990, y=100)
+
+        start_download('download')
+        assert not saved.exists()
+        click(px=1000, py=121)
+        wait('save and remove private copy', cleared)
+        original = saved / 'fixture.txt'
+        assert original.read_bytes() == download
+        original.write_bytes(b'keep this')
+        start_download('download')
+        click(px=1000, py=121)
+        wait('save under free name', cleared)
+        assert (saved / 'fixture (1).txt').read_bytes() == download
+        start_download('download')
+        click(px=1063, py=121)
+        wait('discard completed download', cleared)
+        start_download('slow')
+        click(px=1063, py=121)
+        wait('cancel active download', cleared)
+        start_download('slow')
+        interrupt.set()
+        wait('remove interrupted download', cleared)
+        assert original.read_bytes() == b'keep this'
+        assert sorted(p.name for p in saved.iterdir()) == ['fixture (1).txt', 'fixture.txt']
+        assert not (root / 'Downloads').exists()
+        dirs.unlink()
+
         click(px=765, py=117)
         key('x')
         wait('input', lambda: color('278b31'))

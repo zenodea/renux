@@ -24,8 +24,11 @@ def _destination():
     home = Path.home()
     config = Path(os.getenv('XDG_CONFIG_HOME') or home / '.config') / 'user-dirs.dirs'
     with suppress(OSError, ValueError):
-        if match := re.search(r'^XDG_DOWNLOAD_DIR="(\$HOME)?(/[^"\n]*)"', config.read_text(), re.MULTILINE):
-            folder = Path(home if match[1] else '/', match[2].lstrip('/'))
+        # xdg-user-dirs escapes shell metacharacters inside the quoted path.
+        pattern = r'^XDG_DOWNLOAD_DIR="(\$HOME)?(/(?:[^"\\\n]|\\.)*)"'
+        if match := re.search(pattern, config.read_text(), re.MULTILINE):
+            path = re.sub(r'\\(["\\$`])', r'\1', match[2])
+            folder = Path(home if match[1] else '/', path.lstrip('/'))
             if folder != home:
                 return folder
     return home / 'Downloads'
