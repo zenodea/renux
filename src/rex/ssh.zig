@@ -326,9 +326,9 @@ test "SSH bootstrap, forwarding, errors and cancellation clean up their process 
     defer _ = std.c.unlink(script.ptr);
     const contents =
         "#!/bin/sh\n" ++
-        "case \"$RENUX_SSH_FIXTURE\" in error) echo 'Host key verification failed.' >&2; exit 255;; pending) exec /bin/sleep 30;; esac\n" ++
+        "case \"$RENUX_SSH_FIXTURE\" in error) echo 'Host key verification failed.' >&2; exit 255;; pending) exec sleep 30;; esac\n" ++
         "while [ $# -gt 0 ]; do\n" ++
-        " if [ \"$1\" = -L ]; then shift; : > \"${1%%:*}\"; exec /bin/sleep 30; fi\n" ++
+        " if [ \"$1\" = -L ]; then shift; : > \"${1%%:*}\"; exec sleep 30; fi\n" ++
         " shift\ndone\n" ++
         "printf '{\"endpoint\":\"unix:///tmp/fixture-rex.sock\"}\\n'\n";
     try std.testing.expect(glib.fileSetContentsFull(script.ptr, contents.ptr, contents.len, .{}, 0o700, null) != 0);
@@ -336,7 +336,10 @@ test "SSH bootstrap, forwarding, errors and cancellation clean up their process 
     defer gpa.free(old_path);
     defer _ = glib.setenv("PATH", old_path.ptr, 1);
     defer glib.unsetenv("RENUX_SSH_FIXTURE");
-    _ = glib.setenv("PATH", dir, 1);
+    // The script comes first. A build sandbox may have no /bin/sleep, so that is looked up too.
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}:{s}", .{ dir, old_path }, 0);
+    defer gpa.free(path);
+    _ = glib.setenv("PATH", path.ptr, 1);
     const Probe = struct {
         calls: usize = 0,
         failed: bool = false,
