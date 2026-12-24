@@ -196,6 +196,10 @@ of a new window, or both. Use your usual split or new-window binding, then click
 or move with `h` `j` `k` `l` or the arrow keys. `Enter` opens the selection and `Esc`
 cancels without creating anything, even while a chosen split is still opening.
 
+The default local Linux picker puts Terminal, Yazi, Nvim and Browser first. **More blocks**
+contains File Browser, Viewer, Lazygit and System. Markdown opens from a preview or a
+[Rex command](docs/blocks/markdown.md), not from the picker.
+
 The visibility switches only change the picker. Agents, Rex commands and explicit
 launches can still open hidden blocks. Hide everything to skip the picker and open a
 terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.

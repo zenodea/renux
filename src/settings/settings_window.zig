@@ -703,8 +703,8 @@ fn blocksPage(ctx: *Ctx) *gtk.Widget {
 
     const blocks = group(p, "Blocks in the picker");
     blocks.setDescription("Agents and the API can still open hidden blocks. Turn off every block to skip the picker and open a terminal.");
-    inline for (@import("../blocks/catalog.zig").all) |block| {
-        if (block.kind != .web or @import("build_options").chromium) switchRow(ctx, blocks, block.name, &@field(st, block.setting), null);
+    inline for (@import("../blocks/catalog.zig").picker) |kind| {
+        if (kind != .web or @import("build_options").chromium) switchRow(ctx, blocks, kind.label(), &@field(st, kind.pickerSetting()), null);
     }
     return p.as(gtk.Widget);
 }

@@ -46,8 +46,8 @@ def enable(g):
 
     def choose():
         picker()
-        for _ in range(4):
-            g.key('Down')
+        g.key('Right')
+        g.key('Down')  # Browser is the lower-right main tile.
         g.key('Return')
 
     snap('welcome')
@@ -60,7 +60,7 @@ def enable(g):
     assert g.config.read_bytes() == original and len(windows()) == 1
     Path('calls').unlink()
     picker()
-    g.click(px=550, py=580)  # disabled Browser tile, no dialog or setup
+    g.click(px=660, py=325)  # disabled Browser tile, no dialog or setup
     snap('missing')
     assert g.config.read_bytes() == original and len(windows()) == 1
     assert not Path('calls').exists()

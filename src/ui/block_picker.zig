@@ -9,7 +9,6 @@ const cairo = @import("cairo");
 const settings = @import("../settings/settings.zig");
 const icons = @import("../icons/icons.zig");
 const programs = @import("../icons/programs.zig");
-const draw = @import("../util/draw.zig");
 const Rgb = @import("../theme/theme.zig").Rgb;
 
 const Server = @import("../rex/server.zig").Server;
@@ -21,14 +20,14 @@ const Choose = *const fn (*anyopaque, ?Kind) void;
 // Snapshot the visible order on open. Both window and split pickers return
 // the same block kind, even if preferences change while the picker has focus.
 const Choices = struct {
-    kinds: [catalog.all.len]Kind = undefined,
+    kinds: [catalog.picker.len]Kind = undefined,
     len: usize = 0,
 
     fn filtered(show: std.EnumSet(Kind)) Choices {
         var choices: Choices = .{};
-        for (catalog.all) |block| {
-            if (!show.contains(block.kind)) continue;
-            choices.kinds[choices.len] = block.kind;
+        for (catalog.picker) |kind| {
+            if (!show.contains(kind)) continue;
+            choices.kinds[choices.len] = kind;
             choices.len += 1;
         }
         return choices;
@@ -37,8 +36,8 @@ const Choices = struct {
     /// What the person wants to see and the host can make.
     fn current(server: *const Server) Choices {
         var show: std.EnumSet(Kind) = .empty;
-        inline for (catalog.all) |block| {
-            if (@field(settings.current, block.setting) and server.canCreate(block.kind)) show.insert(block.kind);
+        inline for (catalog.picker) |kind| {
+            if (@field(settings.current, kind.pickerSetting()) and server.canCreate(kind)) show.insert(kind);
         }
         return filtered(show);
     }
@@ -53,8 +52,7 @@ fn gridHeight(len: usize) c_int {
         0...2 => 170,
         3, 4 => 330,
         5, 6 => 410,
-        7, 8 => 480,
-        else => 550,
+        else => 480,
     };
 }
 
@@ -68,7 +66,7 @@ const Picker = struct {
     choices: Choices,
     server: *Server,
     root: *gtk.Widget,
-    buttons: [catalog.all.len]*gtk.Widget = undefined,
+    buttons: [catalog.picker.len]*gtk.Widget = undefined,
 
     fn free(data: ?*anyopaque) callconv(.c) void {
         const p: *Picker = @ptrCast(@alignCast(data.?));
@@ -112,7 +110,15 @@ pub fn key(root: *gtk.Widget, keyval: c_uint) bool {
     switch (keyval) {
         gdk.KEY_Escape => p.choose(p.ctx, null),
         gdk.KEY_Return, gdk.KEY_KP_Enter, gdk.KEY_space => if (p.buttons[at].getSensitive() != 0) p.activate(p.choices.kinds[at]),
-        else => _ = p.buttons[step(at, len, keyval) orelse return false].grabFocus(),
+        else => {
+            // A disabled Browser must not trap vertical navigation above or below it.
+            var pos = at;
+            while (step(pos, len, keyval)) |next| {
+                if (next == pos or p.buttons[next].grabFocus() != 0) return true;
+                pos = next;
+            }
+            return false;
+        },
     }
     return true;
 }
@@ -143,14 +149,20 @@ test "picker navigation stays in its column and stops at the edges" {
     try expect(@as(?usize, 7), step(6, 8, 'l'));
     try expect(@as(?usize, 5), step(7, 8, 'k'));
     try expect(@as(?usize, 2), step(4, 8, 'k'));
-    try expect(@as(?usize, 8), step(6, 9, 'j'));
-    try expect(@as(?usize, 8), step(7, 9, gdk.KEY_Down));
-    try expect(@as(?usize, 6), step(8, 9, 'k'));
+    try expect(@as(?usize, 6), step(4, 7, 'j'));
+    try expect(@as(?usize, 6), step(5, 7, gdk.KEY_Down));
+    try expect(@as(?usize, 4), step(6, 7, 'k'));
+}
+
+test "Browser is a main choice, Lazygit is in More blocks, and Markdown is preview-only" {
+    const choices = Choices.filtered(.full);
+    try std.testing.expectEqualSlices(Kind, &.{ .terminal, .yazi, .nvim, .web }, choices.kinds[0..4]);
+    try std.testing.expectEqualSlices(Kind, &.{ .files, .viewer, .lazygit, .system }, choices.kinds[4..choices.len]);
 }
 
 test "filtered picker keeps the table's order and navigates an unpaired last tile" {
-    const choices = Choices.filtered(.initMany(&.{ .web, .yazi, .files }));
-    try std.testing.expectEqualSlices(Kind, &.{ .yazi, .files, .web }, choices.kinds[0..choices.len]);
+    const choices = Choices.filtered(.initMany(&.{ .web, .yazi, .files, .markdown }));
+    try std.testing.expectEqualSlices(Kind, &.{ .yazi, .web, .files }, choices.kinds[0..choices.len]);
     const expect = std.testing.expectEqual;
     try expect(@as(?usize, 2), step(0, choices.len, 'j'));
     try expect(@as(?usize, 2), step(1, choices.len, gdk.KEY_Down));
@@ -263,10 +275,11 @@ pub fn create(ctx: *anyopaque, choose: Choose, server: *Server) *gtk.Widget {
     return root;
 }
 
-/// Select the first visible block, even before the first allocation.
+/// Select the first available block, even before the first allocation.
 pub fn focus(root: *gtk.Widget) void {
     const p = Picker.from(root) orelse return;
-    if (p.choices.len == 0 or p.buttons[0].grabFocus() == 0) _ = root.grabFocus();
+    for (p.buttons[0..p.choices.len]) |button| if (button.grabFocus() != 0) return;
+    _ = root.grabFocus();
 }
 
 fn mapped(root: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
@@ -284,37 +297,15 @@ fn iconFor(kind: Kind, size: c_int) *gtk.Widget {
         },
         .eye => return icons.image(.eye, size),
         .monitor => return icons.image(.host_desktop, size),
-        .markdown, .program => {
+        .program => {
             const area = gtk.DrawingArea.new();
             area.setContentWidth(size);
             area.setContentHeight(size);
-            area.setDrawFunc(if (icon == .markdown) &drawMarkdown else &drawProgram, @constCast(kind.info()), null);
+            area.setDrawFunc(&drawProgram, @constCast(kind.info()), null);
             area.as(gtk.Widget).setHalign(.center);
             return area.as(gtk.Widget);
         },
     }
-}
-
-fn drawMarkdown(area: *gtk.DrawingArea, cr: *cairo.Context, width: c_int, _: c_int, _: ?*anyopaque) callconv(.c) void {
-    const scale = @as(f64, @floatFromInt(width)) / 22;
-    cr.scale(scale, scale);
-    var rgba: gdk.RGBA = undefined;
-    area.as(gtk.Widget).getColor(&rgba);
-    draw.setRgba(cr, rgba, 1);
-    cr.setLineWidth(1.8);
-    cr.setLineJoin(.round);
-    draw.roundRect(cr, 1, 4, 20, 14, 2);
-    cr.moveTo(5, 14.5);
-    cr.lineTo(5, 8);
-    cr.lineTo(8, 12);
-    cr.lineTo(11, 8);
-    cr.lineTo(11, 14.5);
-    cr.moveTo(16, 7.5);
-    cr.lineTo(16, 14);
-    cr.moveTo(13.5, 11);
-    cr.lineTo(16, 14);
-    cr.lineTo(18.5, 11);
-    cr.stroke();
 }
 
 fn drawProgram(area: *gtk.DrawingArea, cr: *cairo.Context, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {

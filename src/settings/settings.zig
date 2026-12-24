@@ -161,16 +161,14 @@ pub const Settings = struct {
     split_picker: bool = false,
     window_picker: bool = false,
     /// Visibility in the interactive picker only. Agents and the API can still open any block.
-    /// The table in blocks/catalog.zig names the field for each block.
     picker_terminal: bool = true,
     picker_yazi: bool = true,
     picker_nvim: bool = true,
-    picker_lazygit: bool = true,
+    picker_web: bool = true,
     picker_files: bool = true,
     picker_viewer: bool = true,
-    picker_markdown: bool = true,
+    picker_lazygit: bool = true,
     picker_system: bool = true,
-    picker_web: bool = true,
     /// Panes on remote hosts answer to the keys of the Rex config on this computer, not to
     /// their own host's.
     local_keys: bool = false,
@@ -1437,8 +1435,8 @@ test "block picker keeps the split preference and saves window and block choices
     defer removeTestFolder(root);
     load();
     try std.testing.expect(current.split_picker and !current.window_picker);
-    try std.testing.expect(current.picker_terminal and current.picker_yazi and current.picker_nvim and current.picker_lazygit);
-    try std.testing.expect(current.picker_files and current.picker_viewer and current.picker_markdown and current.picker_system and current.picker_web);
+    try std.testing.expect(current.picker_terminal and current.picker_yazi and current.picker_nvim and current.picker_web);
+    try std.testing.expect(current.picker_files and current.picker_viewer and current.picker_lazygit and current.picker_system);
     current.split_picker = false;
     current.window_picker = true;
     current.picker_terminal = false;

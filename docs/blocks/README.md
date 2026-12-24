@@ -75,7 +75,7 @@ This is opt-in. Use only on a trusted Rex server: clients with block access can 
 
 ### Enable from Renux on Linux
 
-On first launch choose **Enable** when Renux offers native blocks, or choose **Not Now**. You can come back at any time through **New Block… → Browser** or **Markdown**. The plugin is included with Renux. No Rex configuration changes until you confirm. A running, compatible plugin needs no setup.
+On first launch choose **Enable** when Renux offers native blocks, or choose **Not Now**. With Chromium installed, you can return to setup through **New Block… → Browser**. The plugin is included with Renux. No Rex configuration changes until you confirm. A running, compatible plugin needs no setup.
 
 Renux checks the selected local Rex socket, process, account, configuration and existing plugins. It validates the change with Rex, keeps an existing `init.lua` beside it as `init.lua.renux-*.bak`, reloads the server configuration for all clients and checks that both blocks are available. It doesn't restart the server. A failed verification restores the file if it hasn't changed. Check `rex server status` and `rex block types --json` before retrying: the server may still be starting the plugin. Renux won't reload again over it.
 
@@ -100,7 +100,7 @@ The plugin offers a block only if it finds the block's programs on its `PATH`. F
   command = { '/usr/bin/env', 'PATH=/opt/homebrew/bin:/usr/bin:/bin', 'python3', '-B', '/home/you/.local/share/renux/rex_blocks/plugin.py' },
 ```
 
-`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals. The local Linux picker offers setup for Markdown and Browser. Remote hosts never offer Browser creation. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals. The local Linux picker offers setup through Browser. Open Markdown from a Neovim preview or a [Rex command](markdown.md), not the picker. Remote hosts never offer Browser creation. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
 
 The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
 
