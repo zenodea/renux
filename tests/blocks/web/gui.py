@@ -19,10 +19,12 @@ from Xlib.protocol import event
 from Xlib.ext.xtest import fake_input
 
 
+scales = sys.argv[-1:] == ['--scale']
 if sys.argv[1:2] != ['--isolated']:
+    screen = '4400x1440x24' if scales else '1600x1000x24'
     raise SystemExit(sp.call([
         'unshare', '--map-current-user', '--keep-caps', '-n', 'sh', '-ec',
-        'ip link set lo up; exec "$@"', 'sh', 'xvfb-run', '-a', '-s', '-screen 0 1600x1000x24',
+        'ip link set lo up; exec "$@"', 'sh', 'xvfb-run', '-n', '191', '-a', '-s', '-screen 0 ' + screen,
         sys.executable, '-B', __file__, '--isolated', *sys.argv[1:],
     ]))
 if {name for _, name in socket.if_nameindex()} != {'lo'}:
@@ -235,6 +237,10 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wid, = json.loads(rex('window', 'ls', '-s', sid, '--json'))['windows']
         shell = wid['focused_block_id']
         block = rex('block', 'new', '-s', sid, flavor)
+        if scales:
+            from scale import check
+            check(renux, env, x, wait, lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+            raise SystemExit
         app = sp.Popen([renux], env=env)
         win = wait('GTK window', window)
         win.configure(x=0, y=0, width=1100, height=680)
