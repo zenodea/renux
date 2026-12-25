@@ -9,7 +9,7 @@ const json = @import("../../util/json.zig");
 const Browser = @import("block.zig").Browser;
 const Size = @import("viewport.zig").Size;
 const gpa = std.heap.c_allocator;
-const Open = *const fn ([*:0]const u8, [*:0]const u8, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
+const Open = *const fn ([*:0]const u8, [*:0]const u8, bool, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
 const Blocked = *const fn (*gtk.Widget, *const fn (*Page) callconv(.c) void, *Page) callconv(.c) void;
 const Dialog = *const fn (*gtk.Widget, *const fn (*Page, bool) callconv(.c) bool, *Page) callconv(.c) void;
 var module: ?*anyopaque = null;
@@ -51,7 +51,7 @@ pub const Page = struct {
     ready: bool = false,
     received_bytes: i64 = 0,
 
-    pub fn create(id: []const u8) ?*Page {
+    pub fn create(id: []const u8, retry: bool) ?*Page {
         if (!@import("build_options").chromium) return null;
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
@@ -60,7 +60,7 @@ pub const Page = struct {
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;
-        const open: Open = @ptrCast(std.c.dlsym(lib, "renux_chromium_pane_v4") orelse return null);
+        const open: Open = @ptrCast(std.c.dlsym(lib, "renux_chromium_pane_v5") orelse return null);
         const script = std.fmt.bufPrintSentinel(&buf, folder ++ "tabs.py", .{exe[0..n]}, 0) catch return null;
         if (glib.fileTest(script.ptr, .{ .is_regular = true }) == 0) return null;
         var block_buf: [128]u8 = undefined;
@@ -68,7 +68,7 @@ pub const Page = struct {
         const resize = std.c.dlsym(lib, "renux_set_viewport") orelse return null;
         const p = gpa.create(Page) catch return null;
         var child: ?*gio.Subprocess = null;
-        const root = open(script.ptr, block.ptr, &child) orelse {
+        const root = open(script.ptr, block.ptr, retry, &child) orelse {
             gpa.destroy(p);
             return null;
         };

@@ -63,12 +63,11 @@ async def _frames(writer, surface, requests):
         await asyncio.sleep(.15)
 
 
-async def run(block, surface, send, started):
+async def run(block, surface, send, started, *, initial=True):
     path = runtime.endpoint(block, '.kitty.sock')
     if not path:
         raise RuntimeError('Kitty view requires a local browser block')
-    async with asyncio.timeout(3):
-        reader, writer = await asyncio.open_unix_connection(path, limit=16384)
+    writer = None
     jobs = []
     requests = asyncio.Queue(maxsize=1)
 
@@ -87,17 +86,22 @@ async def run(block, surface, send, started):
                         continue
 
     try:
-        if not runtime.same_user(writer):
-            raise RuntimeError('Untrusted browser terminal')
-        writer.write(b'P')
         async with asyncio.timeout(3):
-            line = await reader.readline()
-            if not line:
+            # Older terminals close on an unknown greeting. Retry their frame-only protocol.
+            for hello in ((b'U', b'P') if initial else (b'P',)):
+                reader, writer = await asyncio.open_unix_connection(path, limit=16384)
+                if not runtime.same_user(writer):
+                    raise RuntimeError('Untrusted browser terminal')
+                writer.write(hello)
+                if line := await reader.readline():
+                    break
+                writer.close()
+            else:
                 raise RuntimeError('Kitty view is unavailable or already active')
             initial_url = None
             event = json.loads(line)
             match event:
-                case ['initial', url]:
+                case ['initial', url] if hello == b'U':
                     actions._validate('open', {'url': url})
                     initial_url = url
                     event = json.loads(await reader.readline())
@@ -112,7 +116,8 @@ async def run(block, surface, send, started):
         for job in done:
             job.result()
     finally:
-        writer.transport.abort()
+        if writer:
+            writer.transport.abort()
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)

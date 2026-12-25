@@ -14,7 +14,7 @@ const start_hint = "Press Ctrl+L to enter a web address or search the web.";
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     if (!tv.server.supportsBrowser()) return;
     const info = tv.server.blockInfo(tv.block_id) orelse return;
-    const session = if (info.web_view) |w| Page.fromWidget(w) else Page.create(tv.block_id) orelse {
+    const session = if (info.web_view) |w| Page.fromWidget(w) else Page.create(tv.block_id, false) orelse {
         tv.server.notifyMessage("Could not load the Chromium pane. Check the Renux installation and Python 3.");
         return;
     };
@@ -517,7 +517,7 @@ pub const Browser = struct {
     fn retry(b: *Browser) void {
         const info = b.term.server.blockInfo(b.term.block_id) orelse return;
         if (info.web_view != b.page.root) return;
-        const fresh = Page.create(b.term.block_id) orelse return b.term.server.notifyMessage("Could not restart Chromium");
+        const fresh = Page.create(b.term.block_id, true) orelse return b.term.server.notifyMessage("Could not restart Chromium");
         const old = b.page;
         fresh.setViewport(old.viewport);
         _ = fresh.root.as(gobject.Object).refSink();

@@ -475,7 +475,7 @@ static void close_pane(gpointer data) {
     g_free(p);
 }
 
-GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubprocess **child) {
+GtkWidget *renux_chromium_pane_v5(const char *script, const char *block, bool retry, GSubprocess **child) {
     struct pane *p = g_new0(struct pane, 1);
     p->pic = g_object_ref_sink(gtk_picture_new());
     p->display = wl_display_create();
@@ -522,7 +522,8 @@ GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubpro
     g_subprocess_launcher_set_cwd(launcher, p->dir);
     p->bridge = surface_open(launcher, p->pic, &p->target);
     if (p->bridge)
-        p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, block, NULL);
+        p->child = g_subprocess_launcher_spawn(launcher, NULL, "python3", "-IB", script, socket, block,
+                                              retry ? "--retry" : NULL, NULL);
     g_object_unref(launcher);
     g_free(socket);
     if (!p->child)

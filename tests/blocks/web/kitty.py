@@ -1,6 +1,7 @@
 """Run with python3 -B tests/blocks/web/kitty.py. No browser or Rex server needed."""
 import asyncio
 import base64
+import json
 import os
 from pathlib import Path
 import struct
@@ -31,7 +32,7 @@ async def permissions():
     toolbar.writer.is_closing.return_value = False
     live = asyncio.Event()
 
-    async def stream(block, surface, send, started):
+    async def stream(block, surface, send, started, *, initial):
         await started(URL)
         await send(dict(op='reload'))
         live.set()
@@ -71,27 +72,52 @@ async def permissions():
         assert run.await_count == 2
         assert sum(c.args[0]['op'] == 'navigate' for c in toolbar.send.await_args_list) == 1
 
-        # The PTY can appear after the user has already entered an address.
-        toolbar = Toolbar(AsyncMock(), Path('.'), 'fixture', surface)
-        toolbar.actions.available = True
-        toolbar.active = 8
-        toolbar.send = AsyncMock()
-        toolbar.writer = Mock()
-        toolbar.connected.set()
-        commands = asyncio.StreamReader()
-        commands.feed_data(b'{"op":"navigate","url":"https://example.org/other"}\n')
-        commands.feed_eof()
-        await toolbar.commands(commands)
-        live.clear()
-        toolbar.start_sharing()
-        await asyncio.wait_for(live.wait(), 1)
-        await toolbar.stop_sharing()
-        assert [c.args[0]['url'] for c in toolbar.send.await_args_list if c.args[0]['op'] == 'navigate'] == [
-            'https://example.org/other']
+        # The PTY can appear after the user has navigated or restarted a crashed browser.
+        for retry in (False, True):
+            toolbar = Toolbar(AsyncMock(), Path('.'), 'fixture', surface, retry=retry)
+            toolbar.actions.available = True
+            toolbar.active = 8
+            toolbar.send = AsyncMock()
+            toolbar.writer = Mock()
+            toolbar.connected.set()
+            if not retry:
+                commands = asyncio.StreamReader()
+                commands.feed_data(b'{"op":"navigate","url":"https://example.org/other"}\n')
+                commands.feed_eof()
+                await toolbar.commands(commands)
+                toolbar.send.assert_awaited_once_with(dict(op='navigate', url='https://example.org/other'))
+                toolbar.send.reset_mock()
+            live.clear()
+            toolbar.start_sharing()
+            await asyncio.wait_for(live.wait(), 1)
+            await toolbar.stop_sharing()
+            assert not run.await_args.kwargs['initial']
+            assert not any(c.args[0]['op'] == 'navigate' for c in toolbar.send.await_args_list)
 
 
-async def exercise():
-    await permissions()
+async def legacy_terminal():
+    bid = 'block:' + str(uuid.uuid4())
+    greetings = []
+
+    async def accept(reader, writer):
+        try:
+            greetings.append(await reader.readexactly(1))
+            if greetings[-1] == b'P':
+                writer.write(b'["frame",640,480]\n')
+                await reader.readexactly(12)
+        finally:
+            writer.close()
+
+    surface = AsyncMock()
+    surface.capture.return_value = b'\x89PNG\r\n\x1a\n'
+    started = AsyncMock()
+    async with await asyncio.start_unix_server(accept, runtime.endpoint(bid, '.kitty.sock')):
+        await asyncio.wait_for(mirror.run(bid, surface, AsyncMock(), started), 3)
+    assert greetings == [b'U', b'P']
+    started.assert_awaited_once_with(None)
+
+
+async def exercise(legacy):
     bid = 'block:' + str(uuid.uuid4())
     msg = dict(block_id=bid, session_id='test', creator='dev.renux.web', flavor='browser')
     assert plugin.properties(plugin.browser)['url']['maxLength'] == 4096
@@ -140,9 +166,17 @@ async def exercise():
             's.connect(sys.argv[1]); s.sendall(b"P"); assert not s.recv(1)', path)
         assert await probe.wait() == 0
         assert terminal._ENTER not in block.pending
+        if legacy:
+            # An old owner gets a frame immediately. Later owners must not get its URL.
+            reader, writer = await asyncio.open_unix_connection(path)
+            writer.write(b'P')
+            assert json.loads(await asyncio.wait_for(reader.readline(), 2))[0] == 'frame'
+            writer.close()
+            await until(lambda: block.pending.endswith(terminal._LEAVE))
+            block.pending.clear()
         task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: b'a=p,i=1' in block.pending)
-        started.assert_awaited_once_with(URL)
+        started.assert_awaited_once_with(None if legacy else URL)
         assert pane.mode == 'private'
         for mode in ('private', 'observe'):
             pane.access(mode)
@@ -192,4 +226,7 @@ async def exercise():
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='k') as folder, patch.dict(os.environ, XDG_RUNTIME_DIR=folder):
-        asyncio.run(exercise())
+        asyncio.run(permissions())
+        asyncio.run(legacy_terminal())
+        asyncio.run(exercise(legacy=False))
+        asyncio.run(exercise(legacy=True))

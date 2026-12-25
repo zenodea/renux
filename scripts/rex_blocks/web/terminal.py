@@ -220,12 +220,13 @@ async def serve(initial_url=None):
                 return
             current = asyncio.current_task()
             async with asyncio.timeout(2):
-                if await reader.readexactly(1) != b'P' or not await _owner(block, writer):
+                hello = await reader.readexactly(1)
+                if hello not in (b'P', b'U') or not await _owner(block, writer):
                     return
-            if initial_url:
-                # Only the first authenticated owner gets it, even if the stream drops.
+            # Legacy owners expect a frame first. Never save their URL for a later owner.
+            if initial_url and hello == b'U':
                 writer.write(actions._line(['initial', initial_url]))
-                initial_url = None
+            initial_url = None
             await _session(reader, writer)
         except (OSError, ValueError, asyncio.IncompleteReadError, termios.error):
             pass

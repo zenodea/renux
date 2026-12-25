@@ -70,13 +70,13 @@ def register(home):
 
 
 class Toolbar:
-    def __init__(self, emit, home, block, surface):
+    def __init__(self, emit, home, block, surface, *, retry=False):
         self.emit = emit
         self.block = block
         self.surface = surface
         self.mirroring = None
         self.session = 0
-        self.starting = True
+        self.starting = not retry
         self.inspecting = False
         self.dialog = False
         self.inspector_change = asyncio.Event()
@@ -149,7 +149,7 @@ class Toolbar:
         while not self.inspecting and not self.dialog:
             self.session += 1
             try:
-                await mirror.run(self.block, self.surface, navigate, started)
+                await mirror.run(self.block, self.surface, navigate, started, initial=self.starting)
             except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
                 pass
             finally:
@@ -292,7 +292,7 @@ class Toolbar:
                 await self.send(command)
 
 
-async def run(home, chrome, display, block, reader, emit, stop):
+async def run(home, chrome, display, block, reader, emit, stop, *, retry):
     extension = register(home)
     env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(home), XDG_RUNTIME_DIR=str(home),
                WAYLAND_DISPLAY=str(display), XDG_SESSION_TYPE='wayland', LANG='C.UTF-8')
@@ -307,7 +307,7 @@ async def run(home, chrome, display, block, reader, emit, stop):
         'profile': {'password_manager_enabled': False},
     }))
     with socket.socket(fileno=int(os.environ['RENUX_SURFACE_FD'])) as channel, socket.socket(socket.AF_UNIX) as server:
-        toolbar = Toolbar(emit, home, block, Surface(channel))
+        toolbar = Toolbar(emit, home, block, Surface(channel), retry=retry)
         server.bind(str(home / 'toolbar.sock'))
         server.listen(1)
         server.setblocking(False)
@@ -355,8 +355,8 @@ async def run(home, chrome, display, block, reader, emit, stop):
 
 
 async def main():
-    if len(sys.argv) != 3:
-        sys.exit('usage: tabs.py /path/to/wayland-socket block-id')
+    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ['--retry']):
+        sys.exit('usage: tabs.py /path/to/wayland-socket block-id [--retry]')
     display = Path(sys.argv[1])
     chrome = shutil.which('chromium') or shutil.which('chromium-browser')
     if not chrome or not display.is_absolute() or not display.is_socket():
@@ -382,7 +382,7 @@ async def main():
         sweep(Path(tempfile.gettempdir()))
         with tempfile.TemporaryDirectory(prefix='renux-tabs-') as home:
             claim(Path(home))
-            await run(Path(home), chrome, display, sys.argv[2], reader, emit, stop)
+            await run(Path(home), chrome, display, sys.argv[2], reader, emit, stop, retry=len(sys.argv) == 4)
         await emit(dict(event='closed'))
     except Stopped as error:
         await emit(dict(event='error', message=str(error)))
