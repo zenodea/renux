@@ -74,6 +74,9 @@ def missing(app):
 
 def properties(module):
     props = {'cwd': {'type': 'string', 'description': 'Absolute project directory.'}}
+    if module is browser:
+        props['url'] = dict(actions.METHODS['open']['input_schema']['properties']['url'],
+                            description='Initial HTTP(S) address. Agent access stays Private.')
     if module is document:
         props['path'] = {'type': 'string', 'description': 'Markdown file under cwd, default README.md.'}
         props['markdown'] = {'type': 'string', 'description': 'Inline Markdown instead of a file.'}
@@ -168,6 +171,10 @@ class Block:
         module = self.kind.module
         if not isinstance(options, dict) or options.keys() - properties(module).keys():
             raise ValueError('Invalid block options')
+        self.initial_url = None
+        if module is browser and 'url' in options:
+            actions._validate('open', {'url': options['url']})
+            self.initial_url = options['url']
         self.cwd = options.get('cwd', os.path.expanduser('~'))
         if not isinstance(self.cwd, str) or not os.path.isabs(self.cwd) or not os.path.isdir(self.cwd):
             raise ValueError('Expected an absolute directory on the Rex host')
@@ -201,6 +208,7 @@ class Block:
         for name in ('REX_PLUGIN_PIPES', 'NVIM', 'NVIM_LISTEN_ADDRESS'):
             env.pop(name, None)
         env.update(self.app.env)
+        inherited = ()
         self.master, slave = os.openpty()
         try:
             resize(slave)
@@ -210,17 +218,26 @@ class Block:
                 attrs[3] = termios.ICANON  # Private, without echo, even before exec.
                 termios.tcsetattr(slave, termios.TCSANOW, attrs)
             os.set_blocking(self.master, False)
+            if self.initial_url:
+                # One pipe buffer at most. Keep the URL out of argv, the environment and the PTY.
+                read, write = os.pipe()
+                inherited = (read,)
+                with os.fdopen(write, 'wb') as pipe:
+                    pipe.write(self.initial_url.encode())
             # Acquire the controlling terminal after setsid and before exec.
             launch = 'import os,fcntl,termios,sys; fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execvp(sys.argv[1],sys.argv[1:])'
-            self.proc = subprocess.Popen([sys.executable, '-I', '-c', launch, *self.app.argv],
+            self.proc = subprocess.Popen([sys.executable, '-I', '-c', launch, *self.app.argv, *map(str, inherited)],
                                          cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
-                                         start_new_session=True)
+                                         pass_fds=inherited, start_new_session=True)
+            self.initial_url = None
             self.output = asyncio.create_task(self.pump())
         except Exception:
             os.close(self.master)
             raise
         finally:
             os.close(slave)
+            for fd in inherited:
+                os.close(fd)
 
     async def stop_following(self):
         if self.following:

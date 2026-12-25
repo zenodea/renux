@@ -76,6 +76,7 @@ class Toolbar:
         self.surface = surface
         self.mirroring = None
         self.session = 0
+        self.starting = True
         self.inspecting = False
         self.dialog = False
         self.inspector_change = asyncio.Event()
@@ -135,7 +136,10 @@ class Toolbar:
 
     async def share(self):
         # The PTY may start later than Chromium or reconnect after a slow transfer.
-        async def started():
+        async def started(initial_url):
+            launch, self.starting = self.starting, False
+            if launch and initial_url and self.actions.mode == 'private':
+                await self.send(dict(op='navigate', url=initial_url, tabId=self.active))
             await self.send(dict(op='sharing', stream=self.session))
 
         async def navigate(command):
@@ -192,6 +196,7 @@ class Toolbar:
                 pass  # The tabs outlive the extension's worker, which connects again.
             finally:
                 self.writer.close()
+            self.starting = False
             self.reconnecting = True
             self.connected.clear()
             self.active = None
@@ -228,6 +233,7 @@ class Toolbar:
             await self.downloads.report(msg)
             return
         if msg['event'] == 'inspector':
+            self.starting = False
             self.inspecting = msg['active']
             self.inspector_change.set()
             await self.access('private')
@@ -236,6 +242,8 @@ class Toolbar:
             else:
                 self.start_sharing()
         if msg['event'] == 'state':
+            if not msg.get('blank') or self.active not in (None, msg['active']):
+                self.starting = False
             if self.active != msg['active']:
                 self.active = msg['active']
                 await self.actions.ready.wait()
@@ -249,6 +257,8 @@ class Toolbar:
         while line := await reader.readline():
             command = json.loads(line)
             op = command['op']
+            # A late terminal handshake must not override a local choice or permission change.
+            self.starting = False
             if op == 'dialog':
                 self.dialog = command['active']
                 await self.access('private')

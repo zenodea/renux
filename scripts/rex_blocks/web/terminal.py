@@ -206,7 +206,7 @@ async def _owner(block, writer):
         owner.close()
 
 
-async def serve():
+async def serve(initial_url=None):
     block = os.getenv('REX_BLOCK')
     path = runtime.endpoint(block, '.kitty.sock')
     if not path:
@@ -214,7 +214,7 @@ async def serve():
     current = None
 
     async def accept(reader, writer):
-        nonlocal current
+        nonlocal current, initial_url
         try:
             if current or not runtime.same_user(writer):
                 return
@@ -222,6 +222,10 @@ async def serve():
             async with asyncio.timeout(2):
                 if await reader.readexactly(1) != b'P' or not await _owner(block, writer):
                     return
+            if initial_url:
+                # Only the first authenticated owner gets it, even if the stream drops.
+                writer.write(actions._line(['initial', initial_url]))
+                initial_url = None
             await _session(reader, writer)
         except (OSError, ValueError, asyncio.IncompleteReadError, termios.error):
             pass

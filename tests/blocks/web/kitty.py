@@ -18,10 +18,13 @@ from tabs import Toolbar
 from web import actions, runtime, terminal
 
 
+URL = 'https://example.org/é?q=first&next=last#fragment'
+
+
 async def permissions():
     surface = Mock(inspector=AsyncMock(side_effect=TimeoutError), kitty_navigate=AsyncMock(), dialog_done=AsyncMock())
     toolbar = Toolbar(AsyncMock(), Path('.'), 'fixture', surface)
-    toolbar.active = 7
+    toolbar.actions.ready.set()
     toolbar.send = AsyncMock()
     toolbar.actions.available = True
     toolbar.writer = Mock()
@@ -29,15 +32,16 @@ async def permissions():
     live = asyncio.Event()
 
     async def stream(block, surface, send, started):
-        await started()
+        await started(URL)
         await send(dict(op='reload'))
         live.set()
         await asyncio.Future()
 
     with patch.object(mirror, 'run', side_effect=stream) as run:
-        toolbar.start_sharing()
+        await toolbar.handle(dict(event='state', active=7, blank=True))
         toolbar.start_sharing()
         await asyncio.wait_for(live.wait(), 1)
+        toolbar.send.assert_any_await(dict(op='navigate', url=URL, tabId=7))
         toolbar.send.assert_awaited_with(dict(op='reload', stream=1, tabId=7))
         assert toolbar.actions.mode == 'private'
         await toolbar.access('control')
@@ -65,12 +69,41 @@ async def permissions():
         toolbar.start_sharing()
         assert toolbar.actions.mode == 'private' and toolbar.mirroring is None
         assert run.await_count == 2
+        assert sum(c.args[0]['op'] == 'navigate' for c in toolbar.send.await_args_list) == 1
+
+        # The PTY can appear after the user has already entered an address.
+        toolbar = Toolbar(AsyncMock(), Path('.'), 'fixture', surface)
+        toolbar.actions.available = True
+        toolbar.active = 8
+        toolbar.send = AsyncMock()
+        toolbar.writer = Mock()
+        toolbar.connected.set()
+        commands = asyncio.StreamReader()
+        commands.feed_data(b'{"op":"navigate","url":"https://example.org/other"}\n')
+        commands.feed_eof()
+        await toolbar.commands(commands)
+        live.clear()
+        toolbar.start_sharing()
+        await asyncio.wait_for(live.wait(), 1)
+        await toolbar.stop_sharing()
+        assert [c.args[0]['url'] for c in toolbar.send.await_args_list if c.args[0]['op'] == 'navigate'] == [
+            'https://example.org/other']
 
 
 async def exercise():
     await permissions()
     bid = 'block:' + str(uuid.uuid4())
-    block = plugin.Block(dict(block_id=bid, session_id='test', creator='dev.renux.web', flavor='browser'))
+    msg = dict(block_id=bid, session_id='test', creator='dev.renux.web', flavor='browser')
+    assert plugin.properties(plugin.browser)['url']['maxLength'] == 4096
+    for url in (None, 123, '', 'file:///tmp', 'javascript:alert(1)', 'https://private@host/',
+                'example.org', 'http://host:99999/', 'http://a/\n', 'https://host/' + 'é' * 2048):
+        try:
+            plugin.Block(dict(msg, options={'url': url}))
+        except ValueError as exc:
+            assert 'private' not in str(exc)
+        else:
+            raise AssertionError('Invalid initial URL accepted')
+    block = plugin.Block(dict(msg, options={'url': URL}))
     pane = actions.Actions(AsyncMock())
     owner = asyncio.create_task(pane.serve(bid))
     await pane.ready.wait()
@@ -98,6 +131,9 @@ async def exercise():
         await until(lambda: path.is_socket() and block.pending)
         assert bytes(block.pending) == b'Waiting for the local Renux browser.\r\n'
         assert not termios.tcgetattr(block.master)[3] & termios.ECHO
+        assert block.initial_url is None
+        for field in ('cmdline', 'environ'):
+            assert URL.encode() not in Path('/proc', str(block.proc.pid), field).read_bytes()
         # A second process with the correct UID but no ownership cannot activate the PTY.
         probe = await asyncio.create_subprocess_exec(sys.executable, '-IB', '-c',
             'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(2); '
@@ -106,7 +142,18 @@ async def exercise():
         assert terminal._ENTER not in block.pending
         task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: b'a=p,i=1' in block.pending)
-        started.assert_awaited_once()
+        started.assert_awaited_once_with(URL)
+        assert pane.mode == 'private'
+        for mode in ('private', 'observe'):
+            pane.access(mode)
+            try:
+                await block.call(dict(method='open', args={'url': URL}), {})
+            except RuntimeError as exc:
+                assert ('Private' if mode == 'private' else 'Control') in str(exc)
+            else:
+                raise AssertionError('Opened without Control')
+        pane.forward.assert_not_awaited()
+        pane.access('private')
         assert base64.b64encode(png)[:4096] in block.pending
         assert b'c=80,r=23' in block.pending
         try:
@@ -132,6 +179,7 @@ async def exercise():
         assert send.await_count == surface.key.await_count == surface.point.await_count == 2
         task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: started.await_count == 2)
+        started.assert_awaited_with(None)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await until(lambda: block.pending.count(terminal._LEAVE) == 2)

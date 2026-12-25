@@ -334,7 +334,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
             import first_run
             app = first_run.launch(sys.modules[__name__])
         else:
-            block = rex('block', 'new', '-s', sid, flavor)
+            options = {} if scales or soaking else {'url': f'http://127.0.0.1:{httpd.server_port}/one'}
+            block = rex('block', 'new', '-s', sid, flavor, json.dumps(options))
         if scales:
             from scale import check
             check(renux, env, x, wait, lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
@@ -354,13 +355,18 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         if soaking:
             soak.run(sys.modules[__name__], int(sys.argv[4]))
             raise SystemExit(0)
-        navigate('one')
+        if setup:
+            navigate('one')
         wait('first tab', lambda: color('275bab'))
         wait('automatic Kitty stream under native UI', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
 
         if setup:
             print('Browser: missing Chromium, first-use setup, existing session and live page passed')
             raise SystemExit(0)
+        assert requests.count('/one') == 1
+        action('page', denied=True)
+        action('open', denied=True, url=f'http://127.0.0.1:{httpd.server_port}/unrequested')
+        assert '/unrequested' not in requests
         scratch = home / 'Downloads'
         saved = root / 'My "downloads"'
         dirs = Path('.config/user-dirs.dirs')

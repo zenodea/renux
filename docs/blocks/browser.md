@@ -2,6 +2,14 @@
 
 Choose **Browser** in a local Renux window or split. Renux provides the address bar, navigation buttons and Agent panel. Chromium tabs are keyboard-only. Chromium renders the pages. Enter a web address, or words to search with DuckDuckGo. Start with `?` to always search. Local and private-network addresses open over http. **File Browser** is a separate block.
 
+To open a new Browser at a specific address from Rex:
+
+```sh
+rex block new -b "$REX_BLOCK" dev.renux.web.browser '{"url":"https://example.org/"}'
+```
+
+The optional `url` is an HTTP(S) address, not a search query. The first local Renux browser opens it once. This does not grant Agent access: reading the page still needs Observe, and navigating an existing tab through `open` still needs Control. Don't put secrets in command-line arguments.
+
 | Action | Shortcut |
 | --- | --- |
 | Focus the address bar | Ctrl+L, Ctrl+K or Alt+D |

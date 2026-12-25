@@ -198,6 +198,9 @@ class Actions:
                     action.cancel()
                     closed.cancel()
                     await asyncio.gather(action, closed, return_exceptions=True)
+        except asyncio.IncompleteReadError:
+            # The terminal only checks this socket's owner PID, then closes it.
+            return
         except TimeoutError:
             writer.write(_line({'error': 'timeout'}))
         except Exception:

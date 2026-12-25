@@ -68,7 +68,7 @@ async def run(block, surface, send, started):
     if not path:
         raise RuntimeError('Kitty view requires a local browser block')
     async with asyncio.timeout(3):
-        reader, writer = await asyncio.open_unix_connection(path, limit=8192)
+        reader, writer = await asyncio.open_unix_connection(path, limit=16384)
     jobs = []
     requests = asyncio.Queue(maxsize=1)
 
@@ -94,12 +94,19 @@ async def run(block, surface, send, started):
             line = await reader.readline()
             if not line:
                 raise RuntimeError('Kitty view is unavailable or already active')
-            match json.loads(line):
+            initial_url = None
+            event = json.loads(line)
+            match event:
+                case ['initial', url]:
+                    actions._validate('open', {'url': url})
+                    initial_url = url
+                    event = json.loads(await reader.readline())
+            match event:
                 case ['frame', w, h] if _dimensions(w, h):
                     requests.put_nowait((w, h))
                 case _:
                     raise ValueError('Invalid terminal handshake')
-            await started()
+            await started(initial_url)
         jobs = [asyncio.create_task(receive()), asyncio.create_task(_frames(writer, surface, requests))]
         done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
         for job in done:

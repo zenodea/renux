@@ -73,12 +73,18 @@ end})
             sid = rex('new', 'test')
             flavor = 'dev.renux.nvim.editor'
             wait(lambda: flavor in rex('block', 'types'))
-            browser = rex('block', 'new', '-s', sid, 'dev.renux.web.browser')
+            web = 'dev.renux.web.browser'
+            bad = sp.run(['rex', '--autostart=false', '-S', url, 'block', 'new', '-s', sid, web,
+                          '{"url":"https://not-for-rex@example.invalid"}'], env=env, cwd=tmp, capture_output=True, timeout=5)
+            assert bad.returncode != 0 and b'not-for-rex' not in bad.stderr
+            browser = rex('block', 'new', '-s', sid, web, '{"url":"https://example.invalid/?not-for-rex"}')
             status = 'Waiting for the local Renux browser.'
             rex('send', '--submit', '-b', browser, 'https://example.invalid/private')
             wait(lambda: rex('capture', '-b', browser) == status)
-            info = json.loads(rex('block', 'inspect', browser, '--json'))
-            assert info['block']['flavor'] == 'dev.renux.web.browser'
+            inspection = rex('block', 'inspect', browser, '--json')
+            assert 'not-for-rex' not in inspection
+            info = json.loads(inspection)
+            assert info['block']['flavor'] == web
             assert info['block']['ui'] == ['terminal']
             # Rex always exposes its own terminal methods, including resize and write.
             methods = info['api']['methods'].keys()
