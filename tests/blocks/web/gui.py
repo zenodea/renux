@@ -197,7 +197,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-v7/tabs.py') for arg in args):
+            if any(arg.endswith(b'/browser-v8/tabs.py') for arg in args):
                 return pid
         except FileNotFoundError:
             continue
@@ -271,8 +271,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         json.dumps(arg) for arg in (sys.executable, '-B', str(plugin))) + '} }\n'
         'rex.bind("ctrl+b>z", "pane.zoom")\n'
         'rex.bind("ctrl+k", "pane.zoom")\n'
-        'rex.bind("ctrl+b>p", "pane.close")\n'
-        'rex.bind("ctrl+b>w", "session.close_window")\n')
+        'rex.bind("ctrl+b>p", "pane.close")\n')
     Path('.config/renux').mkdir(parents=True)
     Path('.config/renux/settings.ini').write_text('[renux]\nwelcomed=true\n')
     Path('.config/mimeapps.list').write_text('[Default Applications]\nx-scheme-handler/http=fixture.desktop;\n')
@@ -432,10 +431,6 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
             wait('Kitty uses US keys', lambda: '/kitty-us' in requests)
             key('x')
             wait('local layout restored', lambda: '/russian-again' in requests)
-            key('Control_L', 'w')
-            wait('physical Ctrl+W close warning', lambda: not color('8045bc'))
-            key('Escape')
-            wait('non-Latin close cancelled', lambda: color('8045bc'))
             sp.run(['setxkbmap', 'us'], check=True)
             key('Control_L', 'a')
             key('x')
@@ -453,12 +448,6 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('Control_L', 'a')
         key('Control_L', 'v')
         wait('plain-text desktop clipboard', lambda: color('8045bc'))
-        # Closing an edited Chromium tab still asks, unlike closing its Rex pane.
-        for shortcut in ('w', 'F4'):
-            key('Control_L', shortcut)
-            wait(f'Ctrl+{shortcut} close warning', lambda: not color('8045bc'))
-            key('Escape')
-            wait('cancel tab close', lambda: color('8045bc'))
         # Return from the page to Agent without sending a Tab to the document.
         key('Shift_L', 'F6')
         key('space')
@@ -480,13 +469,6 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('new tab', lambda: not color('8045bc'))
         navigate('two')
         wait('second tab', lambda: color('e93d17'))
-        # The unsaved tab is in the background. Closing the application still asks.
-        win.send_event(event.ClientMessage(window=win, client_type=x.intern_atom('WM_PROTOCOLS'),
-                                           data=(32, [x.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0])))
-        x.sync()
-        wait('quit warning', lambda: not color('e93d17'))
-        key('Escape')
-        wait('cancel quit', lambda: color('e93d17'))
         action('page', denied=True)
         if path := os.environ.get('RENUX_TEST_SCREENSHOT'):
             sp.run(['import', '-window', str(win.id), path + '-tabs.png'], timeout=4, check=True)
@@ -494,8 +476,24 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('original tab with its edit', lambda: color('8045bc'))
         key('Control_L', 'Tab')
         wait('next Chromium tab', lambda: color('e93d17'))
-        key('Control_L', 'w')
-        wait('close just the second tab', lambda: color('8045bc'))
+        shortcuts = [('w', 'us'), ('F4', 'us')]
+        if os.environ.get('RENUX_TEST_X11_KEYMAP'):
+            shortcuts.append(('w', 'ru'))
+        for index, (shortcut, layout) in enumerate(shortcuts):
+            if index:
+                key('Control_L', 't')
+                wait('new temporary tab', lambda: not color('8045bc'))
+                navigate('two')
+                wait('temporary tab', lambda: color('e93d17'))
+            click(px=765, py=117)
+            key('x')
+            wait('edited second tab', lambda: color('278b31'))
+            if layout == 'ru':
+                sp.run(['setxkbmap', 'ru'], check=True)
+            key('Control_L', shortcut)
+            wait(f'Ctrl+{shortcut} ({layout}) closes edited tab', lambda: color('8045bc'))
+            if layout == 'ru':
+                sp.run(['setxkbmap', 'us'], check=True)
         key('Control_L', 'b')
         key('z')
         wait('Rex chord still zooms the pane', lambda: color('8045bc', 450))
@@ -526,12 +524,6 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
                 wait('live second client repaint', lambda: color('275bab'))
                 rex('block', 'send', '-b', block, 'g')
                 wait('second client restore', lambda: color('178167'))
-                # Closing the entire workspace tab still asks on a Kitty client.
-                key('Control_L', 'b')
-                key('w')
-                wait('workspace tab close warning', lambda: not color('178167'))
-                key('Escape')
-                wait('workspace tab close cancelled', lambda: color('178167'))
                 assert helper() == pid and requests.count('/visual') == 1
             finally:
                 viewer.terminate()
@@ -662,11 +654,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('stream after picker', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
         action('page', denied=True)
         key('Control_L', 'Shift_L', 'w')
-        wait('file selection counts as an edit', lambda: not color('275bab'))
-        time.sleep(.3)
-        key('Tab')  # Move from the safe default to Close Anyway.
-        key('space')
-        wait('normal close and profile cleanup', lambda: not helper() and not home.exists())
+        wait('session closes after file selection without a prompt', lambda: not helper() and not home.exists())
         time.sleep(.3)
         key('Control_L', 'r')
         next_pid, second = profile()
@@ -697,7 +685,23 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         key('p')
         wait('pane closes without a prompt and removes its profile', lambda: not helper() and not fourth.exists())
         assert app.poll() is None
-        print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout and cleanup passed')
+        block = rex('block', 'new', '-s', sid, flavor)
+        _, last = profile()
+        time.sleep(1)
+        navigate('one')
+        wait('page before quit', lambda: color('275bab'))
+        click(px=765, py=117)
+        key('x')
+        wait('edit before quit', lambda: color('278b31'))
+        key('Control_L', 't')
+        wait('edited tab in background', lambda: not color('278b31'))
+        win.send_event(event.ClientMessage(window=win, client_type=x.intern_atom('WM_PROTOCOLS'),
+                                           data=(32, [x.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0])))
+        x.sync()
+        wait('quit with background edit and clean profile', lambda: app.poll() is not None and not last.exists())
+        assert app.returncode == 0
+        assert block in {b['block_id'] for b in json.loads(rex('block', 'ls', '-s', sid, '--json'))['blocks']}
+        print('Browser: tabs, handoff, clipboard, Agent visual/diagnostics, F12, Kitty, layout, immediate closes and cleanup passed')
     finally:
         httpd.shutdown()
         for proc in (app, server, launcher, daemon):

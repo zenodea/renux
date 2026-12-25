@@ -33,7 +33,7 @@ This is **not** a universal Linux binary. Use a compatible Arch system with nati
 Chromium, Python 3.11+, the [runtime libraries](PKGBUILD) other than wlroots, and the
 system dependencies of the bundled libraries (including libinput, seatd, libdisplay-info,
 Mesa, Vulkan loader and XCB utilities). Check `ldd` on `bin/renux` and
-`lib/renux/browser-v7/pane.so` for missing libraries on the destination.
+`lib/renux/browser-v8/pane.so` for missing libraries on the destination.
 
 Extract into an unused location and keep the tree together:
 

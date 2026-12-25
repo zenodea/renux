@@ -151,7 +151,7 @@ const Setup = struct {
         const widget = job.root() orelse return job.free();
         const dialog = adw.AlertDialog.new(title.ptr, body.ptr);
         dialog.setBodyUseMarkup(0);
-        dialog.as(gtk.Widget).addCssClass("close-session-confirmation");
+        dialog.as(gtk.Widget).addCssClass("native-block-setup");
         const consent = std.mem.eql(u8, id, "enable");
         dialog.addResponse("cancel", if (consent) "Not Now" else if (action.len == 0) "Close" else "Cancel");
         if (job.choice) |c| if (!c.kind.info().plugin_only and action.len > 0) dialog.addResponse("terminal", "Open Anyway");

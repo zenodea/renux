@@ -329,7 +329,9 @@ tab's notifications, activity sounds and launcher badge for this run, without hi
 activity. **Remove host…** asks first and leaves the host's sessions running. See
 [the action audit](docs/action-coverage.md) for coverage and platform differences.
 
-**Close Session…** asks for confirmation before ending every program in the current session.
+Closing panes, tabs and sessions takes effect immediately for all attached clients.
+**Close Session** ends every program in that session. Save your work before closing.
+Quitting Renux disconnects this client without ending Rex sessions, but discards its temporary Browser profiles.
 
 ### Copy mode
 

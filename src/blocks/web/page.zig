@@ -39,9 +39,6 @@ pub const Page = struct {
     available: bool = true,
     elsewhere: bool = true,
     blank: bool = true,
-    edited: bool = false,
-    any_edits: bool = false,
-    confirming_tab: ?i64 = null,
     access: Access = .private,
     view: View = .native,
     inspector_pending: bool = false,
@@ -56,7 +53,7 @@ pub const Page = struct {
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
         var buf: [4200]u8 = undefined;
-        const folder = "{s}/../lib/renux/browser-v7/";
+        const folder = "{s}/../lib/renux/browser-v8/";
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;
@@ -82,9 +79,6 @@ pub const Page = struct {
     }
     pub fn fromWidget(w: *gtk.Widget) *Page {
         return @ptrCast(@alignCast(w.as(gobject.Object).getData("renux-page").?));
-    }
-    pub fn unfinished(p: *const Page) bool {
-        return !p.stopped and (p.any_edits or p.download.len != 0);
     }
     pub fn adjacent(p: *const Page, reverse: bool) ?i64 {
         const tabs = p.tabs.items;
@@ -114,7 +108,7 @@ pub const Page = struct {
         p.cancel.cancel();
         p.release();
     }
-    pub fn release(p: *Page) void {
+    fn release(p: *Page) void {
         p.refs -= 1;
         if (p.refs != 0) return;
         p.input.as(gobject.Object).unref();
@@ -235,8 +229,6 @@ pub const Page = struct {
             replace(&p.url, json.str(msg, "url") orelse "");
             replace(&p.title, json.str(msg, "title") orelse "");
             p.blank = json.boolean(msg, "blank") orelse false;
-            p.edited = json.boolean(msg, "edited") orelse false;
-            p.any_edits = json.boolean(msg, "anyEdits") orelse false;
             p.loading = json.boolean(msg, "loading") orelse false;
             p.back = json.boolean(msg, "back") orelse false;
             p.forward = json.boolean(msg, "forward") orelse false;

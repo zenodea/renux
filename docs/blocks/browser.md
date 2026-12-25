@@ -35,9 +35,7 @@ Desktop handoff opens the complete HTTP(S) address, including its query and frag
 
 Tabs in a pane share one temporary Chromium profile. Changing the layout or switching Rex windows keeps the session alive. A separate pane or local client starts a different session. Renux doesn't open, copy or modify your desktop Chromium profile. It starts Chromium with its normal sandbox and without remote debugging.
 
-**Closing a Browser pane ends its session for all clients without asking.** Save your work and any downloads first. Renux still asks before closing a whole workspace tab containing a Browser, closing an edited Chromium tab, or quitting with edits or pending downloads.
-
-The extension reports that input happened, never the field values. It cannot tell if a site already saved your changes. Crashes, navigation and pages that block the extension can bypass the edit warning.
+**Renux closes without asking.** Save changes and downloads before closing a Chromium tab, pane, workspace tab or Rex session, or quitting Renux. Closing a pane ends that block for all clients. Quitting Renux discards this client's temporary profiles but leaves the Rex sessions running.
 
 After a crash, `Ctrl+R` starts a fresh session. When available, the last web address is selected for you. Press Enter to visit it again. Renux doesn't replay requests, recover form contents or restore sign-ins. Files left in the temporary home disappear with it. If cleanup is cut short, the next browser pane removes what was left behind. This is not private browsing or protection from other programs running as your user.
 
@@ -77,7 +75,7 @@ The bundled extension and local native messaging host manage tab and document ac
 
 ## Build and check
 
-Browser is part of the normal Linux package. Use **New Block… → Browser** in the sidebar menu. If Renux can't find `chromium` or `chromium-browser` on your PATH, Browser is grayed out. Install Chromium and reopen the picker. Choosing Browser offers [local Rex setup](README.md#native-blocks) when needed. Keep `bin/renux`, `lib/renux/browser-v7/` and `share/renux/rex_blocks/` together. Use Python 3.11 or newer. Update the entire plugin together, not just `plugin.py`. Save work and close plugin panes before restarting the plugin.
+Browser is part of the normal Linux package. Use **New Block… → Browser** in the sidebar menu. If Renux can't find `chromium` or `chromium-browser` on your PATH, Browser is grayed out. Install Chromium and reopen the picker. Choosing Browser offers [local Rex setup](README.md#native-blocks) when needed. Keep `bin/renux`, `lib/renux/browser-v8/` and `share/renux/rex_blocks/` together. Use Python 3.11 or newer. Update the entire plugin together, not just `plugin.py`. Save work and close plugin panes before restarting the plugin.
 
 For a source build, install development files for wlroots 0.20, Wayland server and protocols, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Install `gtk4-x11`, `xkbcommon-x11` and `x11-xcb` development files before building for live X11 keyboard layouts. See [Linux installation](../../README.md#installing).
 
@@ -88,7 +86,7 @@ python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```
 
-The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, a local HTTP sign-in prompt, file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, close warnings, crash restart and profile cleanup. Both desktop launches go to test handlers.
+The GUI check uses Xvfb, D-Bus, a disposable Rex server, `unshare`, `ip` and a loopback-only network. It requires Linux user and network namespaces. It checks tabs, a synthetic popup and its opener, a local HTTP sign-in prompt, file selection, clipboard, keyboard focus, download save/cancel/interruption, layout changes, Agent access, DevTools, Kitty, immediate closes, crash restart and profile cleanup. Both desktop launches go to test handlers.
 
 - Set `RENUX_TEST_X11_KEYMAP=1` with `setxkbmap` installed to switch layouts during the test. This is not an IME test.
 - Set `RENUX_TEST_A11Y` to the path of `at-spi-bus-launcher` (on Arch, `/usr/lib/at-spi-bus-launcher`) to disable animations and check accessible names, keyboard focus and Agent expansion on a private accessibility bus. This needs `gdbus` and the AT-SPI bindings for `/usr/bin/python3`.

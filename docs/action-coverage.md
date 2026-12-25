@@ -55,6 +55,5 @@ Muting is client-local and lasts for this run. It does not alter the server's st
 other clients' notifications. Host removal identifies the host captured when the dialog
 opened, even if selection changes before the answer. Quick Look, Switch Host, Switch Session
 and Move Pane to Tab use the same `filterdialog` builder, search keys, `goto-row`,
-`goto-detail` and `goto-kind` styling as Go to Anything. The existing close-session dialog
-now explicitly maps Escape to Cancel;
-its default close-response ID had previously also been the destructive response ID.
+`goto-detail` and `goto-kind` styling as Go to Anything. Close Session immediately ends the
+target session without a confirmation dialog.

@@ -467,7 +467,7 @@ pub const Overview = struct {
     fn closeSelected(o: *Overview) void {
         if (o.selected >= o.tiles.items.len) return;
         const t = o.tiles.items[o.selected];
-        t.host.app.closeTabOn(t.host.server, t.session_id, t.window_id);
+        t.host.server.closeWindow(t.session_id, t.window_id);
     }
 
     pub fn chosenTab(o: *Overview) ?app_mod.App.Tab {

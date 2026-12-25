@@ -132,37 +132,9 @@ fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
     if (b.page.stopped) return b.retry();
     if (b.page.loading) b.page.send(.{ .op = "stop" }) else b.page.send(.{ .op = "reload" });
 }
-pub fn discardDialog(title: [*:0]const u8) *adw.AlertDialog {
-    const dialog = adw.AlertDialog.new(title, "Closing can lose edits or downloads in this temporary browser. Cancel to save your work first.");
-    dialog.as(gtk.Widget).addCssClass("close-session-confirmation");
-    dialog.addResponse("close", "Close Anyway");
-    dialog.addResponse("cancel", "Cancel");
-    dialog.setResponseAppearance("close", .destructive);
-    dialog.setDefaultResponse("cancel");
-    dialog.setCloseResponse("cancel");
-    return dialog;
-}
-
 fn closeTab(b: *Browser) void {
-    const p = b.page;
-    const id = p.active orelse return;
-    if (p.confirming_tab != null) return;
-    if (!p.edited and !(p.tabs.items.len == 1 and p.download.len != 0)) {
-        return p.send(.{ .op = "closeTab", .id = id, .tabId = id });
-    }
-    // Layout changes can retire the Browser while the dialog is open.
-    p.confirming_tab = id;
-    p.refs += 1;
-    const dialog = discardDialog("Close this browser tab?");
-    _ = adw.AlertDialog.signals.response.connect(dialog, *Page, &tabResponse, p, .{});
-    dialog.as(adw.Dialog).present(b.root);
-}
-fn tabResponse(_: *adw.AlertDialog, response: [*:0]const u8, p: *Page) callconv(.c) void {
-    defer p.release();
-    const id = p.confirming_tab orelse return;
-    p.confirming_tab = null;
-    if (p.active == id and std.mem.eql(u8, std.mem.span(response), "close"))
-        p.send(.{ .op = "closeTab", .id = id, .tabId = id });
+    const id = b.page.active orelse return;
+    b.page.send(.{ .op = "closeTab", .id = id, .tabId = id });
 }
 
 fn addressChanged(_: *gtk.Entry, b: *Browser) callconv(.c) void {

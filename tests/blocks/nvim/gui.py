@@ -264,17 +264,6 @@ end})
             key('u')
             wait('undo local paste', lambda: query('getline(1)') == 'hifirst')
 
-            # A clean active buffer must not hide unsaved work from either close action.
-            Path('clean.md').write_text('click here\n' * 100)
-            query("execute('edit clean.md')")
-            assert query("[&modified, getbufvar('#', '&modified')]") == [0, 1]
-            for shortcut, target in (('e', 'pane'), ('w', 'workspace tab')):
-                key('Control_L', 'Shift_L', shortcut)
-                wait(target + ' close warning', lambda: query('g:focus') == 'FocusLost' and not painted('916342ff'))
-                key('Escape')
-                wait('cancel ' + target + ' close', lambda: query('g:focus') == 'FocusGained' and painted('916342ff'))
-            query("execute('buffer #')")
-            assert query("[&modified, getline(1)]") == [1, 'hifirst']
             query("execute('set mouse=a')")
 
             # A single lost channel shouldn't expose and resize the fallback TUI.
@@ -422,9 +411,47 @@ end})
 
             palette('preview current')
             wait('unsaved Markdown preview', preview)
-        rex('kill', sid)
+            time.sleep(.4)  # Let the palette finish dismissing before the next shortcut.
+            wait('preview focus', lambda: query('g:focus') == 'FocusLost')
+            rex('block', 'focus', block)
+            wait('editor focus', lambda: query('g:focus') == 'FocusGained')
+            Path('clean.md').write_text('clean\n')
+            query("execute('edit clean.md')")
+            assert query("[&modified, getbufvar('#', '&modified')]") == [0, 1]
+
+            def blocks():
+                return {b['block_id'] for b in json.loads(rex('block', 'ls', '-s', sid, '--json'))['blocks']}
+
+            key('Control_L', 'Shift_L', 'e')
+            wait('immediate editor pane close', lambda: block not in blocks())
+            assert fixture.read_text().startswith('first\n')
+            assert wid['focused_block_id'] in blocks()
+
+        # A workspace containing another editor closes without a prompt too.
+        Path('address').unlink()
+        rex('block', 'new', '-s', sid, flavor, json.dumps({'cwd': tmp}))
+        wait('second Neovim', Path('address').exists)
+        rex('window', 'new', '-s', sid, '--focus=false')
+        time.sleep(.4)
+        key('Control_L', 'Shift_L', 'w')
         assert app.wait(timeout=5) == 0
-        print('Nvim GUI: multigrid, keys, clipboard, resize, completion, tabs, mouse, scrolling, zoom, TUI round trip, reconnect and live preview passed')
+        sibling, = json.loads(rex('window', 'ls', '-s', sid, '--json'))['windows']
+        assert sibling['window_id'] != wid['window_id']
+
+        # The palette closes only its own session, not another running on this server.
+        target = rex('new', 'close')
+        tab, = json.loads(rex('window', 'ls', '-s', target, '--json'))['windows']
+        rex('window', 'new', '-s', target, '--focus=false')
+        app = sp.Popen([renux, '--single', tab['window_id']], env=env)
+        win = wait('new GTK window', window)
+        win.set_input_focus(X.RevertToParent, X.CurrentTime)
+        x.sync()
+        time.sleep(.4)
+        palette('close session')
+        assert app.wait(timeout=5) == 0
+        sessions = {s['session_id'] for s in json.loads(rex('ls', '--json'))['sessions']}
+        assert target not in sessions and sid in sessions
+        print('Nvim GUI: multigrid, keys, clipboard, resize, completion, tabs, mouse, scrolling, zoom, TUI round trip, reconnect, live preview and immediate pane/tab/session close passed')
     finally:
         for process in (app, server, daemon):
             if process and process.poll() is None:

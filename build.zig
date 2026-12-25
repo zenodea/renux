@@ -106,12 +106,12 @@ pub fn build(b: *std.Build) void {
             }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
             so.step.dependOn(&check.step);
-            const dir = "lib/renux/browser-v7/";
+            const dir = "lib/renux/browser-v8/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
                 "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",
                 "extension/manifest.json",    "extension/worker.js",  "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
-                "extension/devtools_page.js", "extension/editing.js", "extension/drafts.js",
+                "extension/devtools_page.js", "extension/editing.js",
             }) |name|
                 b.installFile("src/blocks/web/" ++ name, dir ++ name);
             inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|

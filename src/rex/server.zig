@@ -1103,8 +1103,42 @@ pub const Server = struct {
         const action = json.str(payload, "action") orelse "";
         const args = json.get(payload, "args");
         const session_id = json.str(args, "session_id") orelse json.str(payload, "session_id");
+        // A server request must not close whatever happens to be selected here.
+        if (session_id == null or session_id.?.len == 0) {
+            for ([_][]const u8{ "session.close", "session.close_window", "client.tab.close", "client.tab.close_others", "pane.close", "pane.close_others" }) |name| {
+                if (std.mem.eql(u8, action, name)) return s.reply(call_id, "not_supported", "Closing requires a session ID");
+            }
+        }
         if (s.performer) |p| if (p.perform(p.ctx, action, args, session_id)) return s.reply(call_id, null, null);
         s.reply(call_id, "not_supported", "Renux can't do that yet");
+    }
+
+    test "remote close requests need a target session" {
+        const settings = @import("../settings/settings.zig");
+        const saved = settings.current;
+        defer settings.current = saved;
+        settings.current.remote_control = true;
+        const Handler = struct {
+            fn perform(ctx: *anyopaque, _: []const u8, _: ?json.Value, _: ?[]const u8) bool {
+                const calls: *usize = @ptrCast(@alignCast(ctx));
+                calls.* += 1;
+                return true;
+            }
+        };
+        var calls: usize = 0;
+        var s: Server = .{ .url = &.{}, .client_label = &.{}, .performer = .{ .ctx = &calls, .perform = Handler.perform } };
+        const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+            \\[{"call_id":"1","action":"session.close"},
+            \\ {"call_id":"2","action":"pane.close","args":{"session_id":""}},
+            \\ {"call_id":"3","action":"session.close_window"},
+            \\ {"call_id":"4","action":"session.close","session_id":"s"}]
+        , .{});
+        defer parsed.deinit();
+        const requests = parsed.value.array.items;
+        for (requests[0..3]) |request| s.handlePerform(request);
+        try std.testing.expectEqual(0, calls);
+        s.handlePerform(requests[3]);
+        try std.testing.expectEqual(1, calls);
     }
 
     fn reply(s: *Server, call_id: []const u8, code: ?[]const u8, message: ?[]const u8) void {
@@ -2640,6 +2674,8 @@ pub const Server = struct {
     }
 
     pub fn closeWindow(s: *Server, session_id: []const u8, window_id: []const u8) void {
+        const v = s.sessionView(session_id) orelse return;
+        if (v.window(window_id) == null) return;
         s.act(session_id, "session.close_window", .{ .session_id = session_id, .window_id = window_id });
     }
 

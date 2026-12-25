@@ -9,7 +9,7 @@ import tempfile
 
 
 REPO = Path(__file__).resolve().parents[1]
-BROWSER = Path('lib/renux/browser-v7')
+BROWSER = Path('lib/renux/browser-v8')
 PLUGIN = Path('share/renux/rex_blocks')
 PANE = BROWSER / 'pane.so'
 BINARIES = ('bin/renux', 'bin/renux-single', PANE)
@@ -30,7 +30,7 @@ def files():
                  'web/__init__.py', 'web/runtime.py', 'web/actions.py'):
         yield BROWSER / name
     for name in ('manifest.json', 'worker.js', 'document.js', 'diagnostics.js',
-                 'devtools_page.html', 'devtools_page.js', 'editing.js', 'drafts.js'):
+                 'devtools_page.html', 'devtools_page.js', 'editing.js'):
         yield BROWSER / 'extension' / name
     for name in ('plugin.py', 'setup_native.py', 'common.py', 'browser.py', 'lazygit.py',
                  'system.py', 'yazi.py', 'SKILL.md', 'package.json', 'package-lock.json',
