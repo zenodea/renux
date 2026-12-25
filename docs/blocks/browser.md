@@ -13,7 +13,7 @@ The optional `url` is an HTTP(S) address, not a search query. The first local Re
 | Action | Shortcut |
 | --- | --- |
 | Focus the address bar | Ctrl+L, Ctrl+K or Alt+D |
-| Move between the page, address or find field, downloads and Agent | F6 or Shift+F6 |
+| Move between the page, address or find field, viewport size, downloads and Agent | F6 or Shift+F6 |
 | Open a tab | Ctrl+T |
 | Next or previous tab | Ctrl+Tab or Ctrl+Shift+Tab, Ctrl+Page Down or Ctrl+Page Up |
 | Select a tab | Ctrl+1 through Ctrl+8, Ctrl+9 for the last one |
@@ -39,6 +39,12 @@ A popup Chromium allows can open as a tab in the pane. Sign-in pages can communi
 
 Desktop handoff opens the complete HTTP(S) address, including its query and fragment, **not** the page's cookies, fields or history. `Ctrl+Shift+Enter` also accepts a newly typed address or `?` search. Neither shortcut changes your desktop defaults. The embedded browser does not use remote debugging.
 
+## Preview a screen size
+
+Use **Viewport size** just to the right of the external-link icon. From the page, press `F6` twice, then Space. Choose **Desktop** (1440 × 900), **Tablet** (768 × 1024), **iPhone** (393 × 852), **Android** (360 × 800) or enter a custom width and height (240–3840 each) and press Enter. **Fit to pane** restores normal resizing.
+
+Chromium resizes the same page without reloading it. The preview fits inside the pane without stretching, and the size applies to all tabs in that pane. For the stated CSS dimensions use normal page zoom (`Ctrl+0`) with DevTools closed. This tests responsive layout, not a mobile browser, device or touch input.
+
 ## Session lifetime
 
 Tabs in a pane share one temporary Chromium profile. Changing the layout or switching Rex windows keeps the session alive. A separate pane or local client starts a different session. Renux doesn't open, copy or modify your desktop Chromium profile. It starts Chromium with its normal sandbox and without remote debugging.
@@ -49,7 +55,7 @@ After a crash, `Ctrl+R` starts a fresh session. When available, the last web add
 
 ## Uploads
 
-Use the native view with Agent set to **Private**. Activate the website's file button locally. The chooser starts in the temporary home. Type `/` to enter an absolute path, or press Escape to cancel. Enlarge the pane if the page area is smaller than 400 × 300. The chooser does not stream to Kitty or accept remote file selections. Once you return to the page, the site can display the filename or the file itself to attached clients.
+Use the native view with Agent set to **Private**. Activate the website's file button locally. The chooser starts in the temporary home. Type `/` to enter an absolute path, or press Escape to cancel. Chromium suppresses the file chooser below 400 × 300. When previewing a phone, switch to **Fit to pane** and enlarge the pane if needed. The chooser does not stream to Kitty or accept remote file selections. Once you return to the page, the site can display the filename or the file itself to attached clients.
 
 ## Downloads
 

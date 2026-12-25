@@ -22,7 +22,7 @@ def controls(node):
 
 
 deadline = time.monotonic() + 5
-expected = {'Address or search', 'Agent access: Private', 'Private, current mode', 'Observe', 'Control', 'Browser fixture'}
+expected = {'Address or search', 'Viewport size · Fit to pane', 'Agent access: Private', 'Private, current mode', 'Observe', 'Control', 'Browser fixture'}
 while True:
     states = {obj.get_name(): obj.get_state_set() for obj in controls(Atspi.get_desktop(0))}
     if (expected <= states.keys() and states['Private, current mode'].contains(Atspi.StateType.FOCUSED)

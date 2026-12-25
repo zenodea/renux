@@ -7,6 +7,7 @@ const gio = @import("gio");
 const gobject = @import("gobject");
 const json = @import("../../util/json.zig");
 const Browser = @import("block.zig").Browser;
+const Size = @import("viewport.zig").Size;
 const gpa = std.heap.c_allocator;
 const Open = *const fn ([*:0]const u8, [*:0]const u8, *?*gio.Subprocess) callconv(.c) ?*gtk.Widget;
 const Blocked = *const fn (*gtk.Widget, *const fn (*Page) callconv(.c) void, *Page) callconv(.c) void;
@@ -41,6 +42,8 @@ pub const Page = struct {
     blank: bool = true,
     access: Access = .private,
     view: View = .native,
+    viewport: Size = .{},
+    resize: *const fn (*gtk.Widget, c_int, c_int) callconv(.c) void,
     inspector_pending: bool = false,
     dialog: bool = false,
     download: [:0]const u8 = "",
@@ -62,6 +65,7 @@ pub const Page = struct {
         if (glib.fileTest(script.ptr, .{ .is_regular = true }) == 0) return null;
         var block_buf: [128]u8 = undefined;
         const block = std.fmt.bufPrintSentinel(&block_buf, "{s}", .{id}, 0) catch return null;
+        const resize = std.c.dlsym(lib, "renux_set_viewport") orelse return null;
         const p = gpa.create(Page) catch return null;
         var child: ?*gio.Subprocess = null;
         const root = open(script.ptr, block.ptr, &child) orelse {
@@ -69,7 +73,7 @@ pub const Page = struct {
             return null;
         };
         const process = child.?;
-        p.* = .{ .root = root, .child = process, .input = gio.DataInputStream.new(process.getStdoutPipe().?), .output = process.getStdinPipe().?, .cancel = gio.Cancellable.new() };
+        p.* = .{ .root = root, .resize = @ptrCast(resize), .child = process, .input = gio.DataInputStream.new(process.getStdoutPipe().?), .output = process.getStdinPipe().?, .cancel = gio.Cancellable.new() };
         _ = p.output.as(gobject.Object).ref();
         root.as(gobject.Object).setDataFull("renux-page", p, &dispose);
         if (std.c.dlsym(lib, "renux_on_blocked")) |f| @as(Blocked, @ptrCast(@alignCast(f)))(root, &blocked, p);
@@ -79,6 +83,10 @@ pub const Page = struct {
     }
     pub fn fromWidget(w: *gtk.Widget) *Page {
         return @ptrCast(@alignCast(w.as(gobject.Object).getData("renux-page").?));
+    }
+    pub fn setViewport(p: *Page, size: Size) void {
+        p.viewport = size;
+        p.resize(p.root, size.width, size.height);
     }
     pub fn adjacent(p: *const Page, reverse: bool) ?i64 {
         const tabs = p.tabs.items;
@@ -244,7 +252,7 @@ pub const Page = struct {
 };
 
 test "Kitty switches the local view immediately without changing the Agent grant" {
-    var p: Page = .{ .root = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
+    var p: Page = .{ .root = undefined, .resize = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
     p.access = .control;
     p.toggle(.kitty);
     try std.testing.expect(p.view == .kitty and p.access == .control);
@@ -256,7 +264,7 @@ test "Kitty switches the local view immediately without changing the Agent grant
 }
 
 test "a detached pane can finish a local dialog but cannot open one" {
-    var p: Page = .{ .root = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
+    var p: Page = .{ .root = undefined, .resize = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
     defer p.queued.deinit(gpa);
     defer p.writing.deinit(gpa);
     try p.writing.append(gpa, '\n'); // Keep the command buffered.

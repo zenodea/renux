@@ -8,6 +8,8 @@ struct wlr_surface;
 
 // Loaded by page.zig. The widget owns the helper process.
 GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubprocess **child);
+// Set the page size at normal zoom, or pass 0, 0 to follow the pane again.
+void renux_set_viewport(GtkWidget *pane, int width, int height);
 // Unsupported extra windows are closed. Only the local UI can accept a native dialog.
 void renux_on_blocked(GtkWidget *pane, void (*blocked)(void *), void *data);
 void renux_on_dialog(GtkWidget *pane, bool (*dialog)(void *, bool), void *data);

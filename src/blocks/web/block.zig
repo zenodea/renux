@@ -65,6 +65,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     _ = gtk.Editable.signals.changed.connect(b.find, *Browser, &search, b, .{});
     _ = gtk.Entry.signals.activate.connect(b.find, *Browser, &search, b, .{});
     b.find.setMaxLength(4096);
+    b.viewport.attach(b, bar);
     box.append(b.bar);
     b.transfer = gtk.Box.new(.horizontal, 4);
     b.transfer.as(gtk.Widget).addCssClass("toolbar");
@@ -187,6 +188,10 @@ fn browserStyle(display: *gdk.Display) void {
         \\.agent-dock button.agent-tab:checked { background: transparent; box-shadow: inset 0 1px alpha(@window_fg_color, 0.12); }
         \\.agent-tab.animate .chevron { transition: transform 180ms ease-out; }
         \\.agent-tab:checked .chevron { transform: rotate(180deg); }
+        \\.viewport-list { padding: 4px; min-width: 244px; }
+        \\.viewport-list button.flat { padding: 0 8px; min-height: 36px; }
+        \\.viewport-list button.flat:focus { background: alpha(currentColor, 0.1); }
+        \\.viewport-heading { margin: 8px 8px 6px; }
         \\.agent-options { padding: 8px; }
         \\.agent-options button { padding: 0 10px; min-height: 44px; }
         \\.agent-options button.current { background: alpha(currentColor, 0.13); }
@@ -261,6 +266,7 @@ pub const Browser = struct {
     back: *gtk.Button = undefined,
     next: *gtk.Button = undefined,
     reload: *gtk.Button = undefined,
+    viewport: @import("viewport.zig").Picker = undefined,
     page: *Page,
     dock: *gtk.Widget = undefined,
     panel: *gtk.Revealer = undefined,
@@ -413,6 +419,10 @@ pub const Browser = struct {
             check.setOpacity(if (option == access) 1 else 0);
         }
     }
+    pub fn syncViewport(b: *Browser) void {
+        // In a fixed-size preview, keep the bottom of the page clear of the Agent tab.
+        b.page.root.setMarginBottom(if (b.page.viewport.width != 0 and !b.page.dialog) 48 else 0);
+    }
     pub fn sync(b: *Browser) void {
         const running = !b.page.stopped;
         const kitty = running and b.page.view == .kitty;
@@ -421,6 +431,8 @@ pub const Browser = struct {
         const dialog = running and b.page.dialog;
         const blank = !running or (b.page.blank and b.page.view != .inspector and !dialog);
         b.bar.setSensitive(@intFromBool(!dialog));
+        b.viewport.menu.as(gtk.Widget).setSensitive(@intFromBool(running));
+        b.syncViewport();
         b.transfer.as(gtk.Widget).setSensitive(@intFromBool(!dialog));
         b.dock.setVisible(@intFromBool(!dialog));
         const loading = running and b.page.loading;
@@ -507,6 +519,7 @@ pub const Browser = struct {
         if (info.web_view != b.page.root) return;
         const fresh = Page.create(b.term.block_id) orelse return b.term.server.notifyMessage("Could not restart Chromium");
         const old = b.page;
+        fresh.setViewport(old.viewport);
         _ = fresh.root.as(gobject.Object).refSink();
         old.owner = null;
         info.web_view = fresh.root;
@@ -596,7 +609,7 @@ pub const Browser = struct {
     fn cycleFocus(b: *Browser, reverse: bool) void {
         const focus = (b.root.getRoot() orelse return).getFocus();
         const address_bar = if (b.find.as(gtk.Widget).getVisible() != 0) b.find else b.address;
-        const regions = [_]*gtk.Widget{ b.view, address_bar.as(gtk.Widget), b.transfer.as(gtk.Widget), b.dock };
+        const regions = [_]*gtk.Widget{ b.view, address_bar.as(gtk.Widget), b.viewport.menu.as(gtk.Widget), b.transfer.as(gtk.Widget), b.dock };
         var at: usize = 0;
         if (focus) |f| {
             for (regions, 0..) |region, i| if (f == region or f.isAncestor(region) != 0) {
@@ -618,7 +631,7 @@ pub const Browser = struct {
         }
     }
     pub fn key(b: *Browser, keyval: c_uint, keycode: c_uint, mods: u4) bool {
-        if (b.retired or b.term.copy_mode != null) return false;
+        if (b.retired or b.term.copy_mode != null or b.viewport.menu.getActive() != 0) return false;
         // Chromium also closes on the physical W key in non-Latin layouts.
         // Match its Linux fallback (evdev KEY_W + the XKB offset) before forwarding.
         const physical_w = keycode == 17 + 8 and gdk.keyvalToUnicode(keyval) > 0x7f;

@@ -80,6 +80,15 @@ class Site(BaseHTTPRequestHandler):
         if soaking and self.path == '/soak':
             self.wfile.write(soak.PAGE)
             return
+        if self.path == '/responsive':
+            self.wfile.write(b'''<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+                <style>body {background:#178167} @media(max-width: 400px){body{background:#e93d17}}</style>
+                <body><script>
+                onresize = () => fetch(`/size/${innerWidth}/${innerHeight}/${screen.width}/${screen.height}`);
+                onclick = e => fetch(`/point/${e.clientX}/${e.clientY}`);
+                onresize();
+                </script>''')
+            return
         if self.path == '/auth':
             self.wfile.write(b'<!doctype html><body style="background:#e93d17">Signed in</body>')
             return
@@ -514,6 +523,53 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('mouse input', lambda: requests.count('/clicked') > before)
         click(5)
         wait('scroll', lambda: '/scrolled' in requests)
+        navigate('responsive')
+        wait('initial size', lambda: any(r.startswith('/size/') for r in requests))
+        initial = next(r for r in requests if r.startswith('/size/'))
+
+        def size_menu():
+            click(px=1063, py=75)
+            time.sleep(.25)
+
+        def choose_size(index, width, height):
+            for _ in range(index):
+                key('Down')
+            key('Return')
+            wait(f'{width} × {height}', lambda: f'/size/{width}/{height}/{width}/{height}' in requests)
+            wait('media query', lambda: color('e93d17' if width < 400 else '178167', at=875, y=337))
+
+        key('F6')
+        key('F6')
+        key('space')
+        time.sleep(.25)
+        choose_size(1, 1440, 900)
+        size_menu()
+        choose_size(2, 768, 1024)
+        size_menu()
+        choose_size(3, 393, 852)
+        assert not color('e93d17', at=706, y=338)
+        click(px=730, py=359)  # Margin, then center of the fitted page.
+        click(px=893, py=359)
+        point, = wait('mapped phone click', lambda: [r for r in requests if r.startswith('/point/')])
+        _, _, px, py = point.split('/')
+        assert abs(int(px) - 196) <= 3 and abs(int(py) - 426) <= 3, point
+        size_menu()
+        choose_size(4, 360, 800)
+        size_menu()
+        for _ in range(5):
+            key('Tab')
+        for value in ('590', '702'):
+            if value == '702':
+                key('Tab')
+            key('Control_L', 'a')
+            for digit in value:
+                key(digit)
+        choose_size(0, 590, 702)
+        size_menu()
+        key('Return')  # Fit to pane
+        wait('original viewport restored', lambda: requests.count(initial) >= 2)
+        assert helper() == pid and requests.count('/responsive') == 1
+        action('page', denied=True)
         navigate('visual')
         wait('visual fixture', lambda: color('178167'))
         if viewer_path := os.environ.get('RENUX_TEST_TERMINAL_CLIENT'):
@@ -541,7 +597,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('desktop Chromium handoff', Path('desktop-urls').exists)
         expected = f'http://127.0.0.1:{httpd.server_port}/visual'
         assert Path('desktop-urls').read_text().strip() == expected
-        click(px=1063, py=75)
+        click(px=1021, py=75)
         wait('default browser handoff', Path('default-urls').exists)
         assert Path('default-urls').read_text().strip() == expected
         action('page', denied=True)

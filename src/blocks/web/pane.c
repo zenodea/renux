@@ -3,6 +3,7 @@
 #include <glib-unix.h>
 #include <wayland-server.h>
 #include <wlr/backend/headless.h>
+#include <wlr/render/allocator.h>
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_subcompositor.h>
@@ -17,34 +18,66 @@
 #include <math.h>
 #include <unistd.h>
 
+enum { SCREEN_WIDTH = 1920, SCREEN_HEIGHT = 1080 };
+
 struct pane {
     struct wl_display *display;
     struct wlr_renderer *renderer;
+    struct wlr_allocator *allocator;
+    struct wlr_output *output;
     struct wlr_xdg_toplevel *top, *background;
     struct wl_listener background_destroy;
     struct wlr_xdg_decoration_manager_v1 *decorations;
     struct wlr_surface *target;
     struct wl_listener created, commit, destroy, maximize, fullscreen;
     unsigned layers;
-    GtkWidget *pic;
+    GtkWidget *box, *pic;
     GSubprocess *child;
     struct surface_bridge *bridge;
     char *dir;
     guint source, tick, idle_tick;
     int width, height;
+    int viewport_width, viewport_height;
     double scale;
     void (*blocked)(void *);
     void *blocked_data;
     bool (*dialog)(void *, bool);
     void *dialog_data;
 };
+// Allocate just the picture, so GTK also excludes the bars from pointer input.
+static gboolean position(GtkOverlay *box, GtkWidget *pic, GdkRectangle *rect, struct pane *p) {
+    int w = gtk_widget_get_width(p->box), h = gtk_widget_get_height(p->box);
+    *rect = (GdkRectangle){0, 0, w, h};
+    GdkPaintable *frame = gtk_picture_get_paintable(GTK_PICTURE(pic));
+    double ratio = frame ? gdk_paintable_get_intrinsic_aspect_ratio(frame) : 0;
+    if (ratio > 0 && !p->background) {
+        rect->width = MIN(w, (int)round(h * ratio));
+        rect->height = MIN(h, (int)round(w / ratio));
+        rect->x = (w - rect->width) / 2;
+        rect->y = (h - rect->height) / 2;
+    }
+    return TRUE;
+}
+static void configure_screen(struct pane *p, int width, int height) {
+    if (p->output->width == width && p->output->height == height)
+        return;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    wlr_output_state_set_custom_mode(&state, width, height, 0);
+    if (!wlr_output_commit_state(p->output, &state))
+        g_warning("Could not resize the private browser output to %dx%d", width, height);
+    wlr_output_state_finish(&state);
+}
 static void configure(struct pane *p) {
     if (!p->top || !p->top->base->initialized)
         return;
-    int w = gtk_widget_get_width(p->pic), h = gtk_widget_get_height(p->pic);
+    bool fixed = p->viewport_width && !p->background;
+    int w = fixed ? p->viewport_width : gtk_widget_get_width(p->box);
+    int h = fixed ? p->viewport_height : gtk_widget_get_height(p->box);
     GtkNative *native = gtk_widget_get_native(p->pic);
     GdkSurface *outer = native ? gtk_native_get_surface(native) : NULL;
-    double s = outer ? gdk_surface_get_scale(outer) : 1;
+    double s = outer && !fixed ? gdk_surface_get_scale(outer) : 1;
     // A pane started in Kitty may not have had a GTK allocation yet.
     if (w < 1 || h < 1) {
         if (p->width)
@@ -54,6 +87,7 @@ static void configure(struct pane *p) {
     }
     if (p->width == w && p->height == h && p->scale == s)
         return;
+    configure_screen(p, fixed ? w : SCREEN_WIDTH, fixed ? h : SCREEN_HEIGHT);
     p->width = w;
     p->height = h;
     p->scale = s;
@@ -387,6 +421,18 @@ static gboolean idle_frame(gpointer data) {
     }
     return G_SOURCE_CONTINUE;
 }
+void renux_set_viewport(GtkWidget *pane, int width, int height) {
+    struct pane *p = g_object_get_data(G_OBJECT(pane), "chromium-pane");
+    if ((width || height) && (width < 240 || width > 3840 || height < 240 || height > 3840))
+        return;
+    if (width == p->viewport_width && height == p->viewport_height)
+        return;
+    p->viewport_width = width;
+    p->viewport_height = height;
+    surface_reset(p->bridge);
+    p->width = 0;
+    configure(p);
+}
 void renux_on_blocked(GtkWidget *pane, void (*blocked)(void *), void *data) {
     struct pane *p = g_object_get_data(G_OBJECT(pane), "chromium-pane");
     p->blocked = blocked;
@@ -417,6 +463,8 @@ static void close_pane(gpointer data) {
         if (p->created.notify) wl_list_remove(&p->created.link);
         wl_display_destroy(p->display);
     }
+    if (p->allocator)
+        wlr_allocator_destroy(p->allocator);
     if (p->renderer)
         wlr_renderer_destroy(p->renderer);
     if (p->dir) {
@@ -449,14 +497,15 @@ GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubpro
     struct wlr_backend *backend = wlr_headless_backend_create(loop);
     if (!backend)
         goto fail;
-    struct wlr_output *out = wlr_headless_add_output(backend, 1920, 1080);
-    if (!out || !wlr_backend_start(backend))
+    p->output = wlr_headless_add_output(backend, SCREEN_WIDTH, SCREEN_HEIGHT);
+    p->allocator = wlr_allocator_autocreate(backend, p->renderer);
+    if (!p->output || !p->allocator || !wlr_output_init_render(p->output, p->allocator, p->renderer) ||
+        !wlr_backend_start(backend))
         goto fail;
-    wlr_output_create_global(out, p->display);
+    wlr_output_create_global(p->output, p->display);
     gtk_picture_set_can_shrink(GTK_PICTURE(p->pic), TRUE);
     gtk_picture_set_content_fit(GTK_PICTURE(p->pic), GTK_CONTENT_FIT_FILL);
     gtk_widget_set_focusable(p->pic, TRUE);
-    gtk_widget_set_vexpand(p->pic, TRUE);
     struct wlr_seat *seat = wlr_seat_create(p->display, "seat0");
     if (!seat || !attach_input(p->pic, seat, &p->target))
         goto fail;
@@ -485,12 +534,14 @@ GtkWidget *renux_chromium_pane_v4(const char *script, const char *block, GSubpro
     p->source = g_source_attach(source, NULL);
     g_source_unref(source);
     g_signal_connect_swapped(p->pic, "map", G_CALLBACK(wake), p);
-    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_box_append(GTK_BOX(box), p->pic);
-    g_object_set_data_full(G_OBJECT(box), "chromium-pane", p, close_pane);
+    p->box = gtk_overlay_new();
+    gtk_widget_set_vexpand(p->box, TRUE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(p->box), p->pic);
+    g_signal_connect(p->box, "get-child-position", G_CALLBACK(position), p);
+    g_object_set_data_full(G_OBJECT(p->box), "chromium-pane", p, close_pane);
     p->idle_tick = g_timeout_add(100, idle_frame, p);
     *child = p->child;
-    return box;
+    return p->box;
 fail:
     close_pane(p);
     return NULL;
