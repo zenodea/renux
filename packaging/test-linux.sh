@@ -9,7 +9,7 @@ cd "$tmp"
 tar -xzf release.tar.gz
 mv renux 'relocated prefix'
 root="$tmp/relocated prefix"
-browser=lib/renux/browser-v8
+browser=lib/renux/browser-v9
 plugin=share/renux/rex_blocks
 [[ -x $root/bin/renux && -x $root/bin/renux-single && -x $root/$browser/native.py ]]
 [[ -s $root/$plugin/plugin.py && -s $root/$plugin/setup_native.py ]]

@@ -9,7 +9,7 @@ import tempfile
 
 
 REPO = Path(__file__).resolve().parents[1]
-BROWSER = Path('lib/renux/browser-v8')
+BROWSER = Path('lib/renux/browser-v9')
 PLUGIN = Path('share/renux/rex_blocks')
 PANE = BROWSER / 'pane.so'
 BINARIES = ('bin/renux', 'bin/renux-single', PANE)

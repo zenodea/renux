@@ -106,7 +106,7 @@ pub fn build(b: *std.Build) void {
             }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
             so.step.dependOn(&check.step);
-            const dir = "lib/renux/browser-v8/";
+            const dir = "lib/renux/browser-v9/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
                 "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",

@@ -56,7 +56,7 @@ pub const Page = struct {
         var exe: [4096]u8 = undefined;
         const n = std.process.executableDirPath(@import("../../main.zig").io, &exe) catch return null;
         var buf: [4200]u8 = undefined;
-        const folder = "{s}/../lib/renux/browser-v8/";
+        const folder = "{s}/../lib/renux/browser-v9/";
         const lib_path = std.fmt.bufPrintSentinel(&buf, folder ++ "pane.so", .{exe[0..n]}, 0) catch return null;
         const lib = module orelse std.c.dlopen(lib_path.ptr, .{ .NOW = true }) orelse return null;
         module = lib;

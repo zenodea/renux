@@ -89,7 +89,7 @@ The bundled extension and local native messaging host manage tab and document ac
 
 ## Build and check
 
-Browser is part of the normal Linux package. Use **New Block… → Browser** in the sidebar menu. If Renux can't find `chromium` or `chromium-browser` on your PATH, Browser is grayed out. Install Chromium and reopen the picker. Choosing Browser offers [local Rex setup](README.md#native-blocks) when needed. Keep `bin/renux`, `lib/renux/browser-v8/` and `share/renux/rex_blocks/` together. Use Python 3.11 or newer. Update the entire plugin together, not just `plugin.py`. Save work and close plugin panes before restarting the plugin.
+Browser is part of the normal Linux package. Use **New Block… → Browser** in the sidebar menu. If Renux can't find `chromium` or `chromium-browser` on your PATH, Browser is grayed out. Install Chromium and reopen the picker. Choosing Browser offers [local Rex setup](README.md#native-blocks) when needed. Keep `bin/renux`, `lib/renux/browser-v9/` and `share/renux/rex_blocks/` together. Use Python 3.11 or newer. Update the entire plugin together, not just `plugin.py`. Save work and close plugin panes before restarting the plugin.
 
 For a source build, install development files for wlroots 0.20, Wayland server and protocols, xkbcommon, GIO Unix, libdrm, Pixman, libjpeg and libpng. Install `gtk4-x11`, `xkbcommon-x11` and `x11-xcb` development files before building for live X11 keyboard layouts. See [Linux installation](../../README.md#installing).
 
