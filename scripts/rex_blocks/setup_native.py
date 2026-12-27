@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt into native blocks on a local Linux Rex. Only --enable may load or edit Lua."""
 import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -22,6 +23,8 @@ class Refused(Exception):
 
 
 LOCAL = 'Select a local Rex server running under your account.'
+OTHER_REX = 'This server is not the rex installed here. Restart Rex after an upgrade, or select a local server.'
+OLD_REX = 'Update Rex. Native blocks need a newer Rex server.'
 CONFIG = 'Check your Rex configuration or set up native blocks manually.'
 CONFLICT = 'Rex already has plugins configured. Set up native blocks manually.'
 CHANGED = 'The Rex configuration changed. Check it before trying again.'
@@ -63,13 +66,18 @@ class Rex:
             peer.settimeout(1)
             peer.connect(str(self.path))
             pid, uid, _ = struct.unpack('iII', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        if uid != os.getuid() or not os.path.samefile(f'/proc/{pid}/exe', self.exe):
+        if uid != os.getuid():
             raise Refused(LOCAL)
+        # A server left running across an upgrade, or a rex that is a wrapper script, also ends here.
+        if not os.path.samefile(f'/proc/{pid}/exe', self.exe):
+            raise Refused(OTHER_REX)
         status = self.call('server', 'status')
         who = status['you']
-        if (status['endpoint'] != url or status['pid'] != pid or status['api_revision'] < 64
+        if (status['endpoint'] != url or status['pid'] != pid
                 or who['kind'] != 'peer' or who['transport'] != 'unix' or who['uid'] != uid):
             raise Refused(LOCAL)
+        if status['api_revision'] < 64:
+            raise Refused(OLD_REX)
         self.instance = status['instance_id']
 
     def call(self, *args):
@@ -191,9 +199,11 @@ def stage(path, data, original):
 
 def rename(directory, source, dest, exchange):
     # Linux renameat2: RENAME_EXCHANGE or RENAME_NOREPLACE. No clobbering fallback.
-    if ctypes.CDLL(None).renameat2(directory, os.fsencode(source.name), directory,
-                                  os.fsencode(dest.name), 2 if exchange else 1):
-        raise Refused(CHANGED)
+    if ctypes.CDLL(None, use_errno=True).renameat2(directory, os.fsencode(source.name), directory,
+                                                  os.fsencode(dest.name), 2 if exchange else 1):
+        # Only a file that appeared or went away is someone else's change. Anything else, such
+        # as a filesystem without these flags, fails the same way on every retry.
+        raise Refused(CHANGED if ctypes.get_errno() in (errno.EEXIST, errno.ENOENT) else CONFIG)
 
 
 def publish(directory, path, backup, before, after):

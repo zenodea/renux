@@ -35,6 +35,27 @@ class NativeSetup(unittest.TestCase):
             creator['availability']['state'] = 'unavailable'
             self.assertFalse(advertised(rex))
 
+    def test_rename_tells_a_changed_file_from_a_rename_that_cannot_work(self):
+        module = runpy.run_path(HELPER)
+        rename, Refused = module['rename'], module['Refused']
+        with tempfile.TemporaryDirectory() as root:
+            a, b = Path(root, 'a'), Path(root, 'b')
+            a.write_bytes(b'a')
+            b.write_bytes(b'b')
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, directory)
+            with self.assertRaisesRegex(Refused, 'changed'):
+                rename(directory, a, b, False)  # The destination appeared.
+            with self.assertRaisesRegex(Refused, 'changed'):
+                rename(directory, Path(root, 'gone'), b, True)
+            plain = os.open(a, os.O_RDONLY)
+            self.addCleanup(os.close, plain)
+            with self.assertRaisesRegex(Refused, 'manually'):
+                rename(plain, a, b, True)  # Not a folder: no retry can help.
+            self.assertEqual((a.read_bytes(), b.read_bytes()), (b'a', b'b'))
+            rename(directory, a, b, True)
+            self.assertEqual((a.read_bytes(), b.read_bytes()), (b'b', b'a'))
+
     def test_editor_save_at_publish_and_rollback_boundary(self):
         module = runpy.run_path(HELPER)
         snapshot, publish = module['snapshot'], module['publish']
