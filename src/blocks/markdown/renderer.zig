@@ -879,8 +879,9 @@ fn attribute(attr: md.MD_ATTRIBUTE, buf: []u8) []const u8 {
     while (attr.substr_offsets[i] < attr.size) : (i += 1) {
         const part = attr.text[attr.substr_offsets[i]..attr.substr_offsets[i + 1]];
         var symbol: [4]u8 = undefined;
-        // What an entity stands for is never longer than the entity.
         const text = if (attr.substr_types[i] == md.MD_TEXT_ENTITY) html.entityText(part, &symbol) else part;
+        // No entity in the table stands for more than its own length, but nothing holds the table to that.
+        if (text.len > buf.len - len) return attr.text[0..attr.size];
         @memcpy(buf[len..][0..text.len], text);
         len += text.len;
     }
