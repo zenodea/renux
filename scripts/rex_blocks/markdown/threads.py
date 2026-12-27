@@ -177,7 +177,8 @@ def _store(block, write):
                 if info.st_uid != os.geteuid() or info.st_mode & (0o077 if name == 'markdown' else 0o022):
                     raise RuntimeError('Unsafe Markdown state directory')
             if write:
-                deadline = time.monotonic() + .1
+                # Another writer keeps the lock through its fsync, which can take seconds on a slow disk.
+                deadline = time.monotonic() + 5
                 while True:
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
