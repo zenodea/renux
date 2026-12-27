@@ -301,9 +301,8 @@ const Load = struct {
         if (result == .err) {
             // Typing can supersede the page before its first asset request.
             // Keep its existing picture until the next poll, not on file errors.
-            // A host from before the code says it in these words.
-            const stale = std.mem.eql(u8, result.err.code, "stale") or std.mem.eql(u8, result.err.message, "Document changed while loading this asset");
-            j.unchanged = j.previous != null and j.offset == 0 and stale;
+            // The host says so with the code `conflict`, one of the few that Rex passes on as it is.
+            j.unchanged = j.previous != null and j.offset == 0 and std.mem.eql(u8, result.err.code, "conflict");
             // The host says whether Node, its packages or the figure's source is at fault.
             if (j.kind != .image) j.problem = gpa.dupeSentinel(u8, result.err.message, 0) catch null;
             return j.finish();
