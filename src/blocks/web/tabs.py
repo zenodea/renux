@@ -23,7 +23,7 @@ if here.parts[-3:] == ('src', 'blocks', 'web'):
 import downloads
 import mirror
 from surface import Surface
-from web import actions
+from web import actions, runtime
 
 libc = ctypes.CDLL(None)
 
@@ -188,17 +188,23 @@ class Toolbar:
                 await self.emit(dict(event='inspector', active=True))
                 await self.emit(dict(event='error', message='Cannot confirm DevTools state. Agent access stays private until DevTools closes.'))
 
+    async def accept(self, server):
+        while True:
+            connection, _ = await asyncio.get_running_loop().sock_accept(server)
+            reader, writer = await asyncio.open_unix_connection(sock=connection)
+            if runtime.same_user(writer):
+                return reader, writer
+            writer.close()
+
     async def receive(self, server):
-        loop = asyncio.get_running_loop()
         try:
             # The first start after an update or on a busy machine can be slow.
             # If Chromium exits instead, waiting for its process ends the session.
             async with asyncio.timeout(60):
-                connection, _ = await loop.sock_accept(server)
+                reader, self.writer = await self.accept(server)
         except TimeoutError:
             raise Stopped('Chromium did not finish starting within 60 seconds.') from None
         while True:
-            reader, self.writer = await asyncio.open_unix_connection(sock=connection)
             try:
                 await self.listen(reader)
             except (ConnectionError, ValueError, asyncio.IncompleteReadError):
@@ -211,7 +217,7 @@ class Toolbar:
             self.active = None
             await self.stop_sharing()
             await self.access('private')
-            connection, _ = await loop.sock_accept(server)
+            reader, self.writer = await self.accept(server)
 
     async def listen(self, reader):
         while True:

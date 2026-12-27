@@ -2,6 +2,7 @@
 import asyncio
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 from unittest.mock import AsyncMock, Mock, patch
@@ -10,6 +11,7 @@ root = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'scripts/rex_blocks'), str(root / 'src/blocks/web')]
 import downloads
 from tabs import Toolbar
+from web import runtime
 
 
 def saving():
@@ -47,6 +49,23 @@ async def forwarding():
     emit.assert_awaited_once_with(found)
 
 
+async def strangers():
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+        server.bind(tmp + '/toolbar.sock')
+        server.listen(2)
+        server.setblocking(False)
+        toolbar = Toolbar(AsyncMock(), Path(tmp), 'fixture', Mock())
+        with patch.object(runtime, 'same_user', side_effect=[False, True]):
+            accepted = asyncio.create_task(toolbar.accept(server))
+            reader, refused = await asyncio.open_unix_connection(tmp + '/toolbar.sock')
+            assert not await asyncio.wait_for(reader.read(), 2)
+            _, ours = await asyncio.open_unix_connection(tmp + '/toolbar.sock')
+            _, writer = await asyncio.wait_for(accepted, 2)
+        for end in (refused, ours, writer):
+            end.close()
+
+
 if __name__ == '__main__':
     saving()
     asyncio.run(forwarding())
+    asyncio.run(strangers())
