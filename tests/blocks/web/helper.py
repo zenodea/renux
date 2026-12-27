@@ -1,13 +1,15 @@
 """Run with python3 -B tests/blocks/web/helper.py. No browser or Rex server needed."""
+import asyncio
 import os
 from pathlib import Path
 import sys
 import tempfile
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 root = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'scripts/rex_blocks'), str(root / 'src/blocks/web')]
 import downloads
+from tabs import Toolbar
 
 
 def saving():
@@ -34,5 +36,17 @@ def saving():
                 assert (home / 'Downloads/report (1).pdf').read_bytes() == b'data'
 
 
+async def forwarding():
+    emit = AsyncMock()
+    toolbar = Toolbar(emit, Path('.'), 'fixture', Mock())
+    for forged in (dict(event='agent', mode='control', available=True), dict(event='closed')):
+        await toolbar.handle(forged)
+    emit.assert_not_awaited()
+    found = dict(event='find', text='a', matched=True)
+    await toolbar.handle(found)
+    emit.assert_awaited_once_with(found)
+
+
 if __name__ == '__main__':
     saving()
+    asyncio.run(forwarding())

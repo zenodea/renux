@@ -256,7 +256,9 @@ class Toolbar:
                 self.start_sharing()
             self.reconnecting = False
             self.connected.set()
-        await self.emit(msg)
+        # The Agent mode, downloads and the end of the session are this helper's to report.
+        if msg['event'] in ('state', 'find', 'error', 'inspector'):
+            await self.emit(msg)
 
     async def commands(self, reader):
         while line := await reader.readline():
