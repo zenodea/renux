@@ -7,6 +7,7 @@ const adw = @import("adw");
 const glib = @import("glib");
 const gobject = @import("gobject");
 const themes = @import("../theme/themes.zig");
+const settings = @import("settings.zig");
 const stream = @import("../rex/stream.zig");
 const Rgb = @import("../theme/theme.zig").Rgb;
 
@@ -40,15 +41,84 @@ pub fn list(out: *std.ArrayList([:0]u8)) void {
     }.less);
 }
 
-/// Writes a theme as a Ghostty theme file.
-pub fn save(path: []const u8, bg: u32, fg: u32, cursor: u32, palette: [16]u32) bool {
+/// The background, the foreground, the cursor and the sixteen colors of the palette.
+const Set = [19]u32;
+
+/// Writes a theme as a Ghostty theme file, keeping what else the file `from` has.
+fn save(path: [:0]const u8, from: ?[:0]const u8, colors: Set) bool {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    out.print(gpa, "background = #{x:0>6}\nforeground = #{x:0>6}\ncursor-color = #{x:0>6}\n", .{ bg & 0xffffff, fg & 0xffffff, cursor & 0xffffff }) catch return false;
-    for (palette, 0..) |c, i| out.print(gpa, "palette = {d}=#{x:0>6}\n", .{ i, c & 0xffffff }) catch return false;
-    const z = gpa.dupeSentinel(u8, path, 0) catch return false;
-    defer gpa.free(z);
-    return glib.fileSetContents(z.ptr, @ptrCast(out.items.ptr), @intCast(out.items.len), null) != 0;
+    const old = if (from) |f| read(f) else null;
+    defer if (old) |text| gpa.free(text);
+    writeTheme(&out, old orelse "", colors) catch return false;
+    const target = settings.saveTarget(path) orelse return false;
+    defer gpa.free(target);
+    return glib.fileSetContents(target.ptr, @ptrCast(out.items.ptr), @intCast(out.items.len), null) != 0;
+}
+
+fn read(path: [:0]const u8) ?[]u8 {
+    var contents: [*]u8 = undefined;
+    var len: usize = 0;
+    if (glib.fileGetContents(path.ptr, &contents, &len, null) == 0) return null;
+    defer glib.free(contents);
+    return gpa.dupe(u8, contents[0..len]) catch null;
+}
+
+/// `old` with these colors: its lines that set one are changed in place, and its comments and
+/// everything else it sets stay. Colors it doesn't set go at the end.
+fn writeTheme(out: *std.ArrayList(u8), old: []const u8, colors: Set) !void {
+    var written: [19]bool = @splat(false);
+    var lines = std.mem.splitScalar(u8, old, '\n');
+    while (lines.next()) |raw| {
+        // What follows the last line's end.
+        if (raw.len == 0 and lines.peek() == null) break;
+        const at: ?usize = if (themes.Line.of(raw)) |line| switch (line.key) {
+            .background => 0,
+            .foreground => 1,
+            .cursor => 2,
+            .palette => if (line.index < 16) @as(usize, line.index) + 3 else null,
+        } else null;
+        const i = at orelse {
+            try out.print(gpa, "{s}\n", .{raw});
+            continue;
+        };
+        if (!written[i]) try writeColor(out, i, colors[i]);
+        written[i] = true;
+    }
+    for (colors, written, 0..) |c, done, i| if (!done) try writeColor(out, i, c);
+}
+
+fn writeColor(out: *std.ArrayList(u8), i: usize, c: u32) !void {
+    if (i < 3) {
+        const names = [_][]const u8{ "background", "foreground", "cursor-color" };
+        try out.print(gpa, "{s} = #{x:0>6}\n", .{ names[i], c & 0xffffff });
+    } else try out.print(gpa, "palette = {d}=#{x:0>6}\n", .{ i - 3, c & 0xffffff });
+}
+
+/// Copies a theme file from elsewhere into the themes folder, so it stays when the original is
+/// moved or deleted. Returns the copy's path, or null when it can't be made. The caller frees it.
+pub fn adopt(path: [:0]const u8) ?[:0]u8 {
+    const d = dir() orelse return null;
+    defer gpa.free(d);
+    if (std.mem.eql(u8, std.fs.path.dirname(path) orelse "", d)) return gpa.dupeSentinel(u8, path, 0) catch null;
+    const text = read(path) orelse return null;
+    defer gpa.free(text);
+    var clean: [96]u8 = undefined;
+    const name = fileName(&clean, std.fs.path.basename(path)) catch "Imported theme";
+    for (1..100) |n| {
+        const target = (if (n == 1)
+            std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ d, name }, 0)
+        else
+            std.fmt.allocPrintSentinel(gpa, "{s}/{s} {d}", .{ d, name, n }, 0)) catch return null;
+        if (read(target)) |there| {
+            defer gpa.free(there);
+            // Imported before: that copy is the one to use.
+            if (std.mem.eql(u8, there, text)) return target;
+        } else if (glib.fileTest(target.ptr, .{ .exists = true }) == 0 and
+            glib.fileSetContents(target.ptr, @ptrCast(text.ptr), @intCast(text.len), null) != 0) return target;
+        gpa.free(target);
+    }
+    return null;
 }
 
 /// Sixteen colors that suit a background: the usual hues, lighter on dark backgrounds.
@@ -203,9 +273,9 @@ pub fn open(parent: *gtk.Widget, path: ?[]const u8, start: stream.Colors, ctx: *
             // Saving under another theme's name would replace that theme.
             const same_file = if (ed.path) |old| std.mem.eql(u8, old, target) else false;
             if (!same_file and glib.fileTest(target.ptr, .{ .exists = true }) != 0) return ed.refuse("Another theme already has that name");
-            var palette: [16]u32 = undefined;
-            for (0..16) |i| palette[i] = ed.get(3 + i);
-            if (!save(target, ed.get(0), ed.get(1), ed.get(2), palette)) return ed.refuse("The theme couldn't be saved");
+            var chosen: Set = undefined;
+            for (&chosen, 0..) |*c, i| c.* = ed.get(i);
+            if (!save(target, ed.path, chosen)) return ed.refuse("The theme couldn't be saved");
             // A renamed theme leaves its old file behind no more.
             if (ed.path) |old| if (!same_file) {
                 _ = glib.unlink(old.ptr);
@@ -244,6 +314,16 @@ test "theme names become plain file names" {
     for (0..49) |i| @memcpy(long[i * 2 ..][0..2], "é");
     try std.testing.expectError(error.TooLong, fileName(&buf, &long));
     try std.testing.expectEqualStrings(long[0..96], try fileName(&buf, long[0..96]));
+}
+
+test "saving a theme keeps its comments and what Renux doesn't read" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var colors: Set = @splat(0xFF101010);
+    colors[1] = 0xFFe0e0e0;
+    try writeTheme(&out, "# Mine\nbackground = black\nselection-background = #333333\npalette = 200=#123456\npalette=0=#ffffff", colors);
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "# Mine\nbackground = #101010\nselection-background = #333333\npalette = 200=#123456\npalette = 0=#101010\nforeground = #e0e0e0\ncursor-color = #101010\npalette = 1=#101010\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out.items, "palette = 15=#101010\n"));
 }
 
 test "a regenerated palette keeps the background and foreground at its ends" {

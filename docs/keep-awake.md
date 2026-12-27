@@ -1,39 +1,28 @@
 # Keep awake while an agent is working
 
-Settings > Server > Agents has **Keep this computer awake while an agent is working**,
-off by default. The setting is saved as `keep-awake-while-working` in `settings.ini`.
-It uses the same bound switch helper and preferences group as the other Server settings.
+Renux can keep this computer from going to sleep while a coding agent is working. Turn on
+**Settings > Server > Agents > Keep this computer awake while an agent is working**. It is off
+by default.
 
-Renux holds one `gtk_application_inhibit` request with **suspend** and **idle** flags,
-not one per agent. A pane counts only when it has a current program-status record whose
-state is `working`. A known agent name, a progress bar or a stale state without its record
-is not enough. Blocked, done, failed, idle and missing statuses do not count. Programs
-reporting status are treated alike, including agents Renux doesn't recognize by name.
+## What counts as working
 
-All known panes in session views count, including background tabs, floating/minimized
-panes and other connected hosts. The active host, visible tab and notification settings
-do not narrow this search. Closed panes/sessions whose block details remain cached do not
-count. A disconnected host stops contributing until it reconnects; a detached block outside
-any session window is not a pane in this view model and does not contribute.
+- A pane counts while its program tells Rex that it is working. Any program that reports its
+  status this way counts, including agents Renux doesn't know by name. An agent's name or a
+  progress bar alone is not enough.
+- Every pane counts: background tabs, floating and minimized panes, and panes on the other
+  hosts you are connected to.
+- Agents that are blocked, done, failed or idle don't count. Neither do closed panes, or a host
+  that is disconnected, until it connects again.
 
-The request is released when no such pane remains, when the setting goes off (including
-an external settings-file change), when its host is removed/disconnects, or before the
-window closes. Release must happen on the window's close request: GTK has already cleared
-its inhibitor backend by application shutdown. Normal process exit also clears GTK's
-requests automatically. There is no logout or user-switch inhibitor.
+## When the computer can sleep again
 
-This asks the desktop; it cannot promise that a lid-close policy, manual suspend, forced
-sleep or an unsupported session manager will honour the request. A refused request is
-logged once per working interval; turning the setting off/on allows another attempt.
-Development builds log acquisition and release so transitions can be checked without
-actually suspending a machine.
+As soon as no agent is working, you turn the setting off, or you close Renux.
 
-## Checks
+## Limits
 
-- Unit tests cover working versus all other states, missing status, progress-only state,
-  an off setting, a background pane, disconnection and a closed session with cached status.
-- The settings round-trip test covers off by default and saving/reloading the enabled value.
-- An isolated KWin/Rex rig with two OSC-7501 stand-in agents checks one shared inhibitor,
-  release only after both stop, switch off/on, and a clean window close while working.
-- The rig has no real laptop/session-manager suspend policy. Actual prevention of physical
-  suspend or idle sleep must be checked on a desktop that supports GTK inhibition.
+Renux asks the desktop not to suspend or go idle. The desktop can still suspend when you close
+the lid, choose to suspend, or use one that doesn't support such requests. Logging out and
+switching users are not held up.
+
+If the desktop refuses, Renux asks again the next time an agent starts working, or when you
+turn the setting off and on.

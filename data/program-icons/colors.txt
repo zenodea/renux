@@ -10,6 +10,7 @@ aws FF9900
 azure 0078D4
 bat 31369E
 bazel 43A047
+browser 2575B7
 buildkite 14CC80
 bun 000000
 claude D97757
@@ -103,6 +104,7 @@ ranger 5B7FBF
 rclone 3F79AD
 redis FF4438
 render 000000
+rip 0D9488
 ripgrep A65A2E
 ruby CC342D
 rust 000000

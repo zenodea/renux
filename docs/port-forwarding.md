@@ -27,8 +27,8 @@ window or other Rex clients.
   it does not install or update it. Missing support produces a message, never an unforwarded
   remote-localhost browser launch.
 - Port discovery requires server API 15. It uses its own revision-15 control connection, leaving
-  the terminals' revision-10 connection unchanged. Older servers can still accept a typed
-  target if their CLI/server supports forwarding.
+  the terminals' revision-10 connection unchanged, and closes it once the list is in. Older
+  servers can still accept a typed target if their CLI/server supports forwarding.
 - Forwards bind only `127.0.0.1`, never a public interface. The destination is resolved on the
   pane's host. Only TCP is supported. This is local forwarding, not reverse forwarding.
 - Discovery is a snapshot when the picker opens. Reopen it to refresh. Rex only sees programs

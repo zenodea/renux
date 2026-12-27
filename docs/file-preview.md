@@ -2,17 +2,23 @@
 
 ## Implemented on `feat/files`
 
-- Ctrl+hover underlines detected paths; Ctrl+click shows a peek by the path: the file's name
+- Ctrl+click a Markdown file path or `file://` link to open it in a [Markdown block](blocks/markdown.md) beside the terminal. A source location such as `README.md:42` opens the reader at the text from that source line, regardless of how it wraps. For blank lines the reader looks for the next rendered text. Right-click → **Preview File** to peek without splitting. If the host lacks the Markdown plugin, Ctrl+click falls back to the peek.
+- Ctrl+hover underlines detected paths; for other files Ctrl+click shows a peek by the path: the file's name
   with its language's icon, its size, and thirteen lines with the named one in the middle, or a
   picture or a page of a PDF as tall as those lines. Web URLs still open the browser. OSC 8 `file://` links peek at files on the
   pane's host. The context menu's **Preview Selected Path** still opens the full preview.
 - In the peek, Enter opens a text file in an editor in a new pane to the right of the pane
   that named it, and Shift+Enter in a new window. A picture or a PDF goes to the desktop's own
   app for it, and a file with no peek to its list of apps. A file on this computer is
-  opened where it is; one on another host as a private copy under its own name. The editor is started by typing the **Editor command** setting
-  (`nvim +{line} {path}` by default) at the new pane's shell, so on a remote pane it runs on
-  that host and nothing is downloaded for it. The command gets the file's whole path, which
-  Rex reports as the download begins; a key pressed before that waits for it.
+  opened where it is; one on another host as a private copy. A picture's or PDF's copy ends in
+  the extension its content asks for (`x.html` that is really a PDF becomes `x.html.pdf`), so
+  its name can't choose the app. Renux keeps the last ten copies and removes them when it quits.
+  With the default **Editor command** (`nvim +{line} {path}`), Renux opens the file and line
+  in a new [Nvim block](blocks/nvim.md) on the pane's host. If that
+  host lacks the block plugin, the file is over 8 MiB, or you set a custom command,
+  Renux runs the command in a new shell there instead. A path that starts with `-` or `+` gets
+  `./` before it, so the editor can't take it for an option. Rex reports the whole path as the
+  download begins; a key pressed before that waits for it.
 - Coding agents link the files they mention, and most give the link a bare path such as
   `src/main.zig` or `src/main.zig#L42` and no scheme. Those are files on the pane's host and
   open the peek, like `file://` links. When only the path is the link, as in a tool's
@@ -60,8 +66,9 @@
     report permissions.
   - Cancelling, or a failure part-way, removes the file that was arriving and keeps the
     files that arrived whole. With nothing heard from the host for a minute it gives up.
-  - Progress is a toast that stays for as long as the download takes. The app's own
-    messages are now high priority, so they show ahead of it rather than waiting behind it.
+  - Progress is a line near the foot of the window for as long as the download takes, one
+    for each download under way and each with its own **Cancel**. Messages, and how a
+    download ended, show below the lines, so neither hides the other.
   - `zig build test-fetch` checks all of this against a disposable Rex server. In the hidden
     rig the peek, real Ctrl+D and Enter, the progress and closing messages, and a real click
     on Cancel were checked. **Show** (the desktop's files app) has not been tried.
@@ -74,7 +81,12 @@
 - Downloads are asynchronous and capped at **16 MiB of actual received data**, with a timeout
   and cancellation on dialog close or host removal. Bytes become visible only after normal
   server close. There is no persistent cache and no download during hover.
-- Inline previews show UTF-8 text up to **1 MiB** and PNG/JPEG/GIF images, with Fit/Actual Size.
+- A file is text if its first 64 KiB has no bytes that text never has. Color codes, form feeds
+  and stray bytes that aren't UTF-8 are fine: the peek leaves the codes out and shows a mark for
+  each such byte. The full preview shows the first **1 MiB** of a longer text.
+- Inline previews show PNG, JPEG, GIF, still WebP, BMP and ICO images, with Fit/Actual Size. WebP
+  needs a loader for it on this computer. TIFF, AVIF and HEIC are known as pictures and open in the
+  desktop's viewer, but aren't drawn here.
   Image headers are checked before worker-thread decoding: at most 16,384 pixels on either
   axis and 32 million pixels total. Binary/unsupported/oversized-to-render files offer
   **Open With…**; files over the transfer cap are not downloaded at all.

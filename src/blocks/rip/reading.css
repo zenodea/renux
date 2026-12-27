@@ -1,0 +1,31 @@
+.rip-view .rip-reading { margin: 14px 0 12px; padding: 5px 6px; border-radius: 12px; background: alpha(@accent_bg_color, 0.07); font-size: 0.92em; }
+.rip-view .rip-reading-bar .heading { margin-left: 6px; color: @accent_color; }
+.rip-view .rip-reading button.flat, .rip-view .rip-reading-bar button.flat { min-width: 18px; min-height: 26px; padding: 1px 4px; border-radius: 8px; }
+.rip-view .rip-reading button.flat:hover, .rip-view .rip-reading-bar button.flat:hover { background: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-reading .rip-chip { background: alpha(@accent_bg_color, 0.12); border-radius: 8px; }
+.rip-view button.rip-float { min-height: 28px; padding: 1px 11px; border-radius: 9px; font-size: 0.9em; font-weight: 600; color: @accent_fg_color; background: @accent_bg_color; box-shadow: 0 2px 7px alpha(black, 0.3); animation: rip-appear 150ms ease-out; }
+.rip-view button.rip-float:hover { background: mix(@accent_bg_color, white, 0.1); }
+.rip-view .rip-note { padding: 7px 7px 11px 13px; border: 1px solid @renux_stroke; border-radius: 12px; background: mix(@view_bg_color, @view_fg_color, 0.045); font-size: 0.94em; transition: border-color 100ms ease-out; }
+.rip-view .rip-note button.flat { min-height: 28px; min-width: 0; padding: 0 8px; border-radius: 8px; font-size: 0.9em; font-weight: 600; color: @renux_secondary; }
+.rip-view .rip-note button.flat:hover { color: @view_fg_color; background: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-note .rip-note-text { margin-right: 6px; }
+.rip-view .rip-note-field { margin-right: 6px; padding: 5px 8px; border: 1px solid @renux_stroke; border-radius: 8px; background: @view_bg_color; }
+.rip-view .rip-note.writing { border-color: alpha(@view_fg_color, 0.3); }
+.rip-view .rip-badge { min-width: 22px; min-height: 22px; padding: 0; margin: 0; border: none; border-radius: 11px; box-shadow: none; font-size: 0.78em; font-weight: 700; color: @view_bg_color; }
+.rip-view .rip-plus-note { min-width: 26px; min-height: 26px; padding: 0; border-radius: 8px; color: @renux_secondary; }
+.rip-view .rip-plus-note:hover { color: @view_fg_color; background: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-below.md-review { padding: 0; border: none; background: none; }
+.rip-view .rip-below .rip-note { margin: 12px 0 4px; }
+.rip-view .rip-away { padding: 0; color: @renux_secondary; }
+.rip-view button.rip-badge.n1, .rip-view .n1 .rip-badge { background: mix(@yellow_4, @view_fg_color, 0.34); }
+.rip-view button.rip-badge.n2, .rip-view .n2 .rip-badge { background: mix(@blue_3, @view_fg_color, 0.34); }
+.rip-view button.rip-badge.n3, .rip-view .n3 .rip-badge { background: mix(#d56199, @view_fg_color, 0.34); }
+.rip-view button.rip-badge.n4, .rip-view .n4 .rip-badge { background: mix(#2190a4, @view_fg_color, 0.34); }
+.rip-view button.rip-badge.n5, .rip-view .n5 .rip-badge { background: mix(@purple_2, @view_fg_color, 0.34); }
+.rip-view button.rip-badge.n6, .rip-view .n6 .rip-badge { background: mix(@orange_3, @view_fg_color, 0.34); }
+.rip-view .lit1 > :first-child { background: alpha(#c88800, 0.28); box-shadow: 0 0 0 5px alpha(#c88800, 0.28); border-radius: 3px; }
+.rip-view .lit2 > :first-child { background: alpha(#3584e4, 0.28); box-shadow: 0 0 0 5px alpha(#3584e4, 0.28); border-radius: 3px; }
+.rip-view .lit3 > :first-child { background: alpha(#d56199, 0.28); box-shadow: 0 0 0 5px alpha(#d56199, 0.28); border-radius: 3px; }
+.rip-view .lit4 > :first-child { background: alpha(#2190a4, 0.28); box-shadow: 0 0 0 5px alpha(#2190a4, 0.28); border-radius: 3px; }
+.rip-view .lit5 > :first-child { background: alpha(#9141ac, 0.28); box-shadow: 0 0 0 5px alpha(#9141ac, 0.28); border-radius: 3px; }
+.rip-view .lit6 > :first-child { background: alpha(#ed5b00, 0.28); box-shadow: 0 0 0 5px alpha(#ed5b00, 0.28); border-radius: 3px; }

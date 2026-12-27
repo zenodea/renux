@@ -267,9 +267,9 @@ pub const Upload = struct {
         const done = control.Callback.of(Upload, u, reserved);
         const method = "com.superlogical.terminal.upload_begin";
         if (u.files.len == 1) {
-            u.ctl.?.call(method, .{ .session_id = u.session_id, .block_id = u.block_id, .args = .{ .ref = ref_id, .name = name, .size = u.size } }, done);
+            u.ctl.?.call(method, .{ .session_id = u.session_id, .block_id = u.block_id, .args = .{ .ref = ref_id, .name = json.Text{ .bytes = name }, .size = u.size } }, done);
         } else {
-            u.ctl.?.call(method, .{ .session_id = u.session_id, .block_id = u.block_id, .args = .{ .ref = ref_id, .name = name, .size = u.size, .batch = @as([]const u8, &u.batch), .index = u.index, .count = u.files.len } }, done);
+            u.ctl.?.call(method, .{ .session_id = u.session_id, .block_id = u.block_id, .args = .{ .ref = ref_id, .name = json.Text{ .bytes = name }, .size = u.size, .batch = @as([]const u8, &u.batch), .index = u.index, .count = u.files.len } }, done);
         }
     }
 

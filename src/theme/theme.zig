@@ -90,7 +90,7 @@ pub const Palette = struct {
             .content = fg,
             .content_secondary = bg.mix(fg, r[5]),
             .accent = accent,
-            .on_accent = if (accent.luma() > 0.5) bg.mix(Rgb.of(0), 0.6) else Rgb.of(0xffffff),
+            .on_accent = if (accent.luma() > 0.5) (if (dark) bg else fg).mix(Rgb.of(0), 0.6) else Rgb.of(0xffffff),
             .danger = Rgb.of(p[1]),
             .success = Rgb.of(p[2]),
             .warning = Rgb.of(p[3]),
@@ -164,6 +164,13 @@ test "a dark theme gives a dark palette with surfaces just above the canvas" {
     var w: std.Io.Writer = .fixed(&buf);
     try p.css(&w);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "@define-color accent_bg_color #4fe3c1;") != null);
+}
+
+test "text on a bright accent is dark in a light theme too" {
+    for ([_]Colors{ .{ .bg = 0xeff1f5, .fg = 0x4c4f69, .cursor = 0xdc8a78 }, .{ .bg = 0x121212, .fg = 0xd8d8d8, .cursor = 0xff7eb6 } }) |c| {
+        const p = Palette.from(c);
+        try std.testing.expect(@import("../terminal/termview.zig").contrast(p.on_accent.pack(), p.accent.pack()) >= 4.5);
+    }
 }
 
 test "a color packs back to the number it came from" {

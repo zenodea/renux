@@ -25,6 +25,8 @@ const Server = @import("../rex/server.zig").Server;
 
 const popmotion = @import("popmotion.zig");
 const gpa = std.heap.c_allocator;
+/// The largest file an Nvim block opens; see `scripts/rex_blocks/nvim/editor.py`.
+const nvim_limit = 8 * 1024 * 1024;
 /// How many of a file's lines the peek has room for. A picture gets the same room.
 const shown_lines = 13;
 /// The peek on screen, or about to be. A second one takes its place.
@@ -35,18 +37,47 @@ var closing: ?*Peek = null;
 /// Shows the peek by `at`, a place in `parent`. `target` is a path as the pane wrote it, with
 /// `:LINE` after it when the pane named a line.
 pub fn show(parent: *gtk.Widget, at: gdk.Rectangle, server: *Server, sid: []const u8, bid: []const u8, target: []const u8) void {
+    showFrom(parent, at, server, sid, bid, target, .terminal);
+}
+
+pub fn showFrom(parent: *gtk.Widget, at: gdk.Rectangle, server: *Server, sid: []const u8, bid: []const u8, target: []const u8, source: enum { terminal, block }) void {
     if (open) |old| old.dismiss();
     const where = split(target);
     if (where.path.len == 0) return;
     const p = Peek.create(parent, at, server, sid, bid, where.path, where.line) catch return;
     open = p;
-    p.transfer = download.Download.start(server, sid, bid, where.path, .{ .ctx = p, .finished = Peek.received, .located = Peek.located }) catch {
+    if (source == .block) {
+        p.by_block = true;
+        p.refresh();
+    }
+    p.transfer = download.Download.start(server, sid, bid, where.path, .{ .ctx = p, .finished = Peek.received, .located = Peek.located, .by_block = p.by_block }) catch {
         p.fail("Connect to this host to look at the file");
         return;
     };
     // A file nearby arrives before anyone could read "Loading", so the peek waits a moment
     // and opens with the file already in it. A slow one opens empty.
     p.timer = glib.timeoutAdd(120, &Peek.waited, p);
+}
+
+/// The copies of remote files given to other apps, the oldest first.
+var copies: std.ArrayList([:0]u8) = .empty;
+const max_copies = 10;
+
+/// Removes a copy and the folder made for it, and frees its path.
+fn removeCopy(path: [:0]u8) void {
+    _ = glib.unlink(path.ptr);
+    // The folder's path is what comes before the last slash.
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |slash| {
+        path[slash] = 0;
+        _ = glib.rmdir(path.ptr);
+    }
+    gpa.free(path);
+}
+
+/// Renux is quitting: the copies of remote files go with it.
+pub fn shutdown() void {
+    for (copies.items) |path| removeCopy(path);
+    copies.clearAndFree(gpa);
 }
 
 /// Takes down the peek of a widget that is going away.
@@ -109,6 +140,8 @@ const Peek = struct {
     /// Brings the file to this computer, when it is on another.
     bring: *gtk.Button,
     transfer: ?*download.Download = null,
+    /// The link is a block's own, which its plugin reads and vouches for.
+    by_block: bool = false,
     /// What Rex said when the path turned out not to be a file it could read, kept while the
     /// peek asks whether it is a folder.
     refused: ?[]u8 = null,
@@ -245,7 +278,11 @@ const Peek = struct {
         p.popped = true;
         p.pop.popup();
         // Its keys come by way of whatever in it has the keyboard.
-        _ = p.pop.as(gtk.Widget).childFocus(.tab_forward);
+        if (p.pop.as(gtk.Widget).childFocus(.tab_forward) == 0) {
+            // Escape still dismisses a loading or refused preview with no actions.
+            p.body.as(gtk.Widget).setFocusable(1);
+            _ = p.body.as(gtk.Widget).grabFocus();
+        }
         p.watch();
     }
 
@@ -390,12 +427,12 @@ const Peek = struct {
 
     /// Whether there is something on another machine to bring to this computer.
     fn brings(p: *const Peek) bool {
-        return !p.onThisComputer() and !(p.kind == .failed and p.resolved == null);
+        return !p.by_block and !p.onThisComputer() and !(p.kind == .failed and p.resolved == null);
     }
 
     /// The buttons say what the keys do for this file.
     fn refresh(p: *Peek) void {
-        const missing = p.kind == .failed and p.resolved == null;
+        const missing = if (p.by_block) !p.validated() else p.kind == .failed and p.resolved == null;
         const editing = p.edits();
         const folder = p.kind == .folder;
         var buf: [96]u8 = undefined;
@@ -403,7 +440,7 @@ const Peek = struct {
         const text: [:0]const u8 = if (folder) (if (p.onThisComputer()) "Open" else "Download") else if (editing) std.fmt.bufPrintSentinel(&buf, "Open in {s}", .{editorName()}, 0) catch "Open in Editor" else if (p.viewed()) "Open" else "Open With…";
         p.primary_label.setText(text.ptr);
         p.primary.as(gtk.Widget).setSensitive(@intFromBool(!missing));
-        offer(p.second, editing);
+        offer(p.second, editing and !missing);
         offer(p.bring, p.brings() and !folder);
     }
 
@@ -433,7 +470,8 @@ const Peek = struct {
         if (p.gone) return;
         // What Rex never found may be a folder, which it doesn't send.
         const data = bytes orelse {
-            if (p.resolved == null) p.askFolder(detail) else p.fail(detail);
+            // A block's link that was refused isn't a request to enumerate a folder.
+            if (!p.by_block and p.resolved == null) p.askFolder(detail) else p.fail(detail);
             return p.resumeLater();
         };
         p.resumeLater();
@@ -441,11 +479,13 @@ const Peek = struct {
         p.meta.setText(sizeText(&buf, data.len).ptr);
         // Kept for the worker that draws a picture, and for the copy another app is given.
         p.data = glib.Bytes.new(data.ptr, data.len);
-        if (preview.imageSize(data)) |size| {
-            if (size[0] > 0 and size[1] > 0 and size[0] <= 16384 and size[1] <= 16384 and @as(u64, size[0]) * size[1] <= 32 * 1024 * 1024) return p.draw(.image);
-        }
+        if (preview.canShow(data)) return p.draw(.image);
         if (pdf.supported and pdf.isPdf(data)) return p.draw(.pdf);
-        if (preview.isText(data)) {
+        if (preview.imageExt(data) != null) {
+            // The desktop's own viewer may still show it.
+            p.kind = .image;
+            p.setBody(message("This picture can't be shown here"));
+        } else if (preview.isText(data)) {
             p.kind = .text;
             p.showLines(data);
         } else {
@@ -543,7 +583,8 @@ const Peek = struct {
             p.meta.setText(text.ptr);
         } else {
             const what: []const u8 = if (p.kind == .pdf) "This PDF couldn't be read" else "This picture couldn't be read";
-            p.kind = .other;
+            // A picture is still one for the desktop's viewer.
+            if (p.kind == .pdf) p.kind = .other;
             p.picture = null;
             p.setBody(message(what));
         }
@@ -558,20 +599,19 @@ const Peek = struct {
         p.server.listDir(p.sid, p.bid, p.path, true, .{ .ctx = p, .done = listed });
     }
 
-    fn listed(ctx: *anyopaque, path: []const u8, names: []const []const u8, files: []const bool, readable: bool) void {
+    fn listed(ctx: *anyopaque, path: []const u8, names: []const []const u8, files: []const bool, status: Server.DirStatus, truncated: bool) void {
         const p: *Peek = @ptrCast(@alignCast(ctx));
         defer p.unref();
         p.listing = false;
         if (p.gone) return;
         defer p.resumeLater();
-        if (!readable) return p.fail(p.refused orelse "Can't read this file: check the path and permissions");
+        if (status != .ok) return p.fail(p.refused orelse "Can't read this file: check the path and permissions");
         p.resolved = gpa.dupe(u8, path) catch null;
         p.kind = .folder;
         p.icon.setDrawFunc(&drawFolder, null, null);
         p.icon.as(gtk.Widget).queueDraw();
         var buf: [32]u8 = undefined;
-        // A listing as long as Rex was asked for may not be all of it.
-        const more = if (names.len >= Server.dir_limit) "+" else "";
+        const more = if (truncated) "+" else "";
         const count: [:0]const u8 = std.fmt.bufPrintSentinel(&buf, "{d}{s} {s}", .{ names.len, more, if (names.len == 1) "item" else "items" }, 0) catch "";
         p.meta.setText(count.ptr);
         p.showFolder(names, files, more);
@@ -696,10 +736,12 @@ const Peek = struct {
             gutter.setXalign(1);
             row.append(gutter.as(gtk.Widget));
             const code = label("", "monospace");
-            const shown = clip(text[@min(indent, text.len)..], 300);
-            if (highlight.markup(gpa, shown, lang, tints)) |marked| {
-                defer gpa.free(marked);
-                code.setMarkup(marked.ptr);
+            if (printable(gpa, fetch.clip(text[@min(indent, text.len)..], 1000))) |clean| {
+                defer gpa.free(clean);
+                if (highlight.markup(gpa, fetch.clip(clean, 300), lang, tints)) |marked| {
+                    defer gpa.free(marked);
+                    code.setMarkup(marked.ptr);
+                } else |_| {}
             } else |_| {}
             code.setEllipsize(.end);
             code.as(gtk.Widget).setHexpand(1);
@@ -754,8 +796,15 @@ const Peek = struct {
         p.dismiss();
     }
 
+    fn validated(p: *const Peek) bool {
+        return p.data != null and p.resolved != null;
+    }
+
     fn run(p: *Peek, how: How) void {
         if (p.gone or !p.server.isLive()) return;
+        // Do not queue Enter or act on the raw link before its host accepts
+        // it and every chunk has been checked against the same file.
+        if (p.by_block and !p.validated()) return;
         if (p.kind == .failed and p.resolved == null) return;
         if (p.kind == .folder and !p.onThisComputer()) return p.save();
         const editing = p.edits();
@@ -813,9 +862,8 @@ const Peek = struct {
     }
 
     /// The file as an app on this computer can open it: the file itself when the pane is on
-    /// this computer, and otherwise a copy under its own name, in a folder of its own that
-    /// only this user can read. The copy is left for the system to clear away, as the app
-    /// may go on reading it.
+    /// this computer, and otherwise a copy in a folder of its own that only this user can read.
+    /// The app may go on reading the copy, so it stays until ten newer ones or Renux quitting.
     fn fileHere(p: *Peek) ?*gio.File {
         if (p.onThisComputer()) if (p.resolved) |whole| {
             const z = gpa.dupeSentinel(u8, whole, 0) catch return null;
@@ -826,28 +874,44 @@ const Peek = struct {
         const dir = glib.Dir.makeTmp("renux-peek-XXXXXX", null) orelse return null;
         defer glib.free(dir);
         const base = if (std.mem.lastIndexOfScalar(u8, p.path, '/')) |slash| p.path[slash + 1 ..] else p.path;
-        const to = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ std.mem.span(dir), base }, 0) catch return null;
-        defer gpa.free(to);
         const raw = data.getData(null) orelse "";
-        if (glib.fileSetContents(to.ptr, raw, @intCast(data.getSize()), null) == 0) return null;
+        const ext: ?[]const u8 = switch (p.kind) {
+            .image => preview.imageExt(raw[0..data.getSize()]),
+            .pdf => "pdf",
+            else => null,
+        };
+        copies.ensureUnusedCapacity(gpa, 1) catch return null;
+        const to = copyPath(gpa, std.mem.span(dir), base, ext) catch return null;
+        if (glib.fileSetContents(to.ptr, raw, @intCast(data.getSize()), null) == 0) {
+            removeCopy(to);
+            return null;
+        }
+        if (copies.items.len >= max_copies) removeCopy(copies.orderedRemove(0));
+        copies.appendAssumeCapacity(to);
         return gio.File.newForPath(to.ptr);
     }
 
-    /// Starts the editor by typing its command at the shell of a new pane to the right of
-    /// this one, or of a new window.
+    /// The default editor prefers an Nvim block. Keep the shell command for other hosts.
     fn edit(p: *Peek, how: How) void {
-        const cmd = command(gpa, settings.current.editor_command, p.resolved orelse p.path, p.line) catch return;
+        const path = p.resolved orelse p.path;
+        const template = editorTemplate(settings.current.editor_command);
+        const cmd = command(gpa, template, path, p.line) catch return;
         defer gpa.free(cmd);
         // Without the whole path, the folder the pane is in is where the path makes sense.
         const folder: ?[]const u8 = if (p.resolved == null and p.path[0] != '/' and p.path[0] != '~') if (p.server.blockInfo(p.bid)) |info| info.folder else null else null;
         var buf: [4096]u8 = undefined;
-        const dir = if (folder) |f| Server.folderPath(&buf, f) else null;
+        const dir = if (folder) |f| p.server.ownFolder(&buf, f) else null;
         const typed = if (dir) |d| blk: {
             const there = quoted(gpa, d) catch return;
             defer gpa.free(there);
             break :blk std.mem.concat(gpa, u8, &.{ "cd ", there, " && ", cmd, "\r" }) catch return;
         } else std.mem.concat(gpa, u8, &.{ cmd, "\r" }) catch return;
         defer gpa.free(typed);
+        // Files too big to preview can also exceed the editor block's open limit.
+        const fits = p.kind != .failed and (if (p.data) |d| d.getSize() <= nvim_limit else true);
+        if (fits and std.mem.eql(u8, template, settings.default_editor)) {
+            return p.server.openNvim(p.sid, p.bid, how == .window, path, p.line, typed);
+        }
         switch (how) {
             .beside => p.server.newSplitRunning(p.sid, p.bid, true, typed),
             .window => p.server.newWindowRunning(p.sid, typed),
@@ -1036,9 +1100,14 @@ fn looksLikePdf(path: []const u8) bool {
     return pdf.supported and std.ascii.endsWithIgnoreCase(path, ".pdf");
 }
 
+fn editorTemplate(setting: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, setting, " ");
+    return if (trimmed.len == 0 or std.mem.eql(u8, trimmed, settings.default_editor)) settings.default_editor else setting;
+}
+
 /// The editor as the button names it: the command's first word, without its folder.
 fn editorName() []const u8 {
-    var words = std.mem.tokenizeScalar(u8, settings.current.editor_command, ' ');
+    var words = std.mem.tokenizeScalar(u8, editorTemplate(settings.current.editor_command), ' ');
     const first = words.next() orelse return "Editor";
     return if (std.mem.lastIndexOfScalar(u8, first, '/')) |slash| first[slash + 1 ..] else first;
 }
@@ -1081,12 +1150,43 @@ fn sharedIndent(lines: []const []const u8) usize {
     return shared orelse 0;
 }
 
-/// At most `max` bytes of a line, cut between characters.
-fn clip(text: []const u8, max: usize) []const u8 {
-    if (text.len <= max) return text;
-    var end = max;
-    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-    return text[0..end];
+/// A piece of a line as a label can show it: without color codes and other control characters,
+/// and with a mark for each byte that isn't UTF-8.
+fn printable(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c == 0x1b and i + 1 < text.len and text[i + 1] == '[') {
+            // Parameters, then the letter that ends the code.
+            i += 2;
+            while (i < text.len and text[i] >= 0x20 and text[i] < 0x40) i += 1;
+            if (i < text.len and text[i] >= 0x40 and text[i] < 0x7f) i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const valid = i + len <= text.len and std.unicode.utf8ValidateSlice(text[i..][0..len]);
+        if (!valid) {
+            try out.appendSlice(a, "\u{FFFD}");
+            i += 1;
+            continue;
+        }
+        if (c == '\t' or (c >= 32 and c != 127)) try out.appendSlice(a, text[i..][0..len]);
+        i += len;
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// Where a copy of a remote file goes. The app that opens it is chosen by its name, and the name
+/// comes from another machine, so the content's own extension goes last when it is known.
+fn copyPath(a: std.mem.Allocator, dir: []const u8, base: []const u8, ext: ?[]const u8) ![:0]u8 {
+    const own = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[dot + 1 ..] else "";
+    const want = ext orelse own;
+    const same = std.ascii.eqlIgnoreCase(own, want) or
+        (std.mem.eql(u8, want, "jpg") and std.ascii.eqlIgnoreCase(own, "jpeg")) or
+        (std.mem.eql(u8, want, "tiff") and std.ascii.eqlIgnoreCase(own, "tif"));
+    return std.fmt.allocPrintSentinel(a, "{s}/{s}{s}{s}", .{ dir, base, if (same) "" else ".", if (same) "" else want }, 0);
 }
 
 const sizeText = fetch.sizeText;
@@ -1108,14 +1208,17 @@ fn quoted(a: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 /// The editor's command for a file: `{path}` and `{line}` in the setting are filled in, and
-/// a setting that names no `{path}` gets the path after it.
+/// a setting that names no `{path}` gets the path after it. A path that starts like an option
+/// gets `./` before it, as editors run commands given that way.
 fn command(a: std.mem.Allocator, template: []const u8, path: []const u8, line: ?u32) ![]u8 {
-    const q = try quoted(a, path);
+    const option = path.len > 0 and (path[0] == '-' or path[0] == '+');
+    const safe = try std.mem.concat(a, u8, &.{ if (option) "./" else "", path });
+    defer a.free(safe);
+    const q = try quoted(a, safe);
     defer a.free(q);
     var number: [16]u8 = undefined;
     const n = std.fmt.bufPrint(&number, "{d}", .{line orelse 1}) catch unreachable;
-    const base = if (std.mem.trim(u8, template, " ").len == 0) "nvim +{line} {path}" else template;
-    const with_line = try std.mem.replaceOwned(u8, a, base, "{line}", n);
+    const with_line = try std.mem.replaceOwned(u8, a, template, "{line}", n);
     defer a.free(with_line);
     if (std.mem.indexOf(u8, with_line, "{path}") == null) return std.mem.concat(a, u8, &.{ with_line, " ", q });
     return std.mem.replaceOwned(u8, a, with_line, "{path}", q);
@@ -1130,7 +1233,9 @@ test "a path and the line named after it" {
 
 test "the editor's command quotes the path and names the line" {
     const a = std.testing.allocator;
-    const plain = try command(a, "nvim +{line} {path}", "src/main.zig", 42);
+    try std.testing.expectEqualStrings(settings.default_editor, editorTemplate("   "));
+    try std.testing.expectEqualStrings(" nvim -u NONE {path}", editorTemplate(" nvim -u NONE {path}"));
+    const plain = try command(a, settings.default_editor, "src/main.zig", 42);
     defer a.free(plain);
     try std.testing.expectEqualStrings("nvim +42 src/main.zig", plain);
     const spaced = try command(a, "nvim +{line} {path}", "~/my notes/it's.md", null);
@@ -1139,6 +1244,37 @@ test "the editor's command quotes the path and names the line" {
     const bare = try command(a, "hx", "a.txt", 7);
     defer a.free(bare);
     try std.testing.expectEqualStrings("hx a.txt", bare);
+    for ([_][2][]const u8{
+        .{ "+!x", "hx './+!x'" },
+        .{ "-c", "hx ./-c" },
+        .{ "--cmd=foo", "hx ./--cmd=foo" },
+    }) |case| {
+        const odd = try command(a, "hx", case[0], null);
+        defer a.free(odd);
+        try std.testing.expectEqualStrings(case[1], odd);
+    }
+}
+
+test "a line without what a label can't show" {
+    const a = std.testing.allocator;
+    const clean = try printable(a, "\x1b[1;31mred\x1b[0m\tna\xefve\x0c \u{4e16}\x1b[3");
+    defer a.free(clean);
+    try std.testing.expectEqualStrings("red\tna\u{FFFD}ve \u{4e16}", clean);
+}
+
+test "a remote file's copy is named for its content" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?[]const u8, [:0]const u8 }{
+        .{ "x.html", "pdf", "d/x.html.pdf" },
+        .{ "a.PNG", "png", "d/a.PNG" },
+        .{ "a.jpeg", "jpg", "d/a.jpeg" },
+        .{ "shot", "webp", "d/shot.webp" },
+        .{ "notes.html", null, "d/notes.html" },
+    }) |case| {
+        const path = try copyPath(a, "d", case[0], case[1]);
+        defer a.free(path);
+        try std.testing.expectEqualStrings(case[2], path);
+    }
 }
 
 test "the lines a peek shows" {
@@ -1158,7 +1294,7 @@ test "the lines a peek shows" {
     try std.testing.expectEqual(@as(u32, 40), excerpt(long, 39).last);
     try std.testing.expectEqual(@as(u32, 1), excerpt(long, 3).first);
     try std.testing.expectEqual(@as(u32, 13), excerpt(long, 3).last);
-    try std.testing.expectEqualStrings("né", clip("néé", 4));
+    try std.testing.expectEqualStrings("né", fetch.clip("néé", 4));
     try std.testing.expectEqual(@as(usize, 4), sharedIndent(&.{ "        a", "", "    b", "   " }));
     try std.testing.expectEqual(@as(usize, 0), sharedIndent(&.{ "", "" }));
 }

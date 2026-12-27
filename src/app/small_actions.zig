@@ -4,7 +4,6 @@ const gtk = @import("gtk");
 const adw = @import("adw");
 const App = @import("app.zig").App;
 const Host = @import("app.zig").Host;
-const Server = @import("../rex/server.zig").Server;
 const settings = @import("../settings/settings.zig");
 const filterdialog = @import("../ui/filterdialog.zig");
 const paths = @import("../terminal/paths.zig");
@@ -53,7 +52,7 @@ test "muting one tab only silences blocks placed in that tab" {
     defer parsed.deinit();
     const v = (try @import("../rex/view.zig").parse(parsed.value)).?;
     defer v.destroy();
-    var server: Server = .{ .url = &.{}, .client_label = &.{} };
+    var server: @import("../rex/server.zig").Server = .{ .url = &.{}, .client_label = &.{} };
     defer server.views.deinit(t);
     try server.views.put(t, "s", v);
     var host: Host = .{ .app = undefined, .label = &.{}, .server = &server, .workspace = undefined, .page = undefined, .shot = undefined };
@@ -64,26 +63,29 @@ test "muting one tab only silences blocks placed in that tab" {
     try std.testing.expect(!muted(&host, "closed"));
 }
 
-const HostChoice = struct { server: *Server, serial: usize };
+const HostChoice = @import("app.zig").HostRef;
 
 const Picker = struct {
     app: *App,
     parts: filterdialog.Parts,
-    server: ?*Server = null,
+    of: enum { hosts, sessions, tabs, links },
+    /// The pane being moved, or whose links these are. For a pane being moved, its session too.
     block: ?[]u8 = null,
+    session: ?[]u8 = null,
     items: std.ArrayList(Item) = .empty,
 
     const Item = struct {
         row: *gtk.ListBoxRow,
         haystack: []u8,
         host: ?HostChoice,
+        /// The link, or the id of the session or tab.
         url: ?[:0]u8,
         cell: [2]u16,
     };
 
-    fn create(a: *App, title: [:0]const u8, placeholder: [:0]const u8) ?*Picker {
+    fn create(a: *App, of: @FieldType(Picker, "of"), title: [:0]const u8, placeholder: [:0]const u8) ?*Picker {
         const p = gpa.create(Picker) catch return null;
-        p.* = .{ .app = a, .parts = filterdialog.build(title, placeholder, 560, 460, "goto") };
+        p.* = .{ .app = a, .of = of, .parts = filterdialog.build(title, placeholder, 560, 460, "goto") };
         filterdialog.onQuery(p.parts.entry, *Picker, &changed, p);
         _ = gtk.SearchEntry.signals.activate.connect(p.parts.entry, *Picker, &enter, p, .{});
         _ = gtk.SearchEntry.signals.stop_search.connect(p.parts.entry, *Picker, &stop, p, .{});
@@ -93,8 +95,7 @@ const Picker = struct {
     }
 
     fn add(p: *Picker, title: []const u8, detail: []const u8, kind: [:0]const u8, host: ?HostChoice, url: ?[:0]const u8, cell: [2]u16) void {
-        const hay = std.fmt.allocPrint(gpa, "{s} {s} {s}", .{ title, detail, kind }) catch return;
-        for (hay) |*c| c.* = std.ascii.toLower(c.*);
+        const hay = filterdialog.searchText(gpa, &.{ title, detail, kind }) catch return;
         const target = if (url) |u| gpa.dupeSentinel(u8, u, 0) catch {
             gpa.free(hay);
             return;
@@ -148,30 +149,31 @@ const Picker = struct {
     }
 
     fn filter(p: *Picker) void {
-        var first: ?*gtk.ListBoxRow = null;
-        for (p.items.items) |it| {
-            const show = filterdialog.matchesWords(it.haystack, filterdialog.query(p.parts.entry));
-            it.row.as(gtk.Widget).setVisible(@intFromBool(show));
-            if (show and first == null) first = it.row;
-        }
-        p.parts.list.selectRow(first);
+        filterdialog.filter(p.parts.list, p.items.items, filterdialog.query(p.parts.entry));
     }
 
     fn pick(p: *Picker, row: *gtk.ListBoxRow) void {
         for (p.items.items) |it| if (it.row == row) {
-            for (p.app.hosts.items) |h| {
-                if (it.host) |choice| {
-                    if (h.server != choice.server or h.serial != choice.serial) continue;
-                    p.app.selectHost(h);
-                    p.app.rebuildSidebar();
-                } else if (h.server == p.server) {
-                    if (h.workspace.paneOf(p.block.?)) |pane| pane.term.previewLink(it.url.?, it.cell);
-                } else continue;
-                break;
-            }
+            if (it.host) |choice| if (p.app.liveHost(choice)) |h| p.open(h, it);
             _ = p.parts.dialog.close();
             return;
         };
+    }
+
+    fn open(p: *Picker, h: *Host, it: Item) void {
+        switch (p.of) {
+            .hosts => {
+                p.app.selectHost(h);
+                p.app.rebuildSidebar();
+            },
+            .sessions => p.app.openSession(h, it.url.?),
+            .tabs => {
+                const v = h.server.sessionView(p.session.?) orelse return;
+                const w = v.window(it.url.?) orelse return;
+                _ = p.app.moveBlockToTab(h.server, p.session.?, p.block.?, w);
+            },
+            .links => if (h.workspace.paneOf(p.block.?)) |pane| pane.term.previewLink(it.url.?, it.cell),
+        }
     }
 
     fn changed(_: *gtk.SearchEntry, p: *Picker) callconv(.c) void {
@@ -193,14 +195,52 @@ const Picker = struct {
         }
         p.items.deinit(gpa);
         if (p.block) |b| gpa.free(b);
+        if (p.session) |s| gpa.free(s);
         gpa.destroy(p);
     }
 };
 
 fn switchHost(a: *App) void {
-    const p = Picker.create(a, "Switch Host", "Find a host") orelse return;
-    for (a.hosts.items) |h| p.add(h.label, h.server.url, "Host", .{ .server = h.server, .serial = h.serial }, null, .{ 0, 0 });
+    const p = Picker.create(a, .hosts, "Switch Host", "Find a host") orelse return;
+    for (a.hosts.items) |h| p.add(h.label, h.server.url, "Host", App.refHost(h), null, .{ 0, 0 });
     p.present();
+}
+
+/// Every host's sessions, each opened on the host it is on.
+pub fn switchSession(a: *App) void {
+    const p = Picker.create(a, .sessions, "Switch Session", "Find a session") orelse return;
+    for (a.hosts.items) |h| for (h.server.sessions.items) |session| {
+        const id = gpa.dupeSentinel(u8, session.id, 0) catch continue;
+        defer gpa.free(id);
+        p.add(if (session.label.len > 0) session.label else session.id, h.label, "Session", App.refHost(h), id, .{ 0, 0 });
+    };
+    p.present();
+}
+
+/// Asks which tab the focused pane moves to. The answer moves that pane to that tab, whatever
+/// has the keyboard by then and whichever tabs have come or gone.
+pub fn pickTab(a: *App) bool {
+    const t = a.target() orelse return false;
+    const h = a.current orelse return false;
+    const v = t[0].sessionView(t[1]) orelse return false;
+    const own = v.windowOf(t[2]);
+    if (v.windows.len < 2) {
+        a.toast("This session has no other tab");
+        return true;
+    }
+    const p = Picker.create(a, .tabs, "Move Pane to Tab", "Find a tab") orelse return false;
+    p.block = gpa.dupe(u8, t[2]) catch null;
+    p.session = gpa.dupe(u8, t[1]) catch null;
+    if (p.block != null and p.session != null) for (v.windows, 1..) |*w, n| {
+        if (w == own) continue;
+        const id = gpa.dupeSentinel(u8, w.id, 0) catch continue;
+        defer gpa.free(id);
+        var buf: [256]u8 = undefined;
+        var place: [32]u8 = undefined;
+        p.add(App.rowTitle(h, &buf, w, v), std.fmt.bufPrint(&place, "Tab {d}", .{n}) catch "", "Tab", App.refHost(h), id, .{ 0, 0 });
+    };
+    p.present();
+    return true;
 }
 
 fn removeHost(a: *App) void {
@@ -211,18 +251,16 @@ fn removeHost(a: *App) void {
         fn answered(_: *adw.AlertDialog, response: [*:0]const u8, c: *@This()) callconv(.c) void {
             defer gpa.destroy(c);
             if (!std.mem.eql(u8, std.mem.span(response), "remove")) return;
-            for (c.app.hosts.items) |host| if (host.server == c.host.server and host.serial == c.host.serial) {
-                for (settings.current.hosts.items, 0..) |saved, n| if (std.mem.eql(u8, saved.url, host.server.url)) {
-                    settings.removeHost(n);
-                    break;
-                };
-                c.app.removeHost(host);
-                return;
+            const host = c.app.liveHost(c.host) orelse return;
+            for (settings.current.hosts.items, 0..) |saved, n| if (std.mem.eql(u8, saved.url, host.server.url)) {
+                settings.removeHost(n);
+                break;
             };
+            c.app.removeHost(host);
         }
     };
     const c = gpa.create(Ctx) catch return;
-    c.* = .{ .app = a, .host = .{ .server = h.server, .serial = h.serial } };
+    c.* = .{ .app = a, .host = App.refHost(h) };
     var buf: [512]u8 = undefined;
     const title = std.fmt.bufPrintSentinel(&buf, "Remove {s}?", .{h.label}, 0) catch "Remove host?";
     const d = adw.AlertDialog.new(title.ptr, "Disconnect and forget this host in Renux. Its sessions keep running on the server.");
@@ -236,7 +274,8 @@ fn removeHost(a: *App) void {
 }
 
 fn quickLook(a: *App) void {
-    const tv = (a.workspace orelse return).focusedView() orelse return;
+    const h = a.current orelse return;
+    const tv = h.workspace.focusedView() orelse return;
     const targets = tv.screenLinks() catch return;
     defer {
         for (targets) |t| gpa.free(t.url);
@@ -244,17 +283,16 @@ fn quickLook(a: *App) void {
     }
     if (targets.len == 0) return a.toast("No file paths or web links on this pane's screen");
     const block = gpa.dupe(u8, tv.block_id) catch return;
-    const p = Picker.create(a, "Quick Look", "Files and links on this screen") orelse {
+    const p = Picker.create(a, .links, "Quick Look", "Files and links on this screen") orelse {
         gpa.free(block);
         return;
     };
-    p.server = tv.server;
     p.block = block;
     for (targets) |t| {
         const file = std.mem.startsWith(u8, t.url, paths.prefix);
         const path = if (file) t.url[paths.prefix.len..] else t.url;
         const title = if (file) std.fs.path.basename(path) else path;
-        p.add(title, if (file) path else "Open in your browser", if (file) "File" else "Link", null, t.url, t.cell);
+        p.add(title, if (file) path else "Open in your browser", if (file) "File" else "Link", App.refHost(h), t.url, t.cell);
     }
     p.present();
 }

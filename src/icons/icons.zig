@@ -9,7 +9,7 @@ const table = @import("ui_icons.zig");
 const settings = @import("../settings/settings.zig");
 const draw_util = @import("../util/draw.zig");
 
-pub const Kind = enum { sidebar, more, plus, split_right, split_down, float, zoom, close, terminal, server, gear, palette, interface, keyboard, search, bell, up, down, right, new_session, add_host, filter, minimize, board, eye, effects, overview, host_laptop, host_desktop, host_server, host_cloud, host_storage, host_board, host_router, host_phone, host_home, host_work, host_game, host_lab };
+pub const Kind = enum { sidebar, more, plus, split_right, split_down, float, zoom, close, terminal, server, gear, palette, interface, keyboard, search, bell, up, down, right, new_session, add_host, filter, minimize, board, eye, effects, overview, comment, chat, tasks, write, picture, globe, thought, file, host_laptop, host_desktop, host_server, host_cloud, host_storage, host_board, host_router, host_phone, host_home, host_work, host_game, host_lab };
 
 /// The icon for what a host is.
 pub fn host(icon: settings.HostIcon) Kind {
@@ -35,6 +35,8 @@ pub fn button(kind: Kind, tooltip: [:0]const u8, action: ?[:0]const u8) *gtk.But
     const b = gtk.Button.new();
     b.setChild(image(kind, 16));
     b.as(gtk.Widget).setTooltipText(tooltip.ptr);
+    // A screen reader has only the drawing to go by otherwise.
+    b.as(gtk.Accessible).updateProperty(.label, tooltip.ptr, @as(c_int, -1));
     b.as(gtk.Widget).addCssClass("icon-button");
     b.as(gtk.Widget).addCssClass("flat");
     b.as(gtk.Widget).setValign(.center);

@@ -1,0 +1,9 @@
+/* Keep the real terminal mapped underneath for its input method and live modes. */
+.pane-card .rip-view.renux-document { background: @view_bg_color; color: @view_fg_color; font-size: 1.08em; }
+.rip-view .rip-new { animation: rip-appear 150ms ease-out; }
+@keyframes rip-leave { to { opacity: 0; } }
+.rip-view.rip-shown { animation: rip-appear-whole 140ms ease-out; }
+.rip-view.rip-first > * { animation: rip-appear-whole 140ms ease-out; }
+@keyframes rip-appear-whole { from { opacity: 0; } }
+.rip-view.rip-gone, .rip-view .rip-gone { animation: rip-leave 140ms ease-out forwards; }
+@keyframes rip-appear { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }

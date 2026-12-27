@@ -1,0 +1,51 @@
+.rip-view .rip-row { font-family: sans-serif; }
+.rip-view .rip-row .renux-markdown { font-size: 1em; }
+.rip-view .rip-row .md-code { background-color: alpha(black, 0.14); border-color: alpha(@view_fg_color, 0.07); }
+.rip-view .rip-user { background-color: alpha(@accent_color, 0.09); border-radius: 12px; padding: 11px 14px; }
+.rip-view .rip-notice { padding: 8px 14px; border-radius: 10px; background-color: alpha(@accent_color, 0.08); }
+.rip-view .rip-notice.rip-warning { background-color: alpha(@warning_color, 0.08); }
+.rip-view .rip-notice.rip-failed { background-color: alpha(@error_color, 0.08); }
+.rip-view .rip-call { background-color: alpha(@view_fg_color, 0.035); border: 1px solid alpha(@view_fg_color, 0.095); border-radius: 10px; }
+.rip-view .rip-call.rip-failed { border-color: alpha(@error_color, 0.3); }
+.rip-view .rip-caption { font-size: 0.9em; color: @renux_secondary; }
+.rip-view .rip-picture { padding: 0; }
+.rip-view .rip-call button.rip-toggle { border: none; box-shadow: none; background: transparent; font-weight: normal; min-height: 44px; min-width: 0; padding: 0 12px; border-radius: 9px; transition: background-color 100ms ease-out; }
+.rip-view .rip-call button.rip-open:hover { background-color: alpha(@view_fg_color, 0.13); }
+.rip-view .rip-call button.rip-open { min-height: 26px; padding: 0 10px; border-radius: 7px; font-size: 0.86em; font-weight: 600; background-color: alpha(@view_fg_color, 0.07); box-shadow: none; }
+.rip-view .rip-call button.rip-toggle:hover { background-color: alpha(@view_fg_color, 0.05); }
+.rip-view .rip-call button.rip-toggle:active { background-color: alpha(@view_fg_color, 0.10); }
+.rip-view .rip-call button:focus-visible { outline: 2px solid @accent_color; outline-offset: -2px; }
+.rip-view .rip-arrow { color: alpha(@view_fg_color, 0.65); transition: -gtk-icon-transform 160ms ease-out; }
+.rip-view button:checked .rip-arrow { -gtk-icon-transform: rotate(90deg); }
+.rip-view .rip-title { font-weight: 600; }
+/* Not see-through, which the colors in it would be too. */
+.rip-view .rip-muted, .rip-view .rip-detail, .rip-view .rip-gutter { color: mix(@view_bg_color, @view_fg_color, 0.72); }
+.rip-view .rip-muted, .rip-view .rip-state { font-size: 0.86em; }
+.rip-view .rip-detail, .rip-view .rip-output, .rip-view .rip-command, .rip-view .rip-diff { font-family: monospace; font-size: 0.9em; }
+.rip-view .rip-state.rip-done { color: alpha(@success_color, 0.8); }
+.rip-view .rip-state.rip-running { color: @accent_color; }
+.rip-view .rip-state.rip-error { color: @error_color; }
+.rip-view .rip-body { padding: 4px 12px 12px; }
+.rip-view .rip-output { background-color: alpha(black, 0.10); padding: 8px 10px; border-radius: 6px; }
+.rip-view .rip-plus, .rip-view .rip-minus { font-size: 0.87em; font-feature-settings: "tnum"; }
+.rip-view .rip-plus, .rip-view .rip-add .rip-sign { color: @success_color; }
+.rip-view .rip-minus, .rip-view .rip-del .rip-sign { color: @error_color; }
+.rip-view .rip-diff > box { padding: 2px 6px; }
+.rip-view .rip-diff > .rip-add { background-color: alpha(@success_color, 0.105); }
+.rip-view .rip-diff > .rip-del { background-color: alpha(@error_color, 0.105); }
+.rip-view .rip-number { min-width: 21px; min-height: 21px; margin-top: 1px; border-radius: 11px; font-size: 0.8em; font-weight: 700; }
+.rip-view .rip-number.n1 { color: mix(@yellow_4,@view_fg_color,0.34); background: alpha(@yellow_4,0.18); }
+.rip-view .rip-number.n2 { color: mix(@blue_3,@view_fg_color,0.34); background: alpha(@blue_3,0.18); }
+.rip-view .rip-number.n3 { color: mix(@pink_3,@view_fg_color,0.34); background: alpha(@pink_3,0.18); }
+.rip-view .rip-number.n4 { color: mix(@teal_3,@view_fg_color,0.34); background: alpha(@teal_3,0.18); }
+.rip-view .rip-number.n5 { color: mix(@purple_2,@view_fg_color,0.34); background: alpha(@purple_2,0.18); }
+.rip-view .rip-number.n6 { color: mix(@orange_3,@view_fg_color,0.34); background: alpha(@orange_3,0.18); }
+.rip-view .rip-quote { font-size: 0.92em; color: alpha(@view_fg_color, 0.68); }
+/* The steps in an open group are rows of its card, not cards of their own. */
+.rip-view .rip-steps-cards { padding: 2px 6px 8px; }
+.rip-view .rip-steps-cards .rip-call { background: transparent; border-width: 0; border-radius: 8px; }
+.rip-view .rip-steps-cards .rip-call button.rip-toggle { min-height: 34px; border-radius: 8px; padding: 0 6px; }
+.rip-view .rip-steps-cards .rip-title { font-weight: normal; }
+.rip-view .rip-steps-cards .rip-body { padding: 4px 6px 10px 30px; }
+.rip-view .rip-steps-cards .rip-notice { margin: 4px 0; }
+.rip-view .rip-steps > button .rip-error { margin: 0 4px; }

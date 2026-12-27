@@ -29,7 +29,7 @@ const local = [_]struct { title: [:0]const u8, action: [:0]const u8, words: []co
     .{ .title = "Toggle sidebar", .action = "app.toggle-sidebar", .words = "hide show" },
     .{ .title = "Overview", .action = "app.overview", .words = "all tabs windows zoom out grid expose mission" },
     .{ .title = "Tight layout", .action = "app.tight", .words = "compact tmux relaxed" },
-    .{ .title = "Settings", .action = "app.settings", .words = "preferences font" },
+    .{ .title = "Settings", .action = "app.settings", .words = "preferences font blocks picker" },
 };
 
 const small_actions = [_]struct { title: []const u8, name: []const u8, category: []const u8 }{
@@ -39,7 +39,7 @@ const small_actions = [_]struct { title: []const u8, name: []const u8, category:
     .{ .title = "Switch host", .name = "client.host.switch", .category = "Host" },
     .{ .title = "Remove host…", .name = "client.host.remove", .category = "Host" },
     .{ .title = "Refresh sessions", .name = "session.refresh", .category = "Session" },
-    .{ .title = "Close Session…", .name = "session.close", .category = "Session" },
+    .{ .title = "Close Session", .name = "session.close", .category = "Session" },
     .{ .title = "Copy pane ID", .name = "pane.copy_id", .category = "Pane" },
     .{ .title = "Select all in pane", .name = "pane.select_all", .category = "Pane" },
     .{ .title = "Copy from pane", .name = "pane.copy", .category = "Pane" },
@@ -63,13 +63,21 @@ fn switchedOff(action: []const u8, single: bool) bool {
     return !st.agent_board and eql(u8, action, "client.board.toggle");
 }
 
+/// What picking a row does.
+const Does = union(enum) {
+    /// A Rex action's name. The server's list can be read again while the palette is open, so
+    /// the action is looked up by name when it runs.
+    rex: []const u8,
+    /// One of `local`.
+    app: usize,
+    /// One of the commands of the focused pane's native view, by its place among them.
+    view: struct { index: usize, name: []const u8, gone: []const u8 },
+};
+
 const Item = struct {
     row: *gtk.ListBoxRow,
     haystack: []u8,
-    /// A Rex action's name. The server's list can be read again while the palette is open, so
-    /// the action is looked up by name when it runs.
-    rex_name: ?[]u8,
-    local_index: ?usize,
+    does: Does,
 };
 
 /// The palettes that are open, so one whose server goes away can close.
@@ -77,10 +85,7 @@ var open_palettes: std.ArrayList(*Palette) = .empty;
 
 /// A server is about to be destroyed: close any palette that would run its actions.
 pub fn serverGone(server: *Server) void {
-    for (open_palettes.items) |p| if (p.server == server) {
-        p.server = null;
-        _ = p.dialog.close();
-    };
+    filterdialog.closeFor(open_palettes, server);
 }
 
 pub const Palette = struct {
@@ -95,6 +100,8 @@ pub const Palette = struct {
     block_id: ?[]u8,
 
     pub fn open(server: *Server, app: *gtk.Application, parent: *gtk.Widget, session_id: []const u8, block_id: ?[]const u8, single: bool) void {
+        // A palette that isn't in the list would outlive its server.
+        open_palettes.ensureUnusedCapacity(gpa, 1) catch return;
         const p = gpa.create(Palette) catch return;
         const owned_session = gpa.dupe(u8, session_id) catch {
             gpa.destroy(p);
@@ -110,49 +117,70 @@ pub const Palette = struct {
             .session_id = owned_session,
             .block_id = if (block_id) |b| gpa.dupe(u8, b) catch null else null,
         };
-        open_palettes.append(gpa, p) catch {};
+        open_palettes.appendAssumeCapacity(p);
         _ = gtk.ListBox.signals.row_activated.connect(p.list, *Palette, &activated, p, .{});
         filterdialog.onQuery(p.entry, *Palette, &changed, p);
         _ = gtk.SearchEntry.signals.activate.connect(p.entry, *Palette, &enter, p, .{});
         _ = gtk.SearchEntry.signals.stop_search.connect(p.entry, *Palette, &stop, p, .{});
         _ = adw.Dialog.signals.closed.connect(p.dialog, *Palette, &closed, p, .{});
 
+        if (p.focused()) |tv| if (tv.view) |b| for (b.commands(), 0..) |c, i| {
+            p.add(c.title, c.category, c.keys, c.words, .{ .view = .{ .index = i, .name = c.name, .gone = c.gone } });
+        };
+
         // An action without a title is a call a program makes, such as reading a terminal's
         // screen, not a command for a person to run; those stay out of the list.
-        for (server.actions) |a| if (!std.mem.eql(u8, a.title, a.name) and !switchedOff(a.name, single)) p.add(a.title, a.category, a.keys, a.keywords, a.name, true, null);
+        for (server.actions) |a| if (!std.mem.eql(u8, a.title, a.name) and !switchedOff(a.name, single)) p.add(a.title, a.category, a.keys, a.keywords, .{ .rex = a.name });
         for (small_actions) |item| {
             if (switchedOff(item.name, single)) continue;
             const listed = for (server.actions) |a| {
                 if (std.mem.eql(u8, a.name, item.name) and !std.mem.eql(u8, a.title, a.name)) break true;
             } else false;
-            if (!listed) p.add(item.title, item.category, "", "", item.name, true, null);
+            if (!listed) p.add(item.title, item.category, "", "", .{ .rex = item.name });
         }
-        for (local, 0..) |l, i| if (!switchedOff(l.action, single)) p.add(l.title, "Renux", "", l.words, l.action, false, i);
+        for (local, 0..) |l, i| if (!switchedOff(l.action, single)) p.add(l.title, "Renux", "", l.words, .{ .app = i });
 
         p.filter("");
         p.dialog.present(parent);
         _ = p.entry.as(gtk.Widget).grabFocus();
     }
 
-    fn add(p: *Palette, title: []const u8, category: []const u8, keys: []const u8, words: []const u8, name: []const u8, rex: bool, loc: ?usize) void {
-        const line = gtk.Box.new(.horizontal, 10);
-        const z = gpa.dupeSentinel(u8, title, 0) catch return;
+    fn add(p: *Palette, title: []const u8, category: []const u8, keys: []const u8, words: []const u8, does: Does) void {
+        p.addRow(title, category, keys, words, does) catch {};
+    }
+
+    /// The row goes in the list last, once nothing can fail, so none is left without its item.
+    fn addRow(p: *Palette, title: []const u8, category: []const u8, keys: []const u8, words: []const u8, does: Does) !void {
+        const name = switch (does) {
+            .rex => |name| name,
+            .app => |i| local[i].action,
+            .view => |command| command.name,
+        };
+        const hay = try filterdialog.searchText(gpa, &.{ title, name, category, words });
+        errdefer gpa.free(hay);
+        var owned = does;
+        if (does == .rex) owned.rex = try gpa.dupe(u8, name);
+        errdefer if (owned == .rex) gpa.free(owned.rex);
+        try p.items.ensureUnusedCapacity(gpa, 1);
+        const z = try gpa.dupeSentinel(u8, title, 0);
         defer gpa.free(z);
+        const c = try gpa.dupeSentinel(u8, category, 0);
+        defer gpa.free(c);
+        const k = try gpa.dupeSentinel(u8, keys, 0);
+        defer gpa.free(k);
+
+        const line = gtk.Box.new(.horizontal, 10);
         const label = gtk.Label.new(z.ptr);
         label.setXalign(0);
         label.setEllipsize(.end);
         label.as(gtk.Widget).setHexpand(1);
         line.append(label.as(gtk.Widget));
         if (category.len > 0) {
-            const c = gpa.dupeSentinel(u8, category, 0) catch return;
-            defer gpa.free(c);
             const cl = gtk.Label.new(c.ptr);
             cl.as(gtk.Widget).addCssClass("palette-category");
             line.append(cl.as(gtk.Widget));
         }
         if (keys.len > 0) {
-            const k = gpa.dupeSentinel(u8, keys, 0) catch return;
-            defer gpa.free(k);
             const kl = gtk.Label.new(k.ptr);
             kl.as(gtk.Widget).addCssClass("palette-keys");
             line.append(kl.as(gtk.Widget));
@@ -160,24 +188,12 @@ pub const Palette = struct {
         const row = gtk.ListBoxRow.new();
         row.setChild(line.as(gtk.Widget));
         p.list.append(row.as(gtk.Widget));
-        const hay = std.fmt.allocPrint(gpa, "{s} {s} {s} {s}", .{ title, name, category, words }) catch return;
-        for (hay) |*ch| ch.* = std.ascii.toLower(ch.*);
-        const rex_name: ?[]u8 = if (rex) gpa.dupe(u8, name) catch null else null;
-        p.items.append(gpa, .{ .row = row, .haystack = hay, .rex_name = rex_name, .local_index = loc }) catch {
-            gpa.free(hay);
-            if (rex_name) |n| gpa.free(n);
-        };
+        p.items.appendAssumeCapacity(.{ .row = row, .haystack = hay, .does = owned });
     }
 
-    /// Shows the items holding every word typed, in order of the list.
+    /// Shows the items holding every word typed, the best match first.
     fn filter(p: *Palette, query: []const u8) void {
-        var first: ?*gtk.ListBoxRow = null;
-        for (p.items.items) |it| {
-            const match = filterdialog.matchesWords(it.haystack, query);
-            it.row.as(gtk.Widget).setVisible(@intFromBool(match));
-            if (match and first == null) first = it.row;
-        }
-        p.list.selectRow(first);
+        filterdialog.filter(p.list, p.items.items, query);
     }
 
     fn changed(entry: *gtk.SearchEntry, p: *Palette) callconv(.c) void {
@@ -198,15 +214,23 @@ pub const Palette = struct {
 
     fn run(p: *Palette, row: *gtk.ListBoxRow) void {
         for (p.items.items) |it| if (it.row == row) {
-            if (it.rex_name) |name| {
-                if (p.server) |server| runRex(p, server, name);
-            } else if (it.local_index) |i| {
-                const name = local[i].action["app.".len..];
-                p.app.as(gio.ActionGroup).activateAction(name.ptr, null);
+            switch (it.does) {
+                .rex => |name| if (p.server) |server| p.runRex(server, name),
+                .app => |i| p.app.as(gio.ActionGroup).activateAction(local[i].action["app.".len..].ptr, null),
+                .view => |command| if (p.server) |server| {
+                    const view = if (p.focused()) |tv| tv.view else null;
+                    if (view) |b| b.run(command.index) else if (command.gone.len > 0) server.notifyMessage(command.gone);
+                },
             }
             _ = p.dialog.close();
             return;
         };
+    }
+
+    fn focused(p: *Palette) ?*@import("../terminal/termview.zig").TermView {
+        const tv = (@import("cursor_layer.zig").current orelse return null)() orelse return null;
+        if (tv.server != p.server or !std.mem.eql(u8, p.session_id, tv.session_id) or !std.mem.eql(u8, p.block_id orelse return null, tv.block_id)) return null;
+        return tv;
     }
 
     fn runRex(p: *Palette, server: *Server, name: []const u8) void {
@@ -235,7 +259,7 @@ pub const Palette = struct {
         };
         for (p.items.items) |it| {
             gpa.free(it.haystack);
-            if (it.rex_name) |n| gpa.free(n);
+            if (it.does == .rex) gpa.free(it.does.rex);
         }
         p.items.deinit(gpa);
         gpa.free(p.session_id);

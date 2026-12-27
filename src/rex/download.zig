@@ -12,8 +12,18 @@ pub const Listener = struct {
     finished: *const fn (*anyopaque, ?[]const u8, []const u8) void,
     /// Told the file's whole path once Rex has found it, before any of it arrives.
     located: ?*const fn (*anyopaque, []const u8) void = null,
+    /// Read through the block's plugin: Rex's terminal downloads reject plugin-owned PTYs.
+    by_block: bool = false,
 };
 var active: std.ArrayList(*Download) = .empty;
+
+/// How many bytes make a download whole, from what Rex said when it began: the size the file
+/// had then. One that has grown since brings more. Files under /sys all claim a page and hold
+/// less, so nothing is known of theirs.
+pub fn expectedSize(begun: ?json.Value) u64 {
+    if (std.mem.startsWith(u8, json.str(begun, "path") orelse "", "/sys/")) return 0;
+    return @intCast(@max(0, json.int(begun, "size") orelse 0));
+}
 
 pub fn cancelForServer(server: *Server) void {
     var i: usize = 0;
@@ -31,6 +41,8 @@ pub const Download = struct {
     ctl: ?*control.Control = null,
     socket: ?*ws.Socket = null,
     bytes: std.ArrayList(u8) = .empty,
+    expected: u64 = 0,
+    generation: ?[]u8 = null,
     welcomed: bool = false,
     done: bool = false,
     timer: c_uint = 0,
@@ -73,6 +85,7 @@ pub const Download = struct {
         // Data and message are borrowed only for this callback.
         d.listener.finished(d.listener.ctx, if (success) d.bytes.items else null, detail);
         d.bytes.deinit(gpa);
+        if (d.generation) |gen| gpa.free(gen);
         gpa.free(d.sid);
         gpa.free(d.bid);
         gpa.free(d.path);
@@ -101,12 +114,46 @@ pub const Download = struct {
             .err => return d.finish(false, "Couldn't attach to the file's session"),
             .ok => {},
         }
+        if (d.listener.by_block) return d.requestPreview();
         const id = glib.uuidStringRandom();
         defer glib.free(id);
         var buf: [48]u8 = undefined;
         const ref = std.fmt.bufPrint(&buf, "download:{s}", .{std.mem.span(id)}) catch unreachable;
-        d.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = d.sid, .block_id = d.bid, .args = .{ .ref = ref, .path = d.path } }, control.Callback.of(Download, d, reserved));
+        d.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = d.sid, .block_id = d.bid, .args = .{ .ref = ref, .path = json.Text{ .bytes = d.path } } }, control.Callback.of(Download, d, reserved));
     }
+    fn requestPreview(d: *Download) void {
+        d.ctl.?.call("block.method", .{ .session_id = d.sid, .block_id = d.bid, .method = "preview", .args = .{
+            .path = json.Text{ .bytes = d.path },
+            .offset = d.bytes.items.len,
+        } }, control.Callback.of(Download, d, previewPart));
+    }
+
+    fn previewPart(d: *Download, result: control.Result) void {
+        if (d.done) return;
+        if (result == .err) return d.finish(false, "Preview needs a linked, non-hidden project file up to 16 MiB");
+        const bad = "File changed or preview data was incomplete";
+        const size = json.int(result.ok, "total") orelse return d.finish(false, bad);
+        const gen = json.str(result.ok, "generation") orelse return d.finish(false, bad);
+        const data = json.str(result.ok, "data") orelse return d.finish(false, bad);
+        if (size < 0 or size > limit or gen.len == 0 or gen.len > 96) return d.finish(false, bad);
+        if (d.generation) |first| {
+            if (size != d.expected or !std.mem.eql(u8, first, gen)) return d.finish(false, bad);
+        } else {
+            const path = json.str(result.ok, "path") orelse return d.finish(false, bad);
+            if (!std.fs.path.isAbsolutePosix(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return d.finish(false, bad);
+            d.generation = gpa.dupe(u8, gen) catch return d.finish(false, bad);
+            d.expected = @intCast(size);
+            if (d.listener.located) |tell| tell(d.listener.ctx, path);
+        }
+        const decoder = std.base64.standard.Decoder;
+        const n = decoder.calcSizeForSlice(data) catch return d.finish(false, bad);
+        if (n != @min(144 * 1024, d.expected - d.bytes.items.len)) return d.finish(false, bad);
+        const chunk = d.bytes.addManyAsSlice(gpa, n) catch return d.finish(false, "Not enough memory for this preview");
+        decoder.decode(chunk, data) catch return d.finish(false, bad);
+        if (d.expected == d.bytes.items.len) return d.finish(true, "");
+        d.requestPreview();
+    }
+
     fn reserved(d: *Download, result: control.Result) void {
         if (d.done) return;
         const payload = switch (result) {
@@ -115,6 +162,7 @@ pub const Download = struct {
         };
         if (d.listener.located) |tell| if (json.str(payload, "path")) |whole| tell(d.listener.ctx, whole);
         if (json.int(payload, "size")) |size| if (size > limit) return d.finish(false, "File is too large to preview (16 MiB limit)");
+        d.expected = expectedSize(payload);
         const ticket = json.str(payload, "ticket") orelse return d.finish(false, "Rex returned no download ticket");
         const hello = @import("stream.zig").helloFor(ticket) orelse return d.finish(false, "Invalid download ticket");
         d.socket = ws.Socket.open(.{ .url = d.server.connectionUrl(), .path = "/api/data", .protocol = "rex.data.bytes.v1", .first_message = &hello }, .{
@@ -139,7 +187,8 @@ pub const Download = struct {
     fn ended(ctx: *anyopaque, code: u16, _: []const u8) void {
         const d: *Download = @ptrCast(@alignCast(ctx));
         d.socket = null;
-        d.finish(d.welcomed and code == 1000, if (d.welcomed and code == 1000) "" else "Download ended before completion");
+        const whole = d.welcomed and code == 1000 and d.bytes.items.len >= d.expected;
+        d.finish(whole, if (whole) "" else "Download ended before completion");
     }
 };
 
@@ -154,7 +203,7 @@ test "download framing rejects incomplete transfers and bounds actual bytes" {
             if (bytes) |b| std.debug.assert(std.mem.eql(u8, b, "\x81payload"));
         }
     };
-    for (0..4) |scenario| {
+    for (0..5) |scenario| {
         var p: Probe = .{};
         const d = try gpa.create(Download);
         d.* = .{ .server = undefined, .sid = try gpa.dupe(u8, ""), .bid = try gpa.dupe(u8, ""), .path = try gpa.dupe(u8, ""), .listener = .{ .ctx = &p, .finished = Probe.finished } };
@@ -168,8 +217,10 @@ test "download framing rejects incomplete transfers and bounds actual bytes" {
                 try d.bytes.resize(gpa, limit);
                 Download.message(d, true, "x");
             } else {
+                // A normal close one byte short of the file is no better than a broken one.
+                d.expected = if (scenario == 4) 9 else 8;
                 Download.message(d, true, "\x81payload");
-                Download.ended(d, if (scenario == 0) 1000 else 1006, "");
+                Download.ended(d, if (scenario == 1) 1006 else 1000, "");
             }
         }
         try std.testing.expectEqual(@as(usize, 1), p.count);

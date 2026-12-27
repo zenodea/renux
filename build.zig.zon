@@ -16,5 +16,7 @@
         "build.zig.zon",
         "src",
         "data",
+        "scripts",
+        "LICENSE",
     },
 }

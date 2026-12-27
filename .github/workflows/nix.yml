@@ -2,16 +2,12 @@ name: Nix
 
 on:
   pull_request:
-    paths: &paths
-      - flake.nix
-      - flake.lock
-      - build.zig
-      - build.zig.zon
-      - third_party/**
-      - .github/workflows/nix.yml
+    paths-ignore: &docs
+      - docs/**
+      - '**.md'
   push:
     branches: [main]
-    paths: *paths
+    paths-ignore: *docs
   workflow_dispatch:
 
 permissions:
@@ -31,3 +27,5 @@ jobs:
           [ "$gitlink" = "$locked" ] || { echo "::error file=flake.nix::Ghostty input is $locked, submodule is $gitlink"; exit 1; }
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
       - run: nix build -L
+      # Tests that need a display, Rex or Node skip themselves here.
+      - run: nix build -L .#checks.x86_64-linux.tests

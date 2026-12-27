@@ -75,6 +75,40 @@ pub const Raw = struct {
     }
 };
 
+/// Text from outside Renux, such as a paste or a path, which may not be valid UTF-8. Zig writes
+/// that as an array of numbers, which no server takes for a string, so here each byte that
+/// doesn't belong becomes the replacement character.
+pub const Text = struct {
+    bytes: []const u8,
+
+    pub fn jsonStringify(t: Text, jw: anytype) !void {
+        if (std.unicode.utf8ValidateSlice(t.bytes)) return jw.write(t.bytes);
+        try jw.beginWriteRaw();
+        try jw.writer.writeByte('"');
+        var rest = t.bytes;
+        while (rest.len > 0) {
+            const n: usize = std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+            if (n <= rest.len and std.unicode.utf8ValidateSlice(rest[0..n])) {
+                try std.json.Stringify.encodeJsonStringChars(rest[0..n], jw.options, jw.writer);
+                rest = rest[n..];
+            } else {
+                try jw.writer.writeAll("\u{FFFD}");
+                rest = rest[1..];
+            }
+        }
+        try jw.writer.writeByte('"');
+        jw.endWriteRaw();
+    }
+};
+
+test "text that isn't UTF-8 is still written as a string" {
+    for ([_][2][]const u8{ .{ "caf\xe9 \"x\"", "{\"t\":\"caf\u{FFFD} \\\"x\\\"\"}" }, .{ "né\xc3", "{\"t\":\"né\u{FFFD}\"}" }, .{ "né", "{\"t\":\"né\"}" } }) |case| {
+        const text = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .t = Text{ .bytes = case[0] } }, .{});
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case[1], text);
+    }
+}
+
 test "int reads whole numbers and refuses what an i64 can't hold" {
     var parsed = try std.json.parseFromSlice(Value, std.testing.allocator, "{\"a\":7,\"b\":2.9,\"c\":1e300,\"d\":-1e300,\"e\":\"x\",\"f\":-3.5,\"g\":9223372036854775808.0}", .{});
     defer parsed.deinit();

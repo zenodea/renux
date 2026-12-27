@@ -12,10 +12,15 @@
   outputs = { self, nixpkgs, ghostty }:
     let
       forLinux = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
-      version = builtins.head (builtins.match ".*\n    \\.version = \"([^\"]+)\".*" (builtins.readFile ./build.zig.zon));
+      version =
+        let found = builtins.match ".*[[:space:]]\\.version[[:space:]]*=[[:space:]]*\"([^\"]+)\".*" (builtins.readFile ./build.zig.zon);
+        in if found == null then throw "flake.nix can't find .version in build.zig.zon" else builtins.head found;
     in {
       packages = forLinux (system:
-        let pkgs = nixpkgs.legacyPackages.${system}; in rec {
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          python = pkgs.python3.withPackages (p: [ p.msgpack ]);
+        in rec {
           default = renux;
           renux = pkgs.stdenv.mkDerivation {
             pname = "renux";
@@ -27,9 +32,23 @@
               ln -s ${ghostty} third_party/ghostty
             '';
             nativeBuildInputs = with pkgs; [ zig_0_17 pkg-config wrapGAppsHook4 ];
-            buildInputs = with pkgs; [ gtk4 libadwaita librsvg poppler libepoxy fontconfig glib-networking ];
+            buildInputs = with pkgs; [
+              gtk4 libadwaita librsvg poppler md4c tree-sitter libepoxy fontconfig glib-networking
+              wlroots_0_20 wayland wayland-protocols libxkbcommon libx11 glib libdrm pixman libjpeg libpng python
+            ];
+            preFixup = ''
+              # Rex can reuse the same interpreter through the system or profile symlink after upgrades.
+              ln -s ${python}/bin/python3 "$out/share/renux/rex_blocks/python3"
+              # Both are fallbacks: a Rex server that Renux starts hands this PATH to every shell.
+              gappsWrapperArgs+=(--suffix PATH : "${python}/bin" --suffix PATH : "${pkgs.chromium}/bin")
+            '';
             # Ghostty's package set also provides gobject; build.zig.zon must keep Ghostty's URL and hash.
-            zigBuildFlags = [ "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}" "-Doptimize=ReleaseFast" ];
+            zigBuildFlags = [
+              "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}"
+              # wlroots includes protocol headers, but wayland-protocols.pc has no Cflags.
+              "--search-prefix" "${pkgs.wayland-protocols}"
+              "-Doptimize=ReleaseFast" "-Dall"
+            ];
             meta = {
               description = "Native Linux client for Rex";
               homepage = "https://github.com/zenodea/renux";
@@ -38,6 +57,22 @@
               mainProgram = "renux";
             };
           };
+        });
+      # The unit tests, apart from the package so that installing Renux never waits for them.
+      checks = forLinux (system:
+        let pkgs = nixpkgs.legacyPackages.${system}; in {
+          tests = self.packages.${system}.renux.overrideAttrs (old: {
+            pname = "renux-tests";
+            dontBuild = true;
+            doCheck = true;
+            # Not the package's ReleaseFast, which leaves out the safety checks.
+            zigCheckFlags = pkgs.lib.remove "-Doptimize=ReleaseFast" old.zigBuildFlags;
+            # Settings and fonts need a home folder and a font in the build sandbox.
+            preCheck = "export HOME=$TMPDIR";
+            FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
+            installPhase = "touch $out";
+            dontFixup = true;
+          });
         });
       devShells = forLinux (system: {
         default = nixpkgs.legacyPackages.${system}.mkShell {

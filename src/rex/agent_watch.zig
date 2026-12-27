@@ -2,6 +2,7 @@
 //! known local agents, not across /proc. A short Git process can finish between frames.
 const std = @import("std");
 const glib = @import("glib");
+const validRepo = @import("agent_pull.zig").validRepo;
 const linux = std.os.linux;
 const supported = @import("builtin").os.tag == .linux;
 const gpa = std.heap.c_allocator;
@@ -159,8 +160,8 @@ const Child = struct {
 const Worker = struct {
     watch: *Watch,
     events: i32,
-    git: []const u8,
-    gh: []const u8,
+    /// Nobody had a git, and the log says so.
+    told: bool = false,
     pins: [max_roots]Pin = undefined,
     count: usize = 0,
     active: std.ArrayList(Child) = .empty,
@@ -169,9 +170,7 @@ const Worker = struct {
         defer w.unref();
         const events = asFd(linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK)) orelse return;
         defer _ = linux.close(events);
-        var git: Path = undefined;
-        var gh: Path = undefined;
-        var s = Worker{ .watch = w, .events = events, .git = executable(events, "git", &git), .gh = executable(events, "gh", &gh) };
+        var s = Worker{ .watch = w, .events = events };
         defer s.clearPins();
         defer {
             for (s.active.items) |c| {
@@ -200,6 +199,7 @@ const Worker = struct {
                 var value: u64 = undefined;
                 _ = linux.read(w.wake, std.mem.asBytes(&value), 8);
                 if (!s.update()) return;
+                s.arm();
                 s.prune();
                 if (s.count == 0) step = followups.len;
                 continue;
@@ -240,6 +240,34 @@ const Worker = struct {
         return true;
     }
 
+    /// Watches the git and gh there are now: Renux's own, and those on each agent's PATH, which
+    /// may be others. One that is watched already stays as it is.
+    fn arm(s: *Worker) void {
+        var git = false;
+        for ([_][*:0]const u8{ "git", "gh" }, 0..) |name, i| if (glib.findProgramInPath(name)) |file| {
+            defer glib.free(file);
+            if (watchTool(s.events, file) and i == 0) git = true;
+        };
+        for (s.pins[0..s.count]) |p| {
+            var buf: [128 * 1024]u8 = undefined;
+            const environ = readAt(p.fd, "environ", &buf) orelse continue;
+            const path = @import("lineage.zig").envValue(environ, "PATH") orelse continue;
+            for ([_][]const u8{ "git", "gh" }, 0..) |name, i| {
+                var dirs = std.mem.tokenizeScalar(u8, path, ':');
+                while (dirs.next()) |dir| {
+                    if (dir[0] != '/') continue;
+                    var file: Path = undefined;
+                    if (!watchTool(s.events, std.fmt.bufPrintSentinel(&file, "{s}/{s}", .{ dir, name }, 0) catch continue)) continue;
+                    if (i == 0) git = true;
+                    break;
+                }
+            }
+        }
+        if (git or s.told or s.count == 0) return;
+        s.told = true;
+        std.log.warn("no git found for the agents in panes, so their commits and pushes go unseen", .{});
+    }
+
     fn prune(s: *Worker) void {
         var i: usize = 0;
         while (i < s.active.items.len) {
@@ -268,13 +296,16 @@ const Worker = struct {
         const n = linux.read(s.events, &buf, buf.len);
         if (n > buf.len) return false;
         var scan = false;
+        var replaced = false;
         var off: usize = 0;
         while (off < n) {
             const event: *const Event = @ptrCast(@alignCast(&buf[off]));
             off += @sizeOf(Event) + event.len;
             if (event.mask & linux.IN.OPEN != 0) scan = true;
             if (event.mask & linux.IN.MODIFY != 0) s.written(event.wd);
+            if (event.mask & tool_replaced != 0) replaced = true;
         }
+        if (replaced) s.arm();
         return scan;
     }
 
@@ -328,15 +359,16 @@ const Worker = struct {
                 if (parentPid(readAt(child, "stat", &stat) orelse continue) != parent) continue;
                 var exe_buf: Path = undefined;
                 const exe = link(child, "exe", &exe_buf) orelse continue;
-                const git = std.mem.eql(u8, exe, s.git);
-                if (git or std.mem.eql(u8, exe, s.gh)) {
-                    s.inspect(root, proc, pid, child, git);
+                const tool = std.fs.path.basename(exe);
+                const git = std.mem.eql(u8, tool, "git");
+                if (git or std.mem.eql(u8, tool, "gh")) {
+                    s.inspect(root, proc, pid, child, exe, git);
                 } else s.walk(root, pid, child, depth + 1, budget);
             }
         }
     }
 
-    fn inspect(s: *Worker, root: Root, parent: i32, pid: i32, proc: i32, git: bool) void {
+    fn inspect(s: *Worker, root: Root, parent: i32, pid: i32, proc: i32, tool: []const u8, git: bool) void {
         if (s.active.items.len >= max_children) return;
         for (s.active.items) |c| if (c.pid == pid) return;
         const pidfd = asFd(linux.pidfd_open(pid, 0)) orelse return;
@@ -348,7 +380,7 @@ const Worker = struct {
         defer _ = linux.close(fd);
         // Recheck after opening cmdline in case the child exec'd another program.
         var exe: Path = undefined;
-        if (!std.mem.eql(u8, link(proc, "exe", &exe) orelse return, if (git) s.git else s.gh)) return;
+        if (!std.mem.eql(u8, link(proc, "exe", &exe) orelse return, tool)) return;
         var dir: Path = undefined;
         const cmd = command(fd, git, &dir) orelse return;
         var cwd: Path = undefined;
@@ -364,7 +396,7 @@ const Worker = struct {
         var selectors: Selectors = .{};
         const kind = activityKind(fd, cmd.kind, path, &selectors) orelse return;
         // An exiting process also returns EOF. Don't accept a partial flag list as complete.
-        if (!git and !std.mem.eql(u8, link(proc, "exe", &exe) orelse return, s.gh)) return;
+        if (!git and !std.mem.eql(u8, link(proc, "exe", &exe) orelse return, tool)) return;
         s.active.ensureUnusedCapacity(gpa, 1) catch return;
         const copy = gpa.dupe(u8, path) catch return;
         const wd = if (cmd.kind == .commit) watchLog(s.events, path) orelse return gpa.free(copy) else -1;
@@ -408,12 +440,12 @@ fn canWrite(proc: i32, pid: i32) bool {
     return (readAt(proc, kids, &buf) orelse return false).len == 0;
 }
 
-fn executable(events: i32, name: [*:0]const u8, buf: *Path) []const u8 {
-    const file = glib.findProgramInPath(name) orelse return "";
-    defer glib.free(file);
-    const path = std.c.realpath(file, buf) orelse return "";
-    _ = asFd(linux.inotify_add_watch(events, path, linux.IN.OPEN)) orelse return "";
-    return std.mem.span(path);
+/// What an upgrade does to the file it replaces. Only the watches on git and gh ask for these.
+const tool_replaced = linux.IN.ATTRIB | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
+
+fn watchTool(events: i32, file: [*:0]const u8) bool {
+    if (glib.fileTest(file, .{ .is_regular = true }) == 0) return false;
+    return asFd(linux.inotify_add_watch(events, file, linux.IN.OPEN | tool_replaced)) != null;
 }
 
 fn link(proc: i32, name: [*:0]const u8, buf: *Path) ?[]const u8 {
@@ -475,17 +507,6 @@ fn skipValue(fd: i32) bool {
         if (b == 0) return true;
     }
     return false;
-}
-
-fn validRepo(repo: []const u8) bool {
-    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
-    const owner = repo[0..slash];
-    const name = repo[slash + 1 ..];
-    if (owner.len == 0 or owner.len > 39 or owner[0] == '-' or owner[owner.len - 1] == '-') return false;
-    if (name.len == 0 or name.len > 100 or name[0] == '-' or oneOf(name, &.{ ".", ".." })) return false;
-    for (owner) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
-    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-._", c) == null) return false;
-    return std.mem.indexOf(u8, owner, "--") == null;
 }
 
 fn validHead(head: []const u8) bool {

@@ -68,6 +68,27 @@ test "checkout summary counts binary files and renames but not clean or invalid 
     try std.testing.expect(Summary.parse("1\t-\tb\n") == null);
 }
 
+/// Whether a checkout's own settings, listed with their scopes, define a content filter. Git
+/// would run its command while comparing files, and nothing turns all filters off at once.
+/// The user's own, such as Git LFS, are theirs to run. No list at all counts as unsafe.
+fn hasOwnFilter(list: []const u8) bool {
+    if (list.len == 0) return true;
+    var lines = std.mem.tokenizeScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse return true;
+        const users = std.mem.eql(u8, line[0..tab], "system") or std.mem.eql(u8, line[0..tab], "global") or std.mem.eql(u8, line[0..tab], "command");
+        if (!users and std.mem.startsWith(u8, line[tab + 1 ..], "filter.")) return true;
+    }
+    return false;
+}
+
+test "a checkout with a content filter of its own gets no change summary" {
+    try std.testing.expect(!hasOwnFilter("global\tfilter.lfs.clean\nlocal\tcore.bare\ncommand\tcore.fsmonitor\n"));
+    try std.testing.expect(hasOwnFilter("global\tuser.name\nlocal\tfilter.lfs.clean\n"));
+    try std.testing.expect(hasOwnFilter("worktree\tfilter.a b.process\n"));
+    try std.testing.expect(hasOwnFilter(""));
+}
+
 const max_jobs = 4;
 
 pub const Cache = struct {
@@ -137,8 +158,7 @@ pub const Folder = struct {
             f.setGit(null);
         } else if (settings.current.board_git_summary and now >= f.next_summary and f.repo != null) {
             f.next_summary = now + 15 * std.time.us_per_s;
-            // Ask for the whole checkout even from a subfolder, without external diff tools.
-            if (proc.runInRepo(f.path, &.{ "git", "--no-optional-locks", "-c", "core.quotePath=true", "diff", "--numstat", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--" }, f, summaryDone)) return true;
+            if (proc.runInRepo(f.path, &.{ "git", "config", "--show-scope", "--name-only", "--list" }, f, configDone)) return true;
             f.summary = null;
         }
         return false;
@@ -158,6 +178,15 @@ pub const Folder = struct {
     fn gitDone(ctx: ?*anyopaque, output: ?[]const u8) void {
         const f: *Folder = @ptrCast(@alignCast(ctx.?));
         f.setGit(output);
+        f.finished();
+    }
+
+    fn configDone(ctx: ?*anyopaque, output: ?[]const u8) void {
+        const f: *Folder = @ptrCast(@alignCast(ctx.?));
+        // Ask for the whole checkout even from a subfolder, without external diff tools and
+        // without looking inside submodules, whose settings nobody has checked.
+        if (!hasOwnFilter(output orelse "") and proc.runInRepo(f.path, &.{ "git", "--no-optional-locks", "diff", "--numstat", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", "HEAD", "--" }, f, summaryDone)) return;
+        f.summary = null;
         f.finished();
     }
 

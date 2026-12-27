@@ -2,8 +2,9 @@
 //! that need you first. Programs report their state with OSC 7501; a click jumps to the pane.
 //!
 //! It opens with the keyboard on its first row: J and K (or the arrows) move through the rows,
-//! G and Shift+G go to the ends, Enter goes to the row's pane and closes the panel, and Escape
-//! closes it. Any other key gives the keyboard back to the pane and leaves the panel open.
+//! G and Shift+G go to the ends, S changes how they are grouped, I shows or hides idle programs,
+//! Enter goes to the row's pane and closes the panel, and Escape closes it. Any other key gives
+//! the keyboard back to the pane and leaves the panel open.
 const std = @import("std");
 const gtk = @import("gtk");
 const gobject = @import("gobject");
@@ -20,6 +21,7 @@ const board = @import("board.zig");
 const art = @import("../settings/settings_art.zig");
 const K = @import("../terminal/keys.zig");
 const StatusKind = @import("../rex/server.zig").StatusKind;
+const BlockInfo = @import("../rex/server.zig").BlockInfo;
 
 const gpa = std.heap.c_allocator;
 
@@ -36,13 +38,24 @@ const Item = struct {
     unseen: bool = false,
 };
 
-/// One row's target, kept on the row until it is clicked.
-const Target = struct { host: *app_mod.Host, session_id: [:0]u8, window_id: [:0]u8, block_id: [:0]u8 };
+/// One row's target, kept on the row until it is clicked, and the parts of the row that change
+/// as time passes.
+const Target = struct {
+    host: *app_mod.Host,
+    session_id: [:0]u8,
+    window_id: [:0]u8,
+    block_id: [:0]u8,
+    when: *gtk.Label,
+    bar: ?*gtk.ProgressBar = null,
+};
 
 pub const Activity = struct {
     app: *app_mod.App,
     panel: *gtk.Widget,
     list: *gtk.ListBox,
+    by_priority: *gtk.ToggleButton,
+    by_session: *gtk.ToggleButton,
+    idle: *gtk.ToggleButton,
     open: bool = false,
     grouping: Grouping = .priority,
     show_idle: bool = false,
@@ -118,7 +131,7 @@ pub const Activity = struct {
         }
         panel.append(hint.as(gtk.Widget));
 
-        act.* = .{ .app = a, .panel = panel.as(gtk.Widget), .list = list };
+        act.* = .{ .app = a, .panel = panel.as(gtk.Widget), .list = list, .by_priority = by_priority, .by_session = by_session, .idle = idle };
         _ = gtk.ToggleButton.signals.toggled.connect(by_session, *Activity, &groupingToggled, act, .{});
         _ = gtk.ToggleButton.signals.toggled.connect(idle, *Activity, &idleToggled, act, .{});
         _ = gtk.ListBox.signals.row_activated.connect(list, *Activity, &rowActivated, act, .{});
@@ -236,6 +249,8 @@ pub const Activity = struct {
             'k', 0xff52 => act.focusRow(at -| 1), // Up
             'g', 0xff50 => act.focusRow(0), // Home
             'G', 0xff57 => act.focusRow(last), // End
+            's' => act.pressGrouping(if (act.grouping == .session) .priority else .session),
+            'i' => act.idle.setActive(@intFromBool(!act.show_idle)),
             0xff0d, 0xff8d => { // Return, Enter on the keypad
                 act.go(act.targets.items[at]);
                 if (act.open) act.toggle();
@@ -247,8 +262,13 @@ pub const Activity = struct {
     }
 
     pub fn setGrouping(act: *Activity, g: Grouping) void {
-        act.grouping = g;
-        if (!act.shown()) act.toggle() else act.rebuild();
+        act.pressGrouping(g);
+        if (!act.shown()) act.toggle();
+    }
+
+    /// Presses the button for a grouping, which groups the rows that way.
+    fn pressGrouping(act: *Activity, g: Grouping) void {
+        (if (g == .session) act.by_session else act.by_priority).setActive(1);
     }
 
     /// A host is gone: its rows go at once, since each holds a pointer to it.
@@ -291,8 +311,8 @@ pub const Activity = struct {
         };
     }
 
-    /// Everything the rows would show for these items, as one number: which rows, in what
-    /// order, and each one's words, time, progress and marks.
+    /// What the rows for these items are made of, as one number: which rows, in what order, and
+    /// each one's words and marks. Not its time or how far along it is: see `refreshRows`.
     fn lookOf(act: *Activity, items: []const Item) u64 {
         var h = std.hash.Wyhash.init(@backingInt(act.grouping) + @as(u64, @intFromBool(act.show_idle)) * 2);
         const tab = act.app.shownTab();
@@ -303,14 +323,34 @@ pub const Activity = struct {
                 h.update(std.mem.asBytes(&text.len));
                 h.update(text);
             }
-            var when_buf: [32]u8 = undefined;
-            h.update(board.ago(&when_buf, info.since));
             const here = if (tab) |t| t.host == it.host and std.mem.eql(u8, t.session_id, it.session_id) and std.mem.eql(u8, t.window_id, it.window_id) else false;
-            h.update(&.{ it.rank, @intFromBool(it.unseen), @intFromBool(info.attention), @intFromBool(info.has_status), @backingInt(info.status), @intFromBool(here) });
-            const progress: i32 = info.progress orelse -1;
-            h.update(std.mem.asBytes(&progress));
+            h.update(&.{ it.rank, @intFromBool(it.unseen), @intFromBool(info.attention), @intFromBool(info.has_status), @backingInt(info.status), @intFromBool(here), @intFromBool(progressOf(info) != null) });
         }
         return h.final();
+    }
+
+    /// How far along a program is, for one that is working and says.
+    fn progressOf(info: *const BlockInfo) ?f64 {
+        if (!info.has_status or info.status != .working) return null;
+        const p = info.progress orelse return null;
+        return if (p < 0) null else @as(f64, @floatFromInt(@min(p, 100))) / 100.0;
+    }
+
+    /// How long a program has been as it is, for one that says.
+    fn whenOf(buf: []u8, info: *const BlockInfo) [:0]const u8 {
+        return if (info.has_status and info.status != .other) board.ago(buf, info.since) else "";
+    }
+
+    /// Brings each row's time and progress up to date in place, so the rows, the pointer on
+    /// them and the scroll position stay.
+    fn refreshRows(act: *Activity) void {
+        for (act.targets.items) |t| {
+            const info = t.host.server.blockInfo(t.block_id) orelse continue;
+            var buf: [32]u8 = undefined;
+            const when = whenOf(&buf, info);
+            if (!std.mem.eql(u8, std.mem.span(t.when.getText()), when)) t.when.setText(when.ptr);
+            if (t.bar) |bar| if (progressOf(info)) |p| bar.setFraction(p);
+        }
     }
 
     /// Makes the rows again from what the programs report now. The keyboard stays on the pane
@@ -349,9 +389,9 @@ pub const Activity = struct {
 
         // Programs report more often than what a row shows changes, a build's progress above
         // all, and every report comes here. The rows are made again only when one would read
-        // differently.
+        // differently but for its time and progress.
         const look = act.lookOf(items.items);
-        if (look == act.look and act.list.as(gtk.Widget).getFirstChild() != null) return;
+        if (look == act.look and act.list.as(gtk.Widget).getFirstChild() != null) return act.refreshRows();
         act.look = look;
 
         const had = act.cursor();
@@ -401,7 +441,7 @@ pub const Activity = struct {
                 }
                 act.addHeading(heading, it.rank, count);
             }
-            act.addRow(it);
+            act.addRow(it) catch {};
         }
     }
 
@@ -448,9 +488,18 @@ pub const Activity = struct {
         act.list.append(row.as(gtk.Widget));
     }
 
-    fn addRow(act: *Activity, it: Item) void {
+    /// All that can fail comes before the widgets.
+    fn addRow(act: *Activity, it: Item) !void {
         const s = it.host.server;
         const info = s.blockInfo(it.block_id) orelse return;
+        try act.targets.ensureUnusedCapacity(gpa, 1);
+        const t = try gpa.create(Target);
+        errdefer gpa.destroy(t);
+        const session_id = try gpa.dupeSentinel(u8, it.session_id, 0);
+        errdefer gpa.free(session_id);
+        const window_id = try gpa.dupeSentinel(u8, it.window_id, 0);
+        errdefer gpa.free(window_id);
+        const block_id = try gpa.dupeSentinel(u8, it.block_id, 0);
         const line = gtk.Box.new(.horizontal, 10);
         const icon = blockicon.create(s, it.block_id, 20);
         icon.setValign(.center);
@@ -472,7 +521,7 @@ pub const Activity = struct {
         top.as(gtk.Widget).addCssClass("activity-name");
         // How long it has been so, at the end of the same line.
         var when_buf: [32]u8 = undefined;
-        const when = gtk.Label.new(if (info.has_status and info.status != .other) board.ago(&when_buf, info.since).ptr else "");
+        const when = gtk.Label.new(whenOf(&when_buf, info).ptr);
         when.as(gtk.Widget).addCssClass("activity-when");
         const head = gtk.Box.new(.horizontal, 0);
         head.append(top.as(gtk.Widget));
@@ -487,8 +536,10 @@ pub const Activity = struct {
             .other => "Idle",
         };
         const where = if (act.grouping == .priority) it.session_label else "";
+        // By session no heading names the state, and its color alone doesn't reach everyone.
+        const lead = if (act.grouping == .session and info.has_status) state else "";
         const detail = if (info.message) |m|
-            std.fmt.bufPrintSentinel(&mbuf, "{s}{s}{s}", .{ m, if (where.len > 0) " · " else "", where }, 0) catch ""
+            std.fmt.bufPrintSentinel(&mbuf, "{s}{s}{s}{s}{s}", .{ lead, if (lead.len > 0) " · " else "", m, if (where.len > 0) " · " else "", where }, 0) catch ""
         else
             std.fmt.bufPrintSentinel(&mbuf, "{s}{s}{s}", .{ if (info.has_status) state else "Idle", if (where.len > 0) " · " else "", where }, 0) catch "";
         const bottom = gtk.Label.new(detail.ptr);
@@ -497,12 +548,14 @@ pub const Activity = struct {
         bottom.as(gtk.Widget).addCssClass("activity-detail");
         text.append(bottom.as(gtk.Widget));
         // How far along it is, for a program that says, as its card on the board shows.
-        if (info.has_status and info.status == .working) if (info.progress) |p| if (p >= 0) {
+        var progress: ?*gtk.ProgressBar = null;
+        if (progressOf(info)) |p| {
             const bar = gtk.ProgressBar.new();
             bar.as(gtk.Widget).addCssClass("activity-progress");
-            bar.setFraction(@as(f64, @floatFromInt(@min(p, 100))) / 100.0);
+            bar.setFraction(p);
             text.append(bar.as(gtk.Widget));
-        };
+            progress = bar;
+        }
         line.append(text.as(gtk.Widget));
         if (info.attention) {
             const dot = gtk.Box.new(.horizontal, 0);
@@ -524,14 +577,8 @@ pub const Activity = struct {
             .other => "idle",
         });
         row.setChild(line.as(gtk.Widget));
-        const t = gpa.create(Target) catch return;
-        t.* = .{
-            .host = it.host,
-            .session_id = gpa.dupeSentinel(u8, it.session_id, 0) catch return,
-            .window_id = gpa.dupeSentinel(u8, it.window_id, 0) catch return,
-            .block_id = gpa.dupeSentinel(u8, it.block_id, 0) catch return,
-        };
-        act.targets.append(gpa, t) catch return;
+        t.* = .{ .host = it.host, .session_id = session_id, .window_id = window_id, .block_id = block_id, .when = when, .bar = progress };
+        act.targets.appendAssumeCapacity(t);
         gobject.Object.setData(row.as(gobject.Object), "target", t);
         act.list.append(row.as(gtk.Widget));
     }

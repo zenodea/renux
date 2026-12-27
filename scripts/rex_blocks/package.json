@@ -1,0 +1,8 @@
+{
+  "name": "renux-markdown-assets",
+  "private": true,
+  "dependencies": {
+    "@mathjax/src": "4.1.3",
+    "beautiful-mermaid": "1.1.3"
+  }
+}

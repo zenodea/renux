@@ -158,27 +158,26 @@ pub fn cancel() void {
 
 /// Which place a dragged group takes, given where each group lies and where the dragged one's
 /// top is now. It changes places with a neighbour once it covers that neighbour's middle.
-pub fn targetIndex(tops: []const f64, heights: []const f64, dragged: usize, top: f64) usize {
+pub fn targetIndex(groups: []const Group, dragged: usize, top: f64) usize {
     var t = dragged;
     var i = dragged;
     while (i > 0) {
         i -= 1;
-        if (top < tops[i] + heights[i] / 2) t = i else break;
+        if (top < groups[i].top + groups[i].height / 2) t = i else break;
     }
     if (t != dragged) return t;
     i = dragged + 1;
-    while (i < tops.len) : (i += 1) {
-        if (top + heights[dragged] > tops[i] + heights[i] / 2) t = i else break;
+    while (i < groups.len) : (i += 1) {
+        if (top + groups[dragged].height > groups[i].top + groups[i].height / 2) t = i else break;
     }
     return t;
 }
 
 /// Where the dragged group's top is once it has landed at `target`: the groups between slid
 /// over by its height, so it takes the far end of the space they filled.
-pub fn slotTop(tops: []const f64, heights: []const f64, dragged: usize, target: usize) f64 {
-    if (target < dragged) return tops[target];
-    if (target > dragged) return tops[target] + heights[target] - heights[dragged];
-    return tops[dragged];
+pub fn slotTop(groups: []const Group, dragged: usize, target: usize) f64 {
+    if (target > dragged) return groups[target].top + groups[target].height - groups[dragged].height;
+    return groups[target].top;
 }
 
 fn measure(list: *gtk.ListBox, groups: []Group) bool {
@@ -272,14 +271,7 @@ fn place(r: *Reorder) void {
     const wanted = toList(r.list, r.layer, r.pointer - r.grab);
     r.at = std.math.clamp(wanted, first.top, @max(first.top, last.top + last.height - h));
     moveGhost(r);
-    var tops: [64]f64 = undefined;
-    var heights: [64]f64 = undefined;
-    const n = @min(r.groups.len, tops.len);
-    for (r.groups[0..n], 0..) |g, i| {
-        tops[i] = g.top;
-        heights[i] = g.height;
-    }
-    const t = targetIndex(tops[0..n], heights[0..n], r.dragged, r.at);
+    const t = targetIndex(r.groups, r.dragged, r.at);
     if (t != r.target) {
         r.target = t;
         shiftRows(r);
@@ -343,14 +335,7 @@ fn onTick(_: *gtk.Widget, clock: *gdk.FrameClock, data: ?*anyopaque) callconv(.c
         .settling => {
             if (r.settle_began == 0) r.settle_began = now;
             const p = std.math.clamp(@as(f64, @floatFromInt(now - r.settle_began)) / @as(f64, @floatFromInt(settle_us)), 0, 1);
-            var tops: [64]f64 = undefined;
-            var heights: [64]f64 = undefined;
-            const n = @min(r.groups.len, tops.len);
-            for (r.groups[0..n], 0..) |g, i| {
-                tops[i] = g.top;
-                heights[i] = g.height;
-            }
-            const to = slotTop(tops[0..n], heights[0..n], r.dragged, r.target);
+            const to = slotTop(r.groups, r.dragged, r.target);
             // Fast at first, easing into place.
             const eased = 1 - std.math.pow(f64, 1 - p, 3);
             r.at = r.settle_from + (to - r.settle_from) * eased;
@@ -399,27 +384,39 @@ fn finish(r: *Reorder) void {
     gpa.destroy(r);
 }
 
+/// 40, 100 and 60 tall, one after another.
+const three_groups = [_]Group{
+    .{ .first = 0, .count = 1, .top = 0, .height = 40 },
+    .{ .first = 1, .count = 1, .top = 40, .height = 100 },
+    .{ .first = 2, .count = 1, .top = 140, .height = 60 },
+};
+
 test "a dragged group changes places once it covers a neighbour's middle" {
-    // Three groups, 40, 100 and 60 tall, one after another.
-    const tops = [_]f64{ 0, 40, 140 };
-    const heights = [_]f64{ 40, 100, 60 };
+    const groups = three_groups;
     // The first, dragged down: it stays until its bottom passes the middle of the second.
-    try std.testing.expectEqual(@as(usize, 0), targetIndex(&tops, &heights, 0, 0));
-    try std.testing.expectEqual(@as(usize, 0), targetIndex(&tops, &heights, 0, 49));
-    try std.testing.expectEqual(@as(usize, 1), targetIndex(&tops, &heights, 0, 51));
-    try std.testing.expectEqual(@as(usize, 2), targetIndex(&tops, &heights, 0, 131));
+    try std.testing.expectEqual(@as(usize, 0), targetIndex(&groups, 0, 0));
+    try std.testing.expectEqual(@as(usize, 0), targetIndex(&groups, 0, 49));
+    try std.testing.expectEqual(@as(usize, 1), targetIndex(&groups, 0, 51));
+    try std.testing.expectEqual(@as(usize, 2), targetIndex(&groups, 0, 131));
     // The last, dragged up: its top has to pass a group's middle.
-    try std.testing.expectEqual(@as(usize, 2), targetIndex(&tops, &heights, 2, 95));
-    try std.testing.expectEqual(@as(usize, 1), targetIndex(&tops, &heights, 2, 85));
-    try std.testing.expectEqual(@as(usize, 0), targetIndex(&tops, &heights, 2, 10));
+    try std.testing.expectEqual(@as(usize, 2), targetIndex(&groups, 2, 95));
+    try std.testing.expectEqual(@as(usize, 1), targetIndex(&groups, 2, 85));
+    try std.testing.expectEqual(@as(usize, 0), targetIndex(&groups, 2, 10));
 }
 
 test "a landed group takes the far end of the space its neighbours slid out of" {
-    const tops = [_]f64{ 0, 40, 140 };
-    const heights = [_]f64{ 40, 100, 60 };
+    const groups = three_groups;
     // The first group to the end: the other two slide up by 40, and it sits under them.
-    try std.testing.expectEqual(@as(f64, 160), slotTop(&tops, &heights, 0, 2));
+    try std.testing.expectEqual(@as(f64, 160), slotTop(&groups, 0, 2));
     // The last to the front: it sits where the first was.
-    try std.testing.expectEqual(@as(f64, 0), slotTop(&tops, &heights, 2, 0));
-    try std.testing.expectEqual(@as(f64, 40), slotTop(&tops, &heights, 1, 1));
+    try std.testing.expectEqual(@as(f64, 0), slotTop(&groups, 2, 0));
+    try std.testing.expectEqual(@as(f64, 40), slotTop(&groups, 1, 1));
+}
+
+test "a group far down a long list can be dragged to either end" {
+    var groups: [100]Group = undefined;
+    for (&groups, 0..) |*g, i| g.* = .{ .first = i, .count = 1, .top = @floatFromInt(i * 10), .height = 10 };
+    try std.testing.expectEqual(@as(usize, 99), targetIndex(&groups, 80, 990));
+    try std.testing.expectEqual(@as(usize, 0), targetIndex(&groups, 80, 0));
+    try std.testing.expectEqual(@as(f64, 990), slotTop(&groups, 80, 99));
 }

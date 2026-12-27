@@ -66,16 +66,24 @@ pub const Tracker = struct {
         var roots_changed = false;
         for (t.agents.items) |*a| a.seen = false;
         for (app.hosts.items) |host| {
-            const server = host.server;
-            if (host.remote() or server.state != .online) continue;
-            var views = server.views.valueIterator();
-            while (views.next()) |v| for (v.*.windows) |window| for (window.layers) |layer| for (layer.blocks) |block| {
+            if (host.remote()) continue;
+            // An agent outlives a lost connection, and so does its link. What still runs is
+            // known once the host is back and each pane's program has been read again.
+            if (host.server.state != .online) {
+                t.keep(host.serial, null);
+                continue;
+            }
+            var live = host.liveBlocks();
+            while (live.next()) |l| {
+                const block = l.block;
                 if (!block.isTerminal()) continue;
-                const info = server.blockInfo(block.id) orelse continue;
-                const pid = info.foreground_pid orelse continue;
+                const pid = l.info.foreground_pid orelse {
+                    if (l.info.details != .read) t.keep(host.serial, block.id);
+                    continue;
+                };
                 // A status record can outlive its agent. Never follow a shell or editor just
                 // because it inherited a pane that still has a status on the board.
-                if (!programs.isAgent(info.program)) continue;
+                if (!programs.isAgent(l.info.program)) continue;
                 for (t.agents.items) |*a| {
                     if (a.root.pid != pid) continue;
                     if (a.host == host.serial and std.mem.eql(u8, a.block, block.id)) a.seen = true;
@@ -87,7 +95,7 @@ pub const Tracker = struct {
                     t.agents.appendAssumeCapacity(.{ .host = host.serial, .block = id, .root = .{ .pid = pid, .token = t.last_token } });
                     roots_changed = true;
                 }
-            };
+            }
         }
         var i: usize = 0;
         while (i < t.agents.items.len) {
@@ -99,6 +107,13 @@ pub const Tracker = struct {
             }
         }
         return roots_changed;
+    }
+
+    /// Marks a host's agents as still followed, or only the one in `block`.
+    fn keep(t: *Tracker, host: usize, block: ?[]const u8) void {
+        for (t.agents.items) |*a| {
+            if (a.host == host and (block == null or std.mem.eql(u8, a.block, block.?))) a.seen = true;
+        }
     }
 
     /// Borrowed until the next main-loop callback. Cards copy the link, never keep this.
@@ -270,14 +285,19 @@ const Work = struct {
     }
 
     fn start(w: *Work, now: i64) bool {
-        if (w.path.len != 0 and w.head == null) {
-            w.due = std.math.maxInt(i64);
-            if (w.named != null) return proc.runInRepo(w.path, &.{ "git", "remote", "get-url", "origin" }, w, originDone);
-            return proc.runInRepo(w.path, &.{ "git", "rev-parse", "HEAD", "--symbolic-full-name", "HEAD" }, w, gitDone);
-        }
         // A push can precede PR creation. Retry quickly at first, then back off.
         const delays = [_]i64{ 5, 20, 60, 300 };
         const wait = if (w.pull != null) 120 else delays[@min(w.tries, delays.len - 1)];
+        if (w.path.len != 0 and w.head == null) {
+            // What git answers settles it. Only a git that couldn't be started is tried again.
+            const started = if (w.named != null)
+                proc.runInRepo(w.path, &.{ "git", "remote", "get-url", "origin" }, w, originDone)
+            else
+                proc.runInRepo(w.path, &.{ "git", "rev-parse", "HEAD", "--symbolic-full-name", "HEAD" }, w, gitDone);
+            w.due = if (started) std.math.maxInt(i64) else now + wait * std.time.us_per_s;
+            if (!started) w.tries +|= 1;
+            return started;
+        }
         w.due = now + wait * std.time.us_per_s;
         w.tries +|= 1;
         var target = w.named orelse parseHead(w.head.?).?;
@@ -407,9 +427,22 @@ test "only live local agents are followed, independently of status and board vis
     info.program = &shell;
     try std.testing.expect(t.collect(&app) and t.agents.items.len == 0);
     info.program = &program;
+    info.foreground_pid = 789;
+    try std.testing.expect(t.collect(&app));
+    // A dropped connection forgets the process, and it is unknown until the pane is read again.
+    const kept = t.agents.items[0].root.token;
     server.state = .offline;
+    info.foreground_pid = null;
     try std.testing.expect(!t.collect(&app));
     server.state = .online;
+    try std.testing.expect(!t.collect(&app));
+    info.foreground_pid = 789;
+    info.details = .read;
+    try std.testing.expect(!t.collect(&app));
+    try std.testing.expectEqual(kept, t.agents.items[0].root.token);
+    info.foreground_pid = null;
+    try std.testing.expect(t.collect(&app) and t.agents.items.len == 0);
+    info.foreground_pid = 789;
     var remote = "ssh://elsewhere".*;
     server.url = &remote;
     try std.testing.expect(!t.collect(&app));

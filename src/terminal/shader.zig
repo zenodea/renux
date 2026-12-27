@@ -240,6 +240,13 @@ pub const Pane = struct {
     /// Where the shader leaves the pane's glass, for the desktop's blur to follow.
     shape: Shape = .{},
 
+    /// The next cursor starts a new trail. Keep textures and the pane shader's clock.
+    pub fn forgetCursor(p: *Pane) void {
+        p.current_cursor = @splat(0);
+        p.previous_cursor = @splat(0);
+        p.smear_drawn = false;
+    }
+
     /// Frees the pane's textures, such as when it closes.
     pub fn deinit(p: *Pane) void {
         p.shape.rows.deinit(gpa);
@@ -278,6 +285,9 @@ const Locations = struct {
     background_color: c_int = -1,
     foreground_color: c_int = -1,
     cursor_color: c_int = -1,
+    cursor_text: c_int = -1,
+    selection_foreground_color: c_int = -1,
+    selection_background_color: c_int = -1,
     /// Renux's own: the background that fills what a shader leaves see-through, and where the
     /// drawn region starts in the whole picture.
     renux_background: c_int = -1,
@@ -1082,8 +1092,18 @@ fn setUniforms(prog: *const Program, p: *Pane, pw: c_int, ph: c_int, look: *cons
     gl.epoxy_glUniform3f.?(loc.background_color, bg[0], bg[1], bg[2]);
     gl.epoxy_glUniform3f.?(loc.foreground_color, fg[0], fg[1], fg[2]);
     gl.epoxy_glUniform3f.?(loc.cursor_color, color[0], color[1], color[2]);
+    // As the terminal draws them: without colors of its own, a selection swaps the pane's.
+    const prefs = &settings.current;
+    const cursor_text = rgba(if (prefs.cursor_text_color != 0) prefs.cursor_text_color else look.bg, 1);
+    const selection_bg = rgba(if (prefs.selection_bg != 0) prefs.selection_bg else look.fg, 1);
+    const selection_fg = rgba(if (prefs.selection_fg != 0) prefs.selection_fg else if (prefs.selection_bg != 0) look.fg else look.bg, 1);
+    gl.epoxy_glUniform3f.?(loc.cursor_text, cursor_text[0], cursor_text[1], cursor_text[2]);
+    gl.epoxy_glUniform3f.?(loc.selection_foreground_color, selection_fg[0], selection_fg[1], selection_fg[2]);
+    gl.epoxy_glUniform3f.?(loc.selection_background_color, selection_bg[0], selection_bg[1], selection_bg[2]);
 
-    // The date as Shadertoy gives it: year, month from 0, day, and seconds into the day.
+    // The date as Shadertoy gives it: year, month from 0, day, and seconds into the day. Few
+    // shaders ask for it, and the time zone is looked up anew each time.
+    if (loc.date == -1) return;
     const dt = glib.DateTime.newNowLocal() orelse return;
     defer dt.unref();
     const secs: f32 = @floatFromInt(dt.getHour() * 3600 + dt.getMinute() * 60);
@@ -1128,6 +1148,21 @@ test "smear measures each move from the last box, including skipped moves" {
     const defaults = Smear.fromSource(bundled, bundled) orelse return error.NoDefaults;
     try expect(defaults.min_jump == 0 and defaults.duration > 0 and defaults.opacity > 0);
     try expect(Smear.fromSource("edited", bundled) == null);
+}
+
+test "a split picker breaks the trail but the next move still smears" {
+    const smear: Smear = .{ .min_jump = 1, .duration = 0.12, .opacity = 0.85 };
+    var p: Pane = .{ .smear_drawn = true };
+    var look: Look = .{ .cursor = .{ 8, 12, 8, 20 }, .cursor_visible = true };
+    trackCursor(&p, 600, 1, &look);
+    p.forgetCursor();
+    try std.testing.expect(!p.smear_drawn);
+    look.cursor[0] = 640;
+    trackCursor(&p, 600, 1, &look);
+    try std.testing.expect(!smear.visible(&p, 0));
+    look.cursor[1] += 40;
+    trackCursor(&p, 600, 1, &look);
+    try std.testing.expect(smear.visible(&p, 0));
 }
 
 test "a shader's adjustable numbers are read from its marked constants" {

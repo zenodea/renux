@@ -1,5 +1,9 @@
 const std = @import("std");
 
+// Where the Browser's helper is installed. The packaging scripts and the Browser's GUI test read
+// this line. A new number leaves the old folder to a Renux that is still running.
+const browser_dir = "lib/renux/browser-v9";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -14,7 +18,27 @@ pub fn build(b: *std.Build) void {
     // The version, from build.zig.zon, and whether the development hooks are built in:
     // `-Ddev` adds the test script, screenshots and the frame log, which releases leave out.
     const dev = b.option(bool, "dev", "Build in the development hooks (RENUX_SCRIPT, RENUX_SHOT, RENUX_PERF)") orelse false;
+    const all = b.option(bool, "all", "Install all supported Rex blocks") orelse false;
+    const chromium = b.option(bool, "chromium", "Install Browser (Linux, requires wlroots 0.20)") orelse (all and target.result.os.tag == .linux);
+    const markdown = b.option(bool, "markdown", "Install the Markdown block") orelse all;
+    const nvim = b.option(bool, "nvim", "Install the Nvim block") orelse all;
+    const yazi = b.option(bool, "yazi", "Install the Yazi block") orelse all;
+    const lazygit = b.option(bool, "lazygit", "Install the Lazygit block") orelse all;
+    const system = b.option(bool, "system", "Install the System block") orelse all;
+    const rip = b.option(bool, "rip", "Install the rip agent block") orelse all;
+    const blocks = b.fmt("{s}{s}{s}{s}{s}{s}{s}", .{
+        if (chromium) "Browser " else "", if (markdown) "Markdown " else "",
+        if (nvim) "Nvim " else "",        if (yazi) "Yazi " else "",
+        if (lazygit) "Lazygit " else "",  if (system) "System " else "",
+        if (rip) "Rip " else "",
+    });
+    if (chromium and target.result.os.tag != .linux) std.process.fatal("-Dchromium=true only works on Linux; leave it out to build for {t}", .{target.result.os.tag});
     const options = b.addOptions();
+    options.addOption(bool, "chromium", chromium);
+    options.addOption([]const u8, "browser_dir", browser_dir);
+    options.addOption(bool, "markdown", markdown);
+    options.addOption(bool, "rip", rip);
+    options.addOption([]const u8, "blocks", std.mem.trimEnd(u8, blocks, " "));
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption(bool, "dev", dev);
     options.addOption([]const u8, "cursor_smear", @embedFile("data/shaders/cursor-smear.glsl"));
@@ -53,6 +77,24 @@ pub fn build(b: *std.Build) void {
     vt_header.defineCMacro("GHOSTTY_STATIC", "");
     mod.addImport("vtc", vt_header.createModule());
 
+    const md_header = b.addTranslateC(.{
+        .root_source_file = b.path("src/blocks/markdown/md4c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    md_header.linkSystemLibrary("md4c", .{});
+    mod.addImport("md4c", md_header.createModule());
+    mod.linkSystemLibrary("md4c", .{});
+
+    const syntax_header = b.addTranslateC(.{
+        .root_source_file = b.path("src/blocks/markdown/syntax.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    syntax_header.linkSystemLibrary("tree-sitter", .{});
+    mod.addImport("tree_sitter", syntax_header.createModule());
+    mod.linkSystemLibrary("tree-sitter", .{});
+
     // OpenGL through libepoxy, for custom shaders.
     const gl_header = b.addTranslateC(.{
         .root_source_file = b.path("src/terminal/gl.h"),
@@ -66,6 +108,37 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (target.result.os.tag == .linux) {
+        if (chromium) {
+            const pane = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+            pane.addCSourceFiles(.{
+                .root = b.path("src/blocks/web"),
+                .files = &.{ "pane.c", "input.c", "clipboard.c", "surface.c" },
+                .flags = &.{ "-std=gnu17", "-DWLR_USE_UNSTABLE" },
+            });
+            const libs = [_][]const u8{ "wlroots-0.20", "gtk4", "gio-unix-2.0", "wayland-server", "wayland-protocols", "xkbcommon", "libdrm", "pixman-1", "libjpeg", "libpng" };
+            const check = b.addSystemCommand(&.{ "pkg-config", "--print-errors", "--exists" });
+            check.setName("check Browser dependencies (use -Dchromium=false to build without Browser)");
+            check.addArgs(&libs);
+            for (libs) |lib| pane.linkSystemLibrary(lib, .{});
+            if (b.runFallible(&.{ "pkg-config", "--exists", "gtk4-x11", "xkbcommon-x11", "x11-xcb" }, .{}) == .success) {
+                pane.addCMacro("RENUX_X11_KEYMAP", "1");
+                pane.linkSystemLibrary("xkbcommon-x11", .{ .use_pkg_config = .force });
+                pane.linkSystemLibrary("x11-xcb", .{ .use_pkg_config = .force });
+            }
+            const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
+            so.step.dependOn(&check.step);
+            const dir = browser_dir ++ "/";
+            b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
+            inline for (.{
+                "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",
+                "extension/manifest.json",    "extension/worker.js",  "extension/document.js", "extension/diagnostics.js", "extension/devtools_page.html",
+                "extension/devtools_page.js", "extension/editing.js",
+            }) |name|
+                b.installFile("src/blocks/web/" ++ name, dir ++ name);
+            inline for (.{ "__init__.py", "runtime.py", "actions.py" }) |name|
+                b.installFile("scripts/rex_blocks/web/" ++ name, dir ++ "web/" ++ name);
+        }
+
         const launcher = b.createModule(.{
             .root_source_file = b.path("src/single_launch.zig"),
             .target = target,
@@ -100,6 +173,21 @@ pub fn build(b: *std.Build) void {
     b.installFile("data/fonts/SymbolsNerdFont-LICENSE.txt", "share/renux/fonts/SymbolsNerdFont-LICENSE.txt");
     // The shaders that come with Renux, chosen by name in Settings.
     b.installDirectory(.{ .source_dir = b.path("data/shaders"), .install_dir = .prefix, .install_subdir = "share/renux/shaders", .include_extensions = &.{".glsl"} });
+    if (blocks.len != 0) {
+        const src = "scripts/rex_blocks/";
+        const dest = "share/renux/rex_blocks/";
+        // An older install in this prefix may still contain deselected modules.
+        const manifest = b.addWriteFiles().add("blocks.txt", blocks);
+        b.getInstallStep().dependOn(&b.addInstallFile(manifest, dest ++ "blocks.txt").step);
+        inline for (.{ "plugin.py", "setup_native.py", "common.py", "SKILL.md" }) |name|
+            b.installFile(src ++ name, dest ++ name);
+        inline for (.{ "web", "markdown", "nvim" }, .{ chromium, markdown or rip, nvim }) |dir, enabled| {
+            if (enabled) b.installDirectory(.{ .source_dir = b.path(src ++ dir), .install_dir = .prefix, .install_subdir = dest ++ dir, .include_extensions = &.{ ".py", "render.mjs" } });
+        }
+        inline for (.{ "browser.py", "yazi.py", "lazygit.py", "system.py", "rip.py", "package.json", "package-lock.json" }, .{ chromium, yazi, lazygit, system, rip, markdown or rip, markdown or rip }) |name, enabled| {
+            if (enabled) b.installFile(src ++ name, dest ++ name);
+        }
+    }
     // Fontconfig takes the bundled font on Linux.
     if (target.result.os.tag != .macos) mod.linkSystemLibrary("fontconfig", .{});
     // Draws PDF pages for the file peek.

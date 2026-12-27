@@ -11,6 +11,9 @@ pub const protocol = "rex.control.v1";
 pub const api_revision = 17;
 pub const min_api_revision = 10;
 const call_timeout_ms = 15_000;
+/// How long a connection may take from its start to the server's welcome.
+const welcome_timeout_ms = 20_000;
+const max_label = 48;
 
 pub const Welcome = struct {
     client_id: []const u8,
@@ -71,6 +74,10 @@ pub const Control = struct {
     token: ?[]u8,
     revision: u32,
     welcomed: bool = false,
+    /// The server answered the hello with an error instead of a welcome.
+    refused: bool = false,
+    /// Ends a connection that is never welcomed.
+    deadline: c_uint = 0,
     /// The socket closed by itself and is already gone.
     socket_done: bool = false,
     /// The owner closed or abandoned this control. Its memory is freed from the main loop, never
@@ -80,7 +87,7 @@ pub const Control = struct {
     pub fn open(url: []const u8, label: []const u8, version: []const u8, reconnect_token: ?[]const u8, revision: u32, listener: Listener) !*Control {
         const c = try gpa.create(Control);
         errdefer gpa.destroy(c);
-        const own_label = try gpa.dupe(u8, label[0..@min(label.len, 48)]);
+        const own_label = try gpa.dupe(u8, shortLabel(label));
         errdefer gpa.free(own_label);
         const own_version = try gpa.dupe(u8, version);
         errdefer gpa.free(own_version);
@@ -95,7 +102,13 @@ pub const Control = struct {
             .on_message = onMessage,
             .on_close = onClose,
         });
+        c.deadline = glib.timeoutAdd(welcome_timeout_ms, &unwelcomed, c);
         return c;
+    }
+
+    fn cancelDeadline(c: *Control) void {
+        if (c.deadline != 0) _ = glib.Source.remove(c.deadline);
+        c.deadline = 0;
     }
 
     /// Sends a request; `cb` hears the response, a refusal, or a timeout.
@@ -164,6 +177,7 @@ pub const Control = struct {
 
     /// Fails what's still waiting now; the socket is closed, so nothing else can arrive.
     fn destroy(c: *Control) void {
+        c.cancelDeadline();
         c.failAll("disconnected", "Not connected to the server");
         _ = glib.idleAdd(&free, c);
     }
@@ -195,6 +209,28 @@ pub const Control = struct {
     }
 };
 
+/// `label` cut to what Rex takes, never inside a character.
+fn shortLabel(label: []const u8) []const u8 {
+    if (label.len <= max_label) return label;
+    var end: usize = max_label;
+    while (end > 0 and label[end] & 0xC0 == 0x80) end -= 1;
+    return label[0..end];
+}
+
+test shortLabel {
+    try std.testing.expectEqualStrings("laptop", shortLabel("laptop"));
+    try std.testing.expectEqualStrings("éééééééééééééééééééééééé", shortLabel("ééééééééééééééééééééééééé"));
+    try std.testing.expectEqualStrings("aééééééééééééééééééééééé", shortLabel("aéééééééééééééééééééééééé"));
+}
+
+/// Something answers on the connection, but not with a welcome.
+fn unwelcomed(data: ?*anyopaque) callconv(.c) c_int {
+    const c: *Control = @ptrCast(@alignCast(data.?));
+    c.deadline = 0;
+    c.listener.on_closed(c.listener.ctx, c, "The server didn't answer", 0);
+    return 0;
+}
+
 fn timedOut(data: ?*anyopaque) callconv(.c) c_int {
     const p: *Pending = @ptrCast(@alignCast(data.?));
     const c = p.control;
@@ -216,7 +252,7 @@ fn onOpen(ctx: *anyopaque) void {
             .platform = "other",
             .name = "Renux",
             .version = c.version,
-            .label = c.label,
+            .label = json.Text{ .bytes = c.label },
         },
     }, .{ .emit_null_optional_fields = false }) catch return;
     defer gpa.free(hello);
@@ -236,6 +272,7 @@ fn onMessage(ctx: *anyopaque, binary: bool, data: []const u8) void {
             return;
         }
         const client = json.get(msg, "client");
+        c.cancelDeadline();
         c.welcomed = true;
         c.listener.on_welcome(c.listener.ctx, c, .{
             .client_id = json.str(client, "id") orelse "",
@@ -261,6 +298,10 @@ fn onMessage(ctx: *anyopaque, binary: bool, data: []const u8) void {
     } else if (std.mem.eql(u8, kind, "event")) {
         const event = json.get(msg, "payload");
         c.listener.on_event(c.listener.ctx, c, json.str(event, "type") orelse "", json.get(event, "payload"));
+    } else if (std.mem.eql(u8, kind, "error") and !c.welcomed) {
+        c.refused = true;
+        const why = json.str(json.get(msg, "error"), "message") orelse json.str(msg, "message") orelse "The server refused the connection";
+        c.listener.on_closed(c.listener.ctx, c, why, 0);
     }
 }
 
@@ -268,6 +309,7 @@ fn onClose(ctx: *anyopaque, code: u16, reason: []const u8) void {
     const c: *Control = @ptrCast(@alignCast(ctx));
     // The socket is finished; the owner decides whether to drop this control.
     c.socket_done = true;
+    c.cancelDeadline();
     c.failAll("disconnected", reason);
     // A failed call may already have made the owner drop this control; it has heard enough then.
     if (c.dead) return;
