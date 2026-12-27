@@ -107,9 +107,12 @@ pub const View = union(enum) {
                 if (!e.visible()) return false;
                 e.term.server.notifyMessage("Use / to search in Nvim, or switch to the terminal view");
             },
-            .markdown => |d| d.search.open(false),
+            .markdown => |d| if (d.visible()) d.search.open(false) else return false,
             .rip => |r| if (r.visible()) r.search.open(false) else return false,
-            .web => |b| _ = b.key('f', 0, keys.ctrl),
+            .web => |b| {
+                if (!b.visible()) return false;
+                _ = b.key('f', 0, keys.ctrl);
+            },
         }
         return true;
     }
