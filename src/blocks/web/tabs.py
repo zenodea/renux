@@ -74,6 +74,15 @@ def register(home):
     return extension
 
 
+def environment(home, display):
+    env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(home), XDG_RUNTIME_DIR=str(home),
+               WAYLAND_DISPLAY=str(display), XDG_SESSION_TYPE='wayland', LANG='C.UTF-8')
+    # Pages need the user's language and proxy. Nothing else of the desktop reaches Chromium.
+    env.update((name, value) for name, value in os.environ.items()
+               if name in ('LANG', 'LANGUAGE') or name.startswith('LC_') or name.endswith(('_proxy', '_PROXY')))
+    return env
+
+
 class Toolbar:
     def __init__(self, emit, home, block, surface, *, retry=False):
         self.emit = emit
@@ -312,8 +321,6 @@ class Toolbar:
 
 async def run(home, chrome, display, block, reader, emit, stop, *, retry):
     extension = register(home)
-    env = dict(HOME=str(home), PATH=os.defpath, TMPDIR=str(home), XDG_RUNTIME_DIR=str(home),
-               WAYLAND_DISPLAY=str(display), XDG_SESSION_TYPE='wayland', LANG='C.UTF-8')
     # Dock native DevTools in this one embedded window. Nothing is written to
     # the user's desktop profile, and no debugging port or pipe is opened.
     prefs = home / '.config/chromium/Default/Preferences'
@@ -333,8 +340,8 @@ async def run(home, chrome, display, block, reader, emit, stop, *, retry):
         # it keeps Chromium's built-in F12 inspector available.
         proc = await asyncio.create_subprocess_exec(
             chrome, '--ozone-platform=wayland', '--gtk-version=4', '--no-first-run', '--no-default-browser-check',
-            '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home, env=env,
-            start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+            '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home,
+            env=environment(home, display), start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             preexec_fn=lambda: libc.prctl(1, signal.SIGKILL))  # PR_SET_PDEATHSIG, if this helper is killed.
         jobs = [asyncio.create_task(coro) for coro in (

@@ -87,8 +87,21 @@ def sweeping():
             os.close(fd)
 
 
+def chromium_environment():
+    desktop = dict(HOME='/home/user', DISPLAY=':0', DBUS_SESSION_BUS_ADDRESS='unix:path=/run/bus', LANG='it_IT.UTF-8',
+                   LC_TIME='en_GB.UTF-8', LANGUAGE='it:en', https_proxy='http://proxy:3128', NO_PROXY='localhost')
+    with patch.dict(os.environ, desktop, clear=True):
+        env = tabs.environment(Path('/tmp/home'), Path('/tmp/pane/wayland'))
+    private = dict(HOME='/tmp/home', PATH=os.defpath, TMPDIR='/tmp/home', XDG_RUNTIME_DIR='/tmp/home',
+                   WAYLAND_DISPLAY='/tmp/pane/wayland', XDG_SESSION_TYPE='wayland')
+    assert env == private | {name: desktop[name] for name in ('LANG', 'LC_TIME', 'LANGUAGE', 'https_proxy', 'NO_PROXY')}
+    with patch.dict(os.environ, clear=True):
+        assert tabs.environment(Path('/tmp/home'), Path('/tmp/pane/wayland')) == private | dict(LANG='C.UTF-8')
+
+
 if __name__ == '__main__':
     saving()
     sweeping()
+    chromium_environment()
     asyncio.run(forwarding())
     asyncio.run(strangers())
