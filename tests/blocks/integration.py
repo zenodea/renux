@@ -261,6 +261,11 @@ end})
             rex('send-key', '-b', second, 'i', 'h', 'i', 'esc')
             wait(lambda: 'hiPublished' in call(doc, 'document')['markdown'])
             assert 'hiPublished' not in readme.read_text()
+            wait(lambda: 'hiPublished' in rex('capture', '-b', doc))
+            rex('block', 'close', second)
+            # No call in between: the preview goes back to watching the file by itself.
+            wait(lambda: 'hiPublished' not in rex('capture', '-b', doc))
+            assert call(doc, 'document')['markdown'] == readme.read_text()
             call(doc, 'render', markdown='# Shared\n\nAgent text')
             wait(lambda: 'Agent text' in rex('capture', '-b', doc))
             assert not call(doc, 'comments')['comments']

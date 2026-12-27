@@ -365,6 +365,11 @@ class Integration:
                 # Pausing on a non-Markdown buffer keeps the last preview without
                 # publishing arbitrary editor contents to the document.
                 continue
+        # The editor is gone: stop following, so the watcher shows the file on disk again.
+        doc = self.doc
+        self._publish(doc['path'], doc['markdown'], doc['heading'])
+        if self.watcher is None or self.watcher.done():
+            self.watcher = asyncio.create_task(self._watch())
 
     def _publish(self, path, markdown, heading=None, following=False):
         if not isinstance(markdown, str) or '\0' in markdown:
