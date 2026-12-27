@@ -527,6 +527,20 @@ fn numberAt(label: *gtk.Label, byte: c_int, marks: []const Mark) ?usize {
     return null;
 }
 
+/// Pango units as pixels.
+pub fn pixels(units: c_int) f64 {
+    return @as(f64, @floatFromInt(units)) / pango.SCALE;
+}
+
+/// Where a label's corner is in the viewport, when some of the label is in sight.
+pub fn inSight(label: *gtk.Label, vp: *gtk.Widget) ?Point {
+    const w = label.as(gtk.Widget);
+    var at: Point = .{ .x = 0, .y = 0 };
+    if (w.getMapped() == 0 or w.translateCoordinates(vp, 0, 0, &at.x, &at.y) == 0) return null;
+    if (at.y >= @as(f64, @floatFromInt(vp.getHeight())) or at.y + @as(f64, @floatFromInt(w.getHeight())) <= 0) return null;
+    return at;
+}
+
 pub fn layoutIndex(root: *gtk.Widget, label: *gtk.Label, x: f64, y: f64, byte: *c_int, trailing: *c_int) bool {
     const w = label.as(gtk.Widget);
     var lx: f64 = 0;

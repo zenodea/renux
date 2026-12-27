@@ -333,7 +333,7 @@ pub const Review = struct {
             "Can't save notes to disk. Copy your edits before quitting.");
     }
     pub fn load(r: *Review, path: []const u8, inline_id: []const u8) void {
-        const page = r.drafts.page(path, Blocks{ .server = r.doc.term.server });
+        const page = r.drafts.page(path, Blocks{ .server = r.server });
         const new_file = page != r.page;
         const new_text = !new_file and !eql(u8, r.inline_id, inline_id);
         if (new_file or new_text) {
@@ -367,7 +367,7 @@ pub const Review = struct {
                 if (!r.doc.term.active_pane) if (focused) |w| {
                     _ = w.grabFocus();
                 };
-            } else if (unfinished and previous.?.state == .saved) r.doc.term.server.notifyMessage("Your unfinished note is kept with the previous document");
+            } else if (unfinished and previous.?.state == .saved) r.server.notifyMessage("Your unfinished note is kept with the previous document");
             if (page.state != .saved and !page.save()) r.saveWarning();
         } else if (new_text) {
             gpa.free(r.inline_id);
@@ -387,7 +387,7 @@ pub const Review = struct {
         r.refresh();
         if (new_text and r.lost > lost) {
             var buf: [96]u8 = undefined;
-            r.doc.term.server.notifyMessage(if (r.lost == 1)
+            r.server.notifyMessage(if (r.lost == 1)
                 "1 draft no longer matches this text. It is still in Notes."
             else
                 std.fmt.bufPrint(&buf, "{d} drafts no longer match this text. They are still in Notes.", .{r.lost}) catch unreachable);
@@ -407,7 +407,7 @@ pub const Review = struct {
         r.last_poll = now;
         // Nobody asked for this one, so it says nothing when there is no connection.
         const tv = r.doc.term;
-        const c = tv.server.control orelse return;
+        const c = r.server.control orelse return;
         const version: []const u8 = if (r.shared) |s| s.value.version else "";
         r.fetch = .waiting;
         c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = "comments", .args = .{ .version = version, .revision = r.revision() } }, control.Callback.of(Review, r, fetched));
@@ -441,8 +441,8 @@ pub const Review = struct {
     }
     fn send(r: *Review, action: Action, args: anytype) void {
         const tv = r.doc.term;
-        const c = tv.server.control orelse return tv.server.notifyMessage("Not connected");
-        if (r.request != null) return tv.server.notifyMessage("Comments are updating. Try again.");
+        const c = r.server.control orelse return r.server.notifyMessage("Not connected");
+        if (r.request != null) return r.server.notifyMessage("Comments are updating. Try again.");
         r.begin(action);
         c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = @tagName(action), .args = args }, control.Callback.of(Review, r, received));
     }
@@ -505,7 +505,7 @@ pub const Review = struct {
             return;
         }
         if (!accepted) return;
-        if (action == .publish and saved) r.doc.term.server.notifyMessage("Notes shared on this document");
+        if (action == .publish and saved) r.server.notifyMessage("Notes shared on this document");
         _ = r.take(result.ok);
         r.leaveNote();
         r.refresh();
@@ -751,7 +751,7 @@ pub const Review = struct {
             if (r.editing == null) r.panel.setVisible(0);
             return;
         }
-        r.doc.term.server.notifyMessage("This passage has changed, or is now in the text more than once");
+        r.server.notifyMessage("This passage has changed, or is now in the text more than once");
     }
     fn changed(ctx: ?*anyopaque) void {
         const r: *Review = @ptrCast(@alignCast(ctx.?));
@@ -780,7 +780,7 @@ pub const Review = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const s = passages.quoted(arena.allocator(), r.root(), passages.selected(r.root()) orelse return) catch return;
-        if (s.quote.len > 2048 or s.context.len > 1024) return r.doc.term.server.notifyMessage("Select a shorter quote");
+        if (s.quote.len > 2048 or s.context.len > 1024) return r.server.notifyMessage("Select a shorter quote");
         r.compose(.{ .note = Draft.init(s.quote, s.context, "", passages.placeOf(r.root(), s)) catch return });
     }
     fn reply(b: *gtk.Button, r: *Review) callconv(.c) void {
@@ -799,7 +799,7 @@ pub const Review = struct {
         r.tools.setVisible(0);
         if (r.editing != null or r.asking(.publish)) {
             e.free();
-            return r.doc.term.server.notifyMessage("Finish the current note first");
+            return r.server.notifyMessage(if (r.editing != null) "Finish the current note first" else "Comments are updating. Try again.");
         }
         // Before `editing` is set: `typed` takes any change to a reply for a new one, with a new id.
         r.buffer.setText(@ptrCast(e.note.text.ptr), @intCast(e.note.text.len));
@@ -881,14 +881,13 @@ pub const Review = struct {
     }
     fn saveNote(r: *Review) void {
         const e = r.editing orelse return;
-        const buf = r.input.getBuffer();
         var start: gtk.TextIter = undefined;
         var end: gtk.TextIter = undefined;
-        buf.getBounds(&start, &end);
-        const raw = buf.getText(&start, &end, 0);
+        r.buffer.getBounds(&start, &end);
+        const raw = r.buffer.getText(&start, &end, 0);
         defer glib.free(raw);
         const text = std.mem.trim(u8, std.mem.span(raw), " \r\t\n");
-        if (text.len > 4096) return r.doc.term.server.notifyMessage("Write a comment of up to 4096 bytes");
+        if (text.len > 4096) return r.server.notifyMessage("Write a comment of up to 4096 bytes");
         if (e.reply) |id| {
             if (text.len == 0) return r.cancel();
             return r.send(.reply, .{ .id = id, .text = text });
@@ -908,7 +907,7 @@ pub const Review = struct {
             r.closeEditor();
             return r.refresh();
         }
-        if (drafts.items.len >= 64 and existing == null) return r.doc.term.server.notifyMessage("Share or delete drafts before adding more");
+        if (drafts.items.len >= 64 and existing == null) return r.server.notifyMessage("Share or delete drafts before adding more");
         const note = Draft.init(e.note.quote, e.note.context, text, e.note.place) catch return;
         const old = if (existing) |i| drafts.items[i] else null;
         if (existing) |i| drafts.items[i] = note else drafts.append(gpa, note) catch return note.free();
@@ -955,14 +954,14 @@ pub const Review = struct {
         buf.print(gpa, "Notes on {s}:", .{if (r.path.len == 0) "what you wrote" else std.fs.path.basename(r.path)}) catch return;
         for (r.local().items, 1..) |note, i| buf.print(gpa, "\n\n[{d}] \"{s}\"\n{s}", .{ i, note.quote, note.text }) catch return;
         r.copy(buf.items);
-        r.doc.term.server.notifyMessage("Feedback copied");
+        r.server.notifyMessage("Feedback copied");
     }
     pub fn key(r: *Review, k: c_uint, mods: u4, prefix: u16) bool {
         if (r.doc.clamp.getChild() == null) return false;
         if (mods == keys.ctrl | keys.shift and (k == 's' or k == 'S' or k == 'y' or k == 'Y')) {
             if (r.editing != null) return false;
             if (r.local().items.len == 0) {
-                r.doc.term.server.notifyMessage("No drafts to share");
+                r.server.notifyMessage("No drafts to share");
             } else if (k == 's' or k == 'S') publish(r.menu, r) else copyBatch(r.menu, r);
             return true;
         }
@@ -1005,7 +1004,7 @@ pub const Review = struct {
             gdk.KEY_Return, gdk.KEY_KP_Enter => {
                 const number = if (prefix != 0) @as(usize, prefix) else passages.noteAtCaret(r.root());
                 if (number) |n| {
-                    if (r.mark(n - 1) != null) r.show(n - 1) else r.doc.term.server.notifyMessage("No open note with that number");
+                    if (r.mark(n - 1) != null) r.show(n - 1) else r.server.notifyMessage("No open note with that number");
                 } else r.show(r.active);
             },
             gdk.KEY_Escape => {

@@ -177,9 +177,7 @@ test "flash gives most targets one letter and reaches every target" {
     try std.testing.expectEqual(24, Labels.of(52).single);
 }
 
-fn px(n: c_int) f64 {
-    return @as(f64, @floatFromInt(n)) / pango.SCALE;
-}
+const px = passages.pixels;
 
 fn collect(f: *Flash, cp: u32) !void {
     var page: passages.Page = .{};
@@ -189,15 +187,12 @@ fn collect(f: *Flash, cp: u32) !void {
     const height: f64 = @floatFromInt(f.vp.getHeight());
     for (page.items.items) |p| {
         const w = p.label.as(gtk.Widget);
-        var x: f64 = 0;
-        var y: f64 = 0;
-        if (w.getMapped() == 0 or w.translateCoordinates(f.vp, 0, 0, &x, &y) == 0) continue;
-        if (y >= height or y + @as(f64, @floatFromInt(w.getHeight())) <= 0) continue;
+        const at = passages.inSight(p.label, f.vp) orelse continue;
         var ox: c_int = 0;
         var oy: c_int = 0;
         p.label.getLayoutOffsets(&ox, &oy);
-        x += @floatFromInt(ox);
-        y += @floatFromInt(oy);
+        const x = at.x + @as(f64, @floatFromInt(ox));
+        const y = at.y + @as(f64, @floatFromInt(oy));
         const text = p.label.getText();
         const nested = w.getAncestor(gtk.Viewport.getGObjectType()) != f.vp;
         const it = p.label.getLayout().getIter();

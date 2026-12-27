@@ -59,9 +59,7 @@ const State = struct {
     }
 };
 
-fn pixels(i: c_int) f64 {
-    return @as(f64, @floatFromInt(i)) / pango.SCALE;
-}
+const pixels = passages.pixels;
 
 /// Borrowed until the next layout. Geometry in content coordinates, byte
 /// offset in the GtkLabel's displayed UTF-8 (never markup or source text).
@@ -137,21 +135,18 @@ fn firstVisible(root: *gtk.Widget, vp: *gtk.Widget) ?Box {
     page.collect(root, null) catch return null;
     var partial: ?Box = null;
     for (page.items.items) |p| {
-        const w = p.label.as(gtk.Widget);
-        var x: f64 = 0;
-        var y: f64 = 0;
-        if (w.getMapped() == 0 or w.translateCoordinates(vp, 0, 0, &x, &y) == 0) continue;
-        if (y >= @as(f64, @floatFromInt(vp.getHeight()))) break;
-        if (y + @as(f64, @floatFromInt(w.getHeight())) <= 0) continue;
+        const at = passages.inSight(p.label, vp) orelse continue;
         var line: c_int = 0;
-        if (y < 0) {
+        if (at.y < 0) {
             var index: c_int = 0;
             var trailing: c_int = 0;
-            _ = passages.layoutIndex(vp, p.label, x, 0, &index, &trailing);
+            _ = passages.layoutIndex(vp, p.label, at.x, 0, &index, &trailing);
             p.label.getLayout().indexToLineX(index, 0, &line, null);
         }
         const box = Box.onLine(root, p.label, line, null) orelse continue;
         if (!box.visible(root, vp)) continue;
+        var x: f64 = 0;
+        var y: f64 = 0;
         if (root.translateCoordinates(vp, box.x, box.y, &x, &y) == 0 or y >= 0) return box;
         partial = box;
         const next = Box.onLine(root, p.label, line + 1, null) orelse continue;
