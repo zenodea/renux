@@ -101,29 +101,7 @@ async def permissions():
             assert not any(c.args[0]['op'] == 'navigate' for c in toolbar.send.await_args_list)
 
 
-async def legacy_terminal():
-    bid = 'block:' + str(uuid.uuid4())
-    greetings = []
-
-    async def accept(reader, writer):
-        try:
-            greetings.append(await reader.readexactly(1))
-            if greetings[-1] == b'P':
-                writer.write(b'["frame",640,480]\n')
-                await reader.readexactly(12)
-        finally:
-            writer.close()
-
-    surface = AsyncMock()
-    surface.capture.return_value = b'\x89PNG\r\n\x1a\n'
-    started = AsyncMock()
-    async with await asyncio.start_unix_server(accept, runtime.endpoint(bid, '.kitty.sock')):
-        await asyncio.wait_for(mirror.run(bid, surface, AsyncMock(), started), 3)
-    assert greetings == [b'U', b'P']
-    started.assert_awaited_once_with(None)
-
-
-async def exercise(legacy):
+async def exercise(restarted):
     bid = 'block:' + str(uuid.uuid4())
     msg = dict(block_id=bid, session_id='test', creator='dev.renux.web', flavor='browser')
     assert plugin.properties(plugin.browser)['url']['maxLength'] == 4096
@@ -172,8 +150,8 @@ async def exercise(legacy):
             's.connect(sys.argv[1]); s.sendall(b"P"); assert not s.recv(1)', path)
         assert await probe.wait() == 0
         assert terminal._ENTER not in block.pending
-        if legacy:
-            # An old owner gets a frame immediately. Later owners must not get its URL.
+        if restarted:
+            # A restarted owner gets a frame immediately. Later owners must not get the URL it left.
             reader, writer = await asyncio.open_unix_connection(path)
             writer.write(b'P')
             assert json.loads(await asyncio.wait_for(reader.readline(), 2))[0] == 'frame'
@@ -182,7 +160,7 @@ async def exercise(legacy):
             block.pending.clear()
         task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: b'a=p,i=1' in block.pending)
-        started.assert_awaited_once_with(None if legacy else URL)
+        started.assert_awaited_once_with(None if restarted else URL)
         assert pane.mode == 'private'
         for mode in ('private', 'observe'):
             pane.access(mode)
@@ -236,6 +214,5 @@ async def exercise(legacy):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='k') as folder, patch.dict(os.environ, XDG_RUNTIME_DIR=folder):
         asyncio.run(permissions())
-        asyncio.run(legacy_terminal())
-        asyncio.run(exercise(legacy=False))
-        asyncio.run(exercise(legacy=True))
+        asyncio.run(exercise(restarted=False))
+        asyncio.run(exercise(restarted=True))

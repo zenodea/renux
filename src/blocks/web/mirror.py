@@ -87,21 +87,18 @@ async def run(block, surface, send, started, *, initial=True):
 
     try:
         async with asyncio.timeout(3):
-            # Older terminals close on an unknown greeting. Retry their frame-only protocol.
-            for hello in ((b'U', b'P') if initial else (b'P',)):
-                reader, writer = await asyncio.open_unix_connection(path, limit=16384)
-                if not runtime.same_user(writer):
-                    raise RuntimeError('Untrusted browser terminal')
-                writer.write(hello)
-                if line := await reader.readline():
-                    break
-                writer.close()
-            else:
+            reader, writer = await asyncio.open_unix_connection(path, limit=16384)
+            if not runtime.same_user(writer):
+                raise RuntimeError('Untrusted browser terminal')
+            # Only a first start asks for the address the block was opened with.
+            writer.write(b'U' if initial else b'P')
+            line = await reader.readline()
+            if not line:
                 raise RuntimeError('Kitty view is unavailable or already active')
             initial_url = None
             event = json.loads(line)
             match event:
-                case ['initial', url] if hello == b'U':
+                case ['initial', url] if initial:
                     actions._validate('open', {'url': url})
                     initial_url = url
                     event = json.loads(await reader.readline())

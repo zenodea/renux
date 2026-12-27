@@ -223,7 +223,7 @@ async def serve(initial_url=None):
                 hello = await reader.readexactly(1)
                 if hello not in (b'P', b'U') or not await _owner(block, writer):
                     return
-            # Legacy owners expect a frame first. Never save their URL for a later owner.
+            # An owner that restarted or was already used asks for frames only. Never keep the URL for a later owner.
             if initial_url and hello == b'U':
                 writer.write(actions._line(['initial', initial_url]))
             initial_url = None
