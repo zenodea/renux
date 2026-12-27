@@ -63,7 +63,6 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
         _ = gtk.EventControllerFocus.signals.leave.connect(focus_ctl, *Document, &Document.leaveField, d, .{});
         field.addController(focus_ctl.as(gtk.EventController));
     }
-    tv.document = d;
     tv.view = .{ .markdown = d };
     _ = gtk.Widget.signals.destroy.connect(tv.widget(), *Document, &Document.destroy, d, .{});
     d.timer = glib.timeoutAdd(500, &Document.poll, d);

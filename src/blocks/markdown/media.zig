@@ -196,10 +196,14 @@ const Load = struct {
     problem: ?[:0]u8 = null,
 
     fn create(tv: *TermView, box: *gtk.Box, kind: Kind, source: []const u8) !*Load {
-        const revision = if (tv.document) |doc| blk: {
-            if (doc.dead or doc.retired or doc.len == 0) return error.NoDocument;
-            break :blk doc.revision[0..doc.len];
-        } else if (tv.rip != null and !tv.rip.?.retired and kind != .image) "" else return error.NoDocument;
+        const revision = switch (tv.view orelse return error.NoDocument) {
+            .markdown => |doc| blk: {
+                if (doc.dead or doc.retired or doc.len == 0) return error.NoDocument;
+                break :blk doc.revision[0..doc.len];
+            },
+            .rip => |agent| if (!agent.retired and kind != .image) "" else return error.NoDocument,
+            else => return error.NoDocument,
+        };
         try waiting.ensureUnusedCapacity(gpa, 1);
         const j = try gpa.create(Load);
         errdefer gpa.destroy(j);
@@ -252,11 +256,11 @@ const Load = struct {
     // Only touch the borrowed TermView while its canvas is alive.
     fn currentOwner(j: *Load) ?*gobject.Object {
         const owner = j.owner.get() orelse return null;
-        if (j.tv.document) |doc| {
-            if (!doc.dead and !doc.retired and doc.dark == j.dark and std.mem.eql(u8, j.revision, doc.revision[0..doc.len]) and j.tv.server.isLive()) return owner;
-        } else if (j.tv.rip) |agent| {
-            if (!agent.retired and j.kind != .image and j.tv.server.isLive()) return owner;
-        }
+        if (j.tv.view) |view| switch (view) {
+            .markdown => |doc| if (!doc.dead and !doc.retired and doc.dark == j.dark and std.mem.eql(u8, j.revision, doc.revision[0..doc.len]) and j.tv.server.isLive()) return owner,
+            .rip => |agent| if (!agent.retired and j.kind != .image and j.tv.server.isLive()) return owner,
+            else => {},
+        };
         owner.unref();
         return null;
     }
@@ -636,8 +640,7 @@ test "Markdown live revisions reuse the equation texture and zoom it with the do
     defer texture.as(gobject.Object).unref();
     var cache: Cache = .{};
     var tv: TermView = undefined;
-    tv.document = null; // No host: a cache miss can only show the fallback.
-    tv.rip = null;
+    tv.view = null; // No host: a cache miss can only show the fallback.
     const old = widget(&tv, &cache, "math", "x", "");
     const section = gtk.Expander.new("Closed");
     section.setChild(old);

@@ -1066,9 +1066,6 @@ pub const TermView = struct {
     title_label: ?*gtk.Label = null,
     /// The native view over the terminal, if its block has one.
     view: ?BlockView = null,
-    // Copies of `view` for markdown/media.zig, the one file that still reads them.
-    document: ?*@import("../blocks/markdown/block.zig").Document = null,
-    rip: ?*@import("../blocks/rip/block.zig").Agent = null,
     title_buf: [256]u8 = undefined,
     title_len: usize = 0,
     /// Where a selection drag started, in cells, and whether it has moved enough to select.
