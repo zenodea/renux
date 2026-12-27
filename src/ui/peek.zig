@@ -736,9 +736,9 @@ const Peek = struct {
             gutter.setXalign(1);
             row.append(gutter.as(gtk.Widget));
             const code = label("", "monospace");
-            if (printable(gpa, clip(text[@min(indent, text.len)..], 1000))) |clean| {
+            if (printable(gpa, fetch.clip(text[@min(indent, text.len)..], 1000))) |clean| {
                 defer gpa.free(clean);
-                if (highlight.markup(gpa, clip(clean, 300), lang, tints)) |marked| {
+                if (highlight.markup(gpa, fetch.clip(clean, 300), lang, tints)) |marked| {
                     defer gpa.free(marked);
                     code.setMarkup(marked.ptr);
                 } else |_| {}
@@ -1150,14 +1150,6 @@ fn sharedIndent(lines: []const []const u8) usize {
     return shared orelse 0;
 }
 
-/// At most `max` bytes of a line, cut between characters.
-fn clip(text: []const u8, max: usize) []const u8 {
-    if (text.len <= max) return text;
-    var end = max;
-    while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;
-    return text[0..end];
-}
-
 /// A piece of a line as a label can show it: without color codes and other control characters,
 /// and with a mark for each byte that isn't UTF-8.
 fn printable(a: std.mem.Allocator, text: []const u8) ![]u8 {
@@ -1302,7 +1294,7 @@ test "the lines a peek shows" {
     try std.testing.expectEqual(@as(u32, 40), excerpt(long, 39).last);
     try std.testing.expectEqual(@as(u32, 1), excerpt(long, 3).first);
     try std.testing.expectEqual(@as(u32, 13), excerpt(long, 3).last);
-    try std.testing.expectEqualStrings("né", clip("néé", 4));
+    try std.testing.expectEqualStrings("né", fetch.clip("néé", 4));
     try std.testing.expectEqual(@as(usize, 4), sharedIndent(&.{ "        a", "", "    b", "   " }));
     try std.testing.expectEqual(@as(usize, 0), sharedIndent(&.{ "", "" }));
 }

@@ -15,15 +15,7 @@ const gpa = std.heap.c_allocator;
 var dialogs: std.ArrayList(*Ports) = .empty;
 
 pub fn serverGone(server: *Server) void {
-    // From the end, since a dialog may leave the list as soon as it is closed.
-    var i = dialogs.items.len;
-    while (i > 0) {
-        i -= 1;
-        const p = dialogs.items[i];
-        if (p.server != server) continue;
-        p.server = null;
-        _ = p.dialog.close();
-    }
+    filterdialog.closeFor(dialogs, server);
 }
 
 pub fn show(parent: *gtk.Widget, server: *Server, sid: []const u8, bid: ?[]const u8) void {

@@ -1864,7 +1864,6 @@ pub const Server = struct {
     pub const SplitBlock = catalog.Kind;
     pub const nvim_flavor = catalog.nvim_flavor;
     pub const markdown_flavor = catalog.markdown_flavor;
-    pub const web_flavor = catalog.web_flavor;
 
     pub fn localBlocks(s: *const Server) bool {
         return @import("builtin").os.tag == .linux and s.ssh == null and std.mem.startsWith(u8, s.url, "unix:///");

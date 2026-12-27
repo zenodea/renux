@@ -85,15 +85,7 @@ var open_palettes: std.ArrayList(*Palette) = .empty;
 
 /// A server is about to be destroyed: close any palette that would run its actions.
 pub fn serverGone(server: *Server) void {
-    // From the end, since a palette may leave the list as soon as it is closed.
-    var i = open_palettes.items.len;
-    while (i > 0) {
-        i -= 1;
-        const p = open_palettes.items[i];
-        if (p.server != server) continue;
-        p.server = null;
-        _ = p.dialog.close();
-    }
+    filterdialog.closeFor(open_palettes, server);
 }
 
 pub const Palette = struct {

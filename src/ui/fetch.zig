@@ -205,7 +205,7 @@ pub fn resultText(buf: *MessageBuf, name: []const u8, more: []const u8, message:
 }
 
 /// At most `max` bytes of `text`, cut between characters.
-fn clip(text: []const u8, max: usize) []const u8 {
+pub fn clip(text: []const u8, max: usize) []const u8 {
     if (text.len <= max) return text;
     var end = max;
     while (end > 0 and text[end] & 0xc0 == 0x80) end -= 1;

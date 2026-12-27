@@ -99,6 +99,20 @@ fn startsWord(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// A server is about to be destroyed: closes each dialog in `open` that would still reach for
+/// it. Each has its `server`, which is cleared, and its `dialog`.
+pub fn closeFor(open: anytype, server: anytype) void {
+    // From the end, since a dialog may leave the list as soon as it is closed.
+    var i = open.items.len;
+    while (i > 0) {
+        i -= 1;
+        const d = open.items[i];
+        if (d.server != server) continue;
+        d.server = null;
+        _ = d.dialog.close();
+    }
+}
+
 /// Shows the rows whose search text holds every word of `text` and selects the best match. The
 /// best come first, and equal ones keep the order of `items`, each of which has a `row` and its
 /// `haystack`. A row that is in the list but not in `items` stays above them.
