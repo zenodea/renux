@@ -788,6 +788,55 @@ test "Markdown source links map through markup, repeated lines, sections and cod
     }
 }
 
+fn headingsIn(a: Allocator, widget: *gtk.Widget, found: *std.ArrayList(*gtk.Label)) !void {
+    // A closed expander's child is not in the ordinary widget tree.
+    if (gobject.ext.cast(gtk.Expander, widget)) |e| return headingsIn(a, e.getChild() orelse return, found);
+    if (gobject.ext.cast(gtk.Label, widget)) |label| {
+        if (widget.hasCssClass("md-heading") != 0) try found.append(a, label);
+        return;
+    }
+    var next = widget.getFirstChild();
+    while (next) |child| : (next = child.getNextSibling()) try headingsIn(a, child, found);
+}
+
+test "Markdown headings and their anchors are the ones in outline.json, which the host is held to as well" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    @import("adw").init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct {
+        name: []const u8,
+        markdown: []const []const u8,
+        headings: []const struct { level: u8, text: []const u8, anchor: []const u8 },
+    };
+    const cases = try std.json.parseFromSliceLeaky([]const Case, a, @embedFile("outline.json"), .{});
+    var wrong: usize = 0;
+    for (cases) |case| {
+        const page = render(try std.mem.join(a, "\n", case.markdown), .{}, null);
+        window.setChild(page);
+        var found: std.ArrayList(*gtk.Label) = .empty;
+        try headingsIn(a, page, &found);
+        const same = found.items.len == case.headings.len and for (case.headings, found.items) |want, label| {
+            var class: [4]u8 = undefined;
+            const level = try std.fmt.bufPrintSentinel(&class, "h{d}", .{want.level}, 0);
+            const link = try std.fmt.allocPrint(a, "#{s}", .{want.anchor});
+            if (label.as(gtk.Widget).hasCssClass(level) == 0 or !std.mem.eql(u8, want.text, std.mem.span(label.getText()))) break false;
+            if (heading(page, link) != label.as(gtk.Widget)) break false;
+        } else true;
+        if (same) continue;
+        wrong += 1;
+        std.debug.print("outline.json, \"{s}\": the reader shows\n", .{case.name});
+        var search: Search = .{ .a = a, .target = "" };
+        for (found.items) |label| {
+            std.debug.print("  {s} \"{s}\" #{s}\n", .{ label.as(gtk.Widget).getCssClasses()[1], label.getText(), try search.slug(label.getText()) });
+        }
+    }
+    try std.testing.expectEqual(0, wrong);
+}
+
 test "Markdown source links reach the line of a footnote that was asked for" {
     if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
     @import("adw").init();

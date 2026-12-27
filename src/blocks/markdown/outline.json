@@ -1,0 +1,101 @@
+[
+  {
+    "name": "levels, closing marks and underlined titles",
+    "markdown": ["# One", "", "## Two ##", "", "### Three", "", "#### Four", "", "##### Five", "", "###### Six", "", "Underlined", "==========", "", "Lower", "-----", "", "####### Seven is text", "", "#NoSpace"],
+    "headings": [
+      {"level": 1, "text": "One", "anchor": "one"},
+      {"level": 2, "text": "Two", "anchor": "two"},
+      {"level": 3, "text": "Three", "anchor": "three"},
+      {"level": 4, "text": "Four", "anchor": "four"},
+      {"level": 5, "text": "Five", "anchor": "five"},
+      {"level": 6, "text": "Six", "anchor": "six"},
+      {"level": 1, "text": "Underlined", "anchor": "underlined"},
+      {"level": 2, "text": "Lower", "anchor": "lower"}
+    ]
+  },
+  {
+    "name": "styles, links, escapes and entities are shown as their text",
+    "markdown": ["# **Bold** and *slanted*", "", "## Run `make all` first", "", "## See [the guide](https://example.test/a)", "", "## Stars \\* and \\# stay", "", "## Fish &amp; chips"],
+    "headings": [
+      {"level": 1, "text": "Bold and slanted", "anchor": "bold-and-slanted"},
+      {"level": 2, "text": "Run make all first", "anchor": "run-make-all-first"},
+      {"level": 2, "text": "See the guide", "anchor": "see-the-guide"},
+      {"level": 2, "text": "Stars * and # stay", "anchor": "stars--and--stay"},
+      {"level": 2, "text": "Fish & chips", "anchor": "fish--chips"}
+    ]
+  },
+  {
+    "name": "pictures, struck text and bare addresses",
+    "markdown": ["# Logo ![alt text](logo.png) here", "", "## ~~Old~~ new", "", "## Visit <https://example.test>"],
+    "headings": [
+      {"level": 1, "text": "Logo alt text here", "anchor": "logo-alt-text-here"},
+      {"level": 2, "text": "Old new", "anchor": "old-new"},
+      {"level": 2, "text": "Visit https://example.test", "anchor": "visit-httpsexampletest"}
+    ]
+  },
+  {
+    "name": "hidden comments",
+    "markdown": ["# Plan <!-- draft -->", "", "<!--", "# Not shown", "-->", "", "## Next <!-- one --> step"],
+    "headings": [
+      {"level": 1, "text": "Plan", "anchor": "plan"},
+      {"level": 2, "text": "Next  step", "anchor": "next--step"}
+    ]
+  },
+  {
+    "name": "code is not a heading",
+    "markdown": ["# Real", "", "```", "# In a fence", "```", "", "    # Indented code", "", "~~~sh", "## Also code", "~~~"],
+    "headings": [
+      {"level": 1, "text": "Real", "anchor": "real"}
+    ]
+  },
+  {
+    "name": "inline HTML",
+    "markdown": ["# Press <kbd>Ctrl</kbd> now", "", "## H<sub>2</sub>O", "", "## A <span>plain</span> span"],
+    "headings": [
+      {"level": 1, "text": "Press Ctrl now", "anchor": "press-ctrl-now"},
+      {"level": 2, "text": "H2O", "anchor": "h2o"},
+      {"level": 2, "text": "A plain span", "anchor": "a-plain-span"}
+    ]
+  },
+  {
+    "name": "formulas",
+    "markdown": ["# Area $x^2$", "", "## Sum $a_1 + a_2$", "", "## $\\alpha$ decay"],
+    "headings": [
+      {"level": 1, "text": "Area x²", "anchor": "area-x²"},
+      {"level": 2, "text": "Sum a₁ + a₂", "anchor": "sum-a₁--a₂"},
+      {"level": 2, "text": "α decay", "anchor": "α-decay"}
+    ]
+  },
+  {
+    "name": "duplicate headings and what an anchor keeps",
+    "markdown": ["# Setup", "", "## Setup", "", "# Setup", "", "## setup-1", "", "## Hello, World!", "", "## snake_case and kebab-case", "", "## Café Ünïcode"],
+    "headings": [
+      {"level": 1, "text": "Setup", "anchor": "setup"},
+      {"level": 2, "text": "Setup", "anchor": "setup-1"},
+      {"level": 1, "text": "Setup", "anchor": "setup-2"},
+      {"level": 2, "text": "setup-1", "anchor": "setup-1-1"},
+      {"level": 2, "text": "Hello, World!", "anchor": "hello-world"},
+      {"level": 2, "text": "snake_case and kebab-case", "anchor": "snake_case-and-kebab-case"},
+      {"level": 2, "text": "Café Ünïcode", "anchor": "café-ünïcode"}
+    ]
+  },
+  {
+    "name": "quotes and lists",
+    "markdown": ["> # Quoted", ">", "> text", "", "- ## In an item", "- plain", "", "1. ### Numbered"],
+    "headings": [
+      {"level": 1, "text": "Quoted", "anchor": "quoted"},
+      {"level": 2, "text": "In an item", "anchor": "in-an-item"},
+      {"level": 3, "text": "Numbered", "anchor": "numbered"}
+    ]
+  },
+  {
+    "name": "front matter and folded sections",
+    "markdown": ["---", "title: Sample", "---", "# Real", "", "---", "", "<details>", "<summary>More</summary>", "", "## Inside", "", "</details>", "", "## Hash # inside", "", "### Ends with hash#"],
+    "headings": [
+      {"level": 1, "text": "Real", "anchor": "real"},
+      {"level": 2, "text": "Inside", "anchor": "inside"},
+      {"level": 2, "text": "Hash # inside", "anchor": "hash--inside"},
+      {"level": 3, "text": "Ends with hash#", "anchor": "ends-with-hash"}
+    ]
+  }
+]
