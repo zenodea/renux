@@ -26,7 +26,10 @@ fn near(tv: *TermView) ?*Browser {
     const tab = session.windowOf(tv.block_id) orelse return null;
     for (tab.layers) |layer| for (layer.blocks) |block| {
         const pane = @import("../../ui/workspace.zig").shownView(tv.server, block.id) orelse continue;
-        const b = pane.browser orelse continue;
+        const b = switch (pane.view orelse continue) {
+            .web => |browser| browser,
+            else => continue,
+        };
         if (b.takesLinks()) return b;
     };
     return null;

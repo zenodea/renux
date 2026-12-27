@@ -129,7 +129,10 @@ pub const Document = struct {
     fn scrolled(adj: *gtk.Adjustment, _: ?*anyopaque) callconv(.c) void {
         const layer = @import("../../ui/cursor_layer.zig");
         const tv = (layer.current orelse return)() orelse return;
-        const d = tv.document orelse return;
+        const d = switch (tv.view orelse return) {
+            .markdown => |doc| doc,
+            else => return,
+        };
         if (d.scroll.getVadjustment() != adj) return;
         flash.cancel(&d.jump_labels);
         if (d.clamp.getChild()) |root| layer.documentChanged(root);

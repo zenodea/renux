@@ -145,11 +145,14 @@ pub const Search = struct {
         }
         passages.prepareMatch(root);
         hit.select();
-        if (s.tv.rip) |r| {
-            if (scroll) r.revealMatch(hit.label, hit.start);
-            return;
-        }
-        const doc = s.tv.document orelse return;
+        const doc = switch (s.tv.view orelse return) {
+            .rip => |r| {
+                if (scroll) r.revealMatch(hit.label, hit.start);
+                return;
+            },
+            .markdown => |d| d,
+            else => return,
+        };
         doc.syncCaret();
         if (scroll) {
             // The section just opened has no size yet.
@@ -167,10 +170,10 @@ pub const Search = struct {
             _ = s.close();
             return;
         }
-        if (s.tv.rip != null) {
+        if (s.tv.view) |view| if (view == .rip) {
             _ = s.repeat(false);
             return;
-        }
+        };
         // Enter accepts the preview without skipping it. Return the keyboard
         // to the document so n/N, copy and comment work on this selection.
         _ = s.tv.widget().grabFocus();
