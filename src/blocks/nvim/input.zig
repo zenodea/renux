@@ -330,7 +330,7 @@ fn opened(server: *Server, result: control.Result) void {
 }
 
 pub fn enqueue(e: *Editor, ev: Event) void {
-    if (e.retired or !e.visible() or e.seq == 0 or e.replacement != null) return;
+    if (e.life != .live or !e.visible() or e.seq == 0 or e.replacement != null) return;
     e.queue.push(ev);
     e.wake();
 }
@@ -363,7 +363,7 @@ fn linkAt(e: *Editor, click: *gtk.GestureClick, hit: Hit) ?[:0]const u8 {
 }
 
 fn press(click: *gtk.GestureClick, _: c_int, x: f64, y: f64, e: *Editor) callconv(.c) void {
-    if (e.retired) return;
+    if (e.life != .live) return;
     scrolling.stopCoast(e);
     e.root.setCursor(null);
     _ = e.term.widget().grabFocus();

@@ -106,7 +106,7 @@ fn beginScroll(_: *gtk.EventControllerScroll, e: *Editor) callconv(.c) void {
 }
 
 fn decelerate(_: *gtk.EventControllerScroll, _: f64, vy: f64, e: *Editor) callconv(.c) void {
-    if (!e.trackpad or e.retired or !e.visible() or e.coast_hit.mods != 0 or adw.getEnableAnimations(e.root) == 0) return;
+    if (!e.trackpad or e.life != .live or !e.visible() or e.coast_hit.mods != 0 or adw.getEnableAnimations(e.root) == 0) return;
     e.coast_speed = vy * settings.current.scroll_speed;
     e.coast_us = glib.getMonotonicTime();
     if (e.coast_tick == 0) e.coast_tick = e.root.addTickCallback(&coast, e, null);

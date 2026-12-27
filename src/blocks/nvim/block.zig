@@ -44,6 +44,36 @@ const max_timeouts = 4;
 // Another window can turn the graphical view back on. Focus checks at once.
 const terminal_poll_ms = 5000;
 
+/// Where the polling of the host stands. One poll is in flight at a time.
+const Link = enum {
+    /// Nothing was asked since the last detach, so the host holds no view for this client.
+    detached,
+    /// The last poll was answered. The host may hold a view, which a suspended view must give up.
+    attached,
+    /// A poll is in flight.
+    polling,
+    /// A poll is in flight for a view that was suspended since. Its reply is dropped.
+    abandoned,
+
+    fn inFlight(l: Link) bool {
+        return l == .polling or l == .abandoned;
+    }
+
+    /// The reply to the poll in flight arrived.
+    fn answered(l: Link) Link {
+        return if (l == .abandoned) .detached else .attached;
+    }
+
+    /// The view stopped listening. A poll still in flight will be answered, and dropped.
+    fn suspended(l: Link) Link {
+        return if (l.inFlight()) .abandoned else .detached;
+    }
+};
+
+/// A pane that is leaving retires its view, which then asks and draws nothing more. A destroyed
+/// one is dead, and freed once the replies still in flight are in.
+const Life = enum { live, retired, dead };
+
 pub const Editor = struct {
     term: *TermView,
     root: *gtk.Widget,
@@ -53,18 +83,19 @@ pub const Editor = struct {
     chrome: Chrome = Chrome.init(gpa),
     title: []const u8 = "",
     client: [16]u8 = undefined,
+    life: Life = .live,
+    link: Link = .detached,
+    // The host shows the terminal view, by this window's toggle or another's.
     terminal_only: bool = false,
+    // Ask for the graphical view in the next poll. A reply in flight can still say terminal.
     enable: bool = false,
     copy_generation: u64 = 0,
     seq: i64 = 0,
-    pending: bool = false,
-    requested: bool = false,
+    // A selection copy is in flight. It has its own reply, whatever the poll does.
     copying: bool = false,
-    stale: bool = false,
-    retired: bool = false,
-    dead: bool = false,
     timer: c_uint = 0,
     poll_ms: c_uint = 1,
+    // Woken since the last poll went out: the next one goes at once, and more wakes change nothing.
     urgent: bool = false,
     failures: u8 = 0,
     timeouts: u8 = 0,
@@ -129,7 +160,7 @@ pub const Editor = struct {
     fn unmapped(_: *gtk.Widget, e: *Editor) callconv(.c) void {
         // Detach so a terminal client gets its prompts back. Keep the last frame
         // and PTY dimensions for remapping instead of flashing the fallback TUI.
-        if (!e.retired) e.suspendView(false);
+        if (e.life == .live) e.suspendView(false);
     }
 
     pub fn toggle(e: *Editor) void {
@@ -149,7 +180,7 @@ pub const Editor = struct {
     fn cancelQueued(e: *Editor) void {
         const skipped = e.queue.held.items.len != 0;
         e.queue.reset();
-        if (skipped and !e.retired) e.term.server.notifyMessage("Nvim didn't confirm the pointer input. Skipped the following input to avoid editing the wrong text.");
+        if (skipped and e.life == .live) e.term.server.notifyMessage("Nvim didn't confirm the pointer input. Skipped the following input to avoid editing the wrong text.");
     }
 
     fn resetInput(e: *Editor) void {
@@ -168,8 +199,7 @@ pub const Editor = struct {
         e.replacement = null;
         if (e.timer != 0) _ = glib.Source.remove(e.timer);
         e.timer = 0;
-        if (e.requested or switch_block) {
-            e.requested = false;
+        if (e.link == .attached or e.link == .polling or switch_block) {
             if (e.term.server.control) |c| c.fire("block.method", .{
                 .session_id = e.term.session_id,
                 .block_id = e.term.block_id,
@@ -177,9 +207,9 @@ pub const Editor = struct {
                 .args = .{ .client = &e.client, .seq = e.seq, .cols = 80, .rows = 24, .events = &[_]Event{}, .detach = true, .mode = if (switch_block) "terminal" else "auto" },
             });
         }
+        e.link = e.link.suspended();
         e.urgent = false;
         e.poll_ms = 1;
-        e.stale = e.pending;
         e.seq = 0;
     }
 
@@ -188,9 +218,9 @@ pub const Editor = struct {
         if (e.title.len != 0) {
             gpa.free(e.title);
             e.title = "";
-            if (!e.retired) e.term.updateLiveTitle();
+            if (e.life == .live) e.term.updateLiveTitle();
         }
-        if (e.visible() and !e.retired) {
+        if (e.visible() and e.life == .live) {
             if (e.term.term()) |t| t.invalidateFrame();
             e.root.setVisible(0);
             e.refit();
@@ -198,29 +228,29 @@ pub const Editor = struct {
     }
 
     pub fn retire(e: *Editor) void {
-        if (e.retired) return;
-        e.retired = true;
+        if (e.life != .live) return;
+        e.life = .retired;
         e.stop(false);
     }
 
     pub fn destroy(e: *Editor) void {
         e.retire();
-        e.dead = true;
+        e.life = .dead;
         e.paint.deinit();
         e.root.as(gobject.Object).unref();
         e.chrome.deinit();
         e.model.deinit();
-        if (!e.pending and !e.copying) gpa.destroy(e);
+        if (!e.link.inFlight() and !e.copying) gpa.destroy(e);
     }
 
     fn schedule(e: *Editor, delay: c_uint) void {
-        if (e.retired or e.pending or e.term.widget().getMapped() == 0) return;
+        if (e.life != .live or e.link.inFlight() or e.term.widget().getMapped() == 0) return;
         if (e.timer != 0) _ = glib.Source.remove(e.timer);
         e.timer = glib.timeoutAdd(delay, &poll, e);
     }
 
     pub fn wake(e: *Editor) void {
-        if (e.retired or e.terminal_only or e.failures != 0 or e.urgent) return;
+        if (e.life != .live or e.terminal_only or e.failures != 0 or e.urgent) return;
         e.poll_ms = 1;
         e.urgent = true;
         e.schedule(1);
@@ -250,8 +280,7 @@ pub const Editor = struct {
         // polling so the command that resets it can reach the renderer.
         const fit = e.size(w.getWidth(), w.getHeight());
         const events = e.queue.batch();
-        e.pending = true;
-        e.requested = true;
+        e.link = .polling;
         const mode: []const u8 = if (e.enable) "graphical" else "auto";
         e.enable = false;
         const cols = @max(2, fit.cols);
@@ -328,15 +357,13 @@ pub const Editor = struct {
     }
 
     fn received(e: *Editor, result: control.Result) void {
-        e.pending = false;
-        if (e.dead) {
+        const abandoned = e.link == .abandoned;
+        e.link = e.link.answered();
+        if (e.life == .dead) {
             if (!e.copying) gpa.destroy(e);
             return;
         }
-        if (e.stale) {
-            e.stale = false;
-            return e.schedule(1);
-        }
+        if (abandoned) return e.schedule(1);
         if (result == .err) {
             if (e.terminal_only) return e.schedule(terminal_poll_ms);
             // A busy host is not a broken view. Keep the last frame and ask again, from the
@@ -352,7 +379,8 @@ pub const Editor = struct {
         e.timeouts = 0;
         if (json.boolean(result.ok, "terminal") orelse false) {
             if (!e.terminal_only and e.visible()) e.term.server.notifyMessage("Another window switched this Nvim to the terminal view");
-            e.requested = false;
+            // A host showing the terminal holds no views.
+            e.link = .detached;
             e.terminal_only = true;
             e.failures = 0;
             e.stop(false);
@@ -439,7 +467,7 @@ pub const Editor = struct {
 
     /// Copy from Neovim's Visual region, not a stale selection in the covered terminal.
     pub fn copySelection(e: *Editor) void {
-        if (e.retired or input.copyLocal(e, false) or e.copying) return;
+        if (e.life != .live or input.copyLocal(e, false) or e.copying) return;
         const c = e.term.server.control orelse return;
         Server.clipboardChanged();
         e.copy_generation = Server.clipboardGeneration();
@@ -449,11 +477,11 @@ pub const Editor = struct {
 
     fn copied(e: *Editor, result: control.Result) void {
         e.copying = false;
-        if (e.dead) {
-            if (!e.pending) gpa.destroy(e);
+        if (e.life == .dead) {
+            if (!e.link.inFlight()) gpa.destroy(e);
             return;
         }
-        if (e.retired or !e.visible() or e.copy_generation != Server.clipboardGeneration()) return;
+        if (e.life != .live or !e.visible() or e.copy_generation != Server.clipboardGeneration()) return;
         if (result == .err) return e.term.server.notifyMessage(result.err.message);
         if (!(json.boolean(result.ok, "active") orelse false)) return;
         var text: std.ArrayList(u8) = .empty;
