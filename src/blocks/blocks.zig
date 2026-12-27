@@ -375,6 +375,67 @@ pub const View = union(enum) {
         }
     }
 
+    /// Whether this view takes the keyboard itself while it shows. The others leave it with the
+    /// terminal, which passes them its keys.
+    pub fn ownsKeyboard(view: View) bool {
+        return view == .web;
+    }
+
+    /// Whether `w`, which has the keyboard, is a widget of this view that the keyboard may stay
+    /// on: anywhere in a view that owns the keyboard, a link or a button of a document.
+    pub fn holdsFocus(view: View, w: *gtk.Widget) bool {
+        return switch (view) {
+            .web => |b| w.isAncestor(b.root) != 0,
+            .markdown => |d| w.isAncestor(d.root) != 0,
+            .nvim, .rip => false,
+        };
+    }
+
+    /// `field`, a text field, has the keyboard. Null when it isn't this view's; otherwise
+    /// whether it has nothing to lose, so the pointer may take the keyboard to another pane.
+    pub fn idleField(view: View, field: *gtk.Widget) ?bool {
+        switch (view) {
+            // A new browser pane puts the keyboard in its empty address field.
+            .web => |b| return if (field.isAncestor(b.address.as(gtk.Widget)) != 0) b.address.as(gtk.Editable).getText()[0] == 0 else null,
+            .nvim, .rip, .markdown => return null,
+        }
+    }
+
+    /// Whether find in the pane is always this view's, so the pane gets no find bar for the
+    /// terminal.
+    pub fn ownsFind(view: View) bool {
+        return view == .markdown or view == .web;
+    }
+
+    /// Whether this view paints the pane's background, so the card doesn't take the program's.
+    pub fn ownBackground(view: View) bool {
+        return switch (view) {
+            .nvim => |e| e.visible(),
+            .rip, .markdown, .web => false,
+        };
+    }
+
+    /// The widget this view's text and cursor are laid out in, above the terminal: it can move
+    /// without the terminal being drawn again.
+    pub fn content(view: View) ?*gtk.Widget {
+        return switch (view) {
+            .markdown => |d| d.clamp.getChild(),
+            .nvim, .rip, .web => null,
+        };
+    }
+
+    /// Whether the window's cursor stays hidden while the pane's card slides to a new place: one
+    /// that is laid out with the card would travel across the window with it.
+    pub fn cursorWaitsForCard(view: View) bool {
+        return view == .markdown;
+    }
+
+    /// Whether the pane is put away as it is while another tab is shown. rip's page belongs to
+    /// the pane, and a new one would first have to ask rip for the whole conversation.
+    pub fn keptAway(view: View) bool {
+        return view == .rip;
+    }
+
     /// The pane is leaving the screen: stop, but stay drawn while its card fades out.
     pub fn retire(view: View) void {
         switch (view) {

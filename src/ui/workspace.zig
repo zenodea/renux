@@ -1082,7 +1082,7 @@ pub const Workspace = struct {
 
     /// Lets a card fade out where it was before it goes.
     fn leave(ws: *Workspace, p: Pane) void {
-        if (blocks.View.of(p.term)) |b| b.retire();
+        if (p.term.view) |b| b.retire();
         p.frame.setCanTarget(0);
         defer gpa.free(p.layer_id);
         // The terminal stays until the card has faded, so it fades with its text.
@@ -1138,10 +1138,10 @@ pub const Workspace = struct {
         if (!ws.setAside(p)) ws.discard(p);
     }
 
-    /// A rip pane is put away as it is while another tab is open. Its page belongs to the pane, and
-    /// a new one would first have to ask rip for the whole conversation.
+    /// A pane whose view asks for it is put away as it is while another tab is open.
     fn setAside(ws: *Workspace, p: Pane) bool {
-        if (p.term.rip == null or p.face != null or !ws.exists(p)) return false;
+        const kept = if (p.term.view) |b| b.keptAway() else false;
+        if (!kept or p.face != null or !ws.exists(p)) return false;
         ws.kept.append(gpa, p) catch return false;
         p.frame.setVisible(0);
         p.term.putAway();
@@ -1189,7 +1189,7 @@ pub const Workspace = struct {
     }
 
     fn discard(ws: *Workspace, p: Pane) void {
-        if (blocks.View.of(p.term)) |b| b.retire();
+        if (p.term.view) |b| b.retire();
         p.frame.unparent();
         if (!ws.stillShown(p.block_id)) ws.server.parkTerminal(p.block_id);
         gpa.free(p.block_id);
@@ -1320,7 +1320,8 @@ pub const Workspace = struct {
         if (ws.preview_of == null) blocks.attach(body, tv);
         // A terminal search would target the hidden screen, and even the
         // closed revealer would intercept clicks on the document's path.
-        const find = if (tv.document == null and tv.browser == null) @import("findbar.zig").FindBar.create(tv) else null;
+        const own_find = if (tv.view) |b| b.ownsFind() else false;
+        const find = if (own_find) null else @import("findbar.zig").FindBar.create(tv);
         if (find) |f| body.addOverlay(f.widget());
         body.as(gtk.Widget).setVexpand(1);
         body.as(gtk.Widget).setParent(card);
@@ -1461,7 +1462,7 @@ pub const Workspace = struct {
             if (on) p.frame.addCssClass("focused") else p.frame.removeCssClass("focused");
             if (p.term.active_pane != on) {
                 p.term.active_pane = on;
-                if (blocks.View.of(p.term)) |b| b.focusChanged(on);
+                if (p.term.view) |b| b.focusChanged(on);
                 p.term.widget().queueDraw();
             }
         }
@@ -1490,7 +1491,7 @@ pub const Workspace = struct {
         var from_pane = holder == null;
         if (holder) |f| for (ws.panes.items) |p| {
             if (p.term.widget() == f) from_pane = true;
-            if (p.term.browser) |b| if (f.isAncestor(b.root) != 0) {
+            if (p.term.view) |b| if (b.ownsKeyboard() and b.holdsFocus(f)) {
                 if (tv == p.term) return 0;
                 from_pane = true;
             };
@@ -2091,8 +2092,8 @@ pub const Workspace = struct {
         if (holder.getAncestor(gtk.Text.getGObjectType()) == null) return true;
         // A new browser pane puts the keyboard in its empty address field, which has nothing
         // to lose. Without this the pointer could never leave such a pane.
-        for (ws.panes.items) |p| if (p.term.browser) |b| {
-            if (holder.isAncestor(b.address.as(gtk.Widget)) != 0) return b.address.as(gtk.Editable).getText()[0] == 0;
+        for (ws.panes.items) |p| if (p.term.view) |b| {
+            if (b.idleField(holder)) |idle| return idle;
         };
         return false;
     }
@@ -2120,7 +2121,7 @@ pub const Workspace = struct {
     /// The background a card should take from its program, or none.
     fn wantedBg(p: *const Pane) ?u32 {
         if (!settings.current.match_program_bg or p.program_bg == 0) return null;
-        if (p.term.editor) |e| if (e.visible()) return null;
+        if (p.term.view) |b| if (b.ownBackground()) return null;
         return p.program_bg & 0xffffff;
     }
 
@@ -2618,7 +2619,8 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
         const settled = std.meta.eql(p.cur, target);
         if (!settled) moving = true;
         // On Escape the anchor slides back. Don't turn that motion into cursor travel.
-        p.term.suspendCursor(ws.picker != null or ((p.term.cursor_suspended or p.term.document != null) and !settled));
+        const waits = p.term.cursor_suspended or (if (p.term.view) |b| b.cursorWaitsForCard() else false);
+        p.term.suspendCursor(ws.picker != null or (waits and !settled));
         if (p.alpha < 1) moving = true;
         p.frame.setOpacity(p.alpha);
         if (p.face) |face| {
@@ -2642,7 +2644,7 @@ fn allocate(widget: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv
         }
         allocateAt(p.frame, p.cur);
         p.term.presized = false;
-        if (p.term.document) |doc| if (doc.clamp.getChild()) |content| @import("cursor_layer.zig").documentChanged(content);
+        if (p.term.view) |b| if (b.content()) |content| @import("cursor_layer.zig").documentChanged(content);
         if (ws.picker) |*pick| if (pick.anchor.ptr == p.block_id.ptr) {
             const slot = ws.pixels(splitHalf(p.rect, pick.horizontal, !pick.before));
             pick.clip = if (settled) null else pickerClip(slot, p.cur, target, pick.horizontal, pick.before);
