@@ -28,7 +28,6 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     const bar = gtk.Box.new(.horizontal, 2);
     b.* = .{ .term = tv, .root = box.as(gtk.Widget), .bar = bar.as(gtk.Widget), .view = session.root.getFirstChild().?, .page = session, .address = gtk.Entry.new(), .find = gtk.Entry.new() };
     session.owner = b;
-    tv.browser = b;
     tv.view = .{ .web = b };
     _ = b.root.as(gobject.Object).refSink();
     browserStyle(b.root.getDisplay());
