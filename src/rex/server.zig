@@ -87,6 +87,9 @@ pub const BlockInfo = struct {
     /// goes.
     kept: ?Kept = null,
     markdown_line: ?u32 = null,
+    /// How many times its program wrote to the clipboard, so that a copy still being read gives
+    /// way to a newer one of its own.
+    copies: u32 = 0,
     /// The link that a new Browser was opened for, until it goes there.
     web_link: ?[]u8 = null,
 
@@ -743,7 +746,8 @@ pub const Server = struct {
             b.attention = true;
             s.notify(.bell, block);
         } else if (eql(name, "clipboard_written")) {
-            clipboardChanged();
+            // Not a change of the desktop clipboard yet: the app may still refuse this copy.
+            b.copies +%= 1;
             if (json.str(fields, "text")) |text| {
                 s.gotClipboard(block, text);
             } else if ((json.int(fields, "bytes") orelse 0) > 0) {
@@ -752,7 +756,7 @@ pub const Server = struct {
                 if (bytes > 8 * 1024 * 1024) return s.showMessage("That copy is too large for the clipboard");
                 const id = json.int(fields, "id") orelse 0;
                 const own = gpa.dupe(u8, block) catch return;
-                s.call("block.method", .{ .session_id = session_id, .block_id = block, .method = "clipboard_read", .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, LargeCopy, .{ .block = own, .generation = clipboard_generation }, gotLargeCopy);
+                s.call("block.method", .{ .session_id = session_id, .block_id = block, .method = "clipboard_read", .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, LargeCopy, .{ .block = own, .generation = clipboard_generation, .nth = b.copies }, gotLargeCopy);
             }
             return;
         } else if (eql(name, "progress_report")) {
@@ -809,13 +813,16 @@ pub const Server = struct {
     const LargeCopy = struct {
         block: []u8,
         generation: u64,
+        nth: u32 = 0,
         fn deinit(c: *LargeCopy) void {
             gpa.free(c.block);
         }
     };
 
     fn gotLargeCopy(s: *Server, copy: *LargeCopy, r: Result) void {
+        // The desktop clipboard changed since, or the block's program copied something newer.
         if (copy.generation != clipboard_generation) return;
+        if (s.blockInfo(copy.block)) |b| if (b.copies != copy.nth) return;
         switch (r) {
             .ok => |p| if (json.str(p, "data")) |d| s.gotClipboard(copy.block, d),
             .err => s.showMessage("Couldn't copy that text from the server"),
@@ -833,6 +840,28 @@ pub const Server = struct {
         clipboardChanged();
         s.gotClipboard("b", "newer");
         s.gotLargeCopy(&copy, .{ .ok = copy_result.value });
+        try std.testing.expectEqualStrings("newer", s.clipboard_text.items);
+    }
+
+    test "a copy still being read gives way to a newer one from its own block only" {
+        const s = try gpa.create(Server);
+        s.* = .{ .url = try gpa.dupe(u8, ""), .client_label = try gpa.dupe(u8, "") };
+        defer s.destroy();
+        const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+            \\[{"data":"large"},
+            \\ {"block_id":"other","name":"clipboard_written","payload":{"text":"other"}},
+            \\ {"block_id":"mine","name":"clipboard_written","payload":{"text":"newer"}}]
+        , .{});
+        defer parsed.deinit();
+        const items = parsed.value.array.items;
+        var block = "mine".*;
+        var copy: LargeCopy = .{ .block = &block, .generation = clipboard_generation, .nth = s.infoFor("mine").?.copies };
+        // The app may refuse a copy from a pane that isn't in use, so it cancels nothing.
+        s.handleBlockEvent("s", items[1]);
+        s.gotLargeCopy(&copy, .{ .ok = items[0] });
+        try std.testing.expectEqualStrings("large", s.clipboard_text.items);
+        s.handleBlockEvent("s", items[2]);
+        s.gotLargeCopy(&copy, .{ .ok = items[0] });
         try std.testing.expectEqualStrings("newer", s.clipboard_text.items);
     }
 
