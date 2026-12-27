@@ -818,7 +818,7 @@ pub const Review = struct {
         r.doc.syncCaret();
     }
     fn closeEditor(r: *Review) void {
-        _ = r.doc.term.widget().grabFocus();
+        r.doc.returnFocus();
         r.stopSaving();
         r.discard();
         r.doc.followFocus(true);

@@ -270,6 +270,14 @@ pub const Document = struct {
         d.followFocus(false);
     }
 
+    /// Gives the keys back to the terminal view, which hands them to the reader. An answer can
+    /// come late: not when the person has gone to another pane since.
+    pub fn returnFocus(d: *Document) void {
+        const window = d.root.getRoot() orelse return;
+        const focused = window.getFocus() orelse return;
+        if (focused.isAncestor(d.root) != 0) _ = d.term.widget().grabFocus();
+    }
+
     pub fn followFocus(d: *Document, enabled: bool) void {
         if (d.scroll.getChild()) |child| {
             const viewport = @import("gobject").ext.cast(gtk.Viewport, child) orelse return;
@@ -299,7 +307,7 @@ pub const Document = struct {
         }
         // A line meant for the last file says nothing about this one.
         if (d.term.server.blockInfo(d.term.block_id)) |info| info.markdown_line = null;
-        _ = d.term.widget().grabFocus();
+        d.returnFocus();
         d.len = 0;
         scrolling.cancel(&d.motion, d.scroll);
         d.scroll.getVadjustment().setValue(0);
