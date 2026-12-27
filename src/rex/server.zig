@@ -1722,7 +1722,7 @@ pub const Server = struct {
 
     /// As `listDir`, for only the names that start with `prefix`, to find what it left out.
     pub fn findInDir(s: *Server, session_id: []const u8, block_id: []const u8, path: []const u8, prefix: []const u8, with_files: bool, cb: DirList) void {
-        s.call("com.superlogical.terminal.list_dir", .{ .session_id = session_id, .block_id = block_id, .args = .{ .path = path, .prefix = prefix, .files = with_files, .limit = dir_limit } }, DirList, cb, gotDir);
+        s.call("com.superlogical.terminal.list_dir", .{ .session_id = session_id, .block_id = block_id, .args = .{ .path = json.Text{ .bytes = path }, .prefix = json.Text{ .bytes = prefix }, .files = with_files, .limit = dir_limit } }, DirList, cb, gotDir);
     }
 
     fn gotDir(_: *Server, cb: *DirList, r: Result) void {
