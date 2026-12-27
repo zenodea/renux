@@ -45,8 +45,9 @@ pub fn openBeside(tv: *TermView, url: []const u8) bool {
     return @import("web/link.zig").beside(tv, url);
 }
 
-/// The native view over a pane's terminal: what a pane asks of any of them. A new kind of view
-/// has to answer all of it here. What only one kind can do is asked of that kind by name.
+/// The native view over a pane's terminal: all that a pane asks of any of them. A new kind of
+/// view answers every question here. What only one kind does is still a question, which the
+/// others answer with nothing.
 pub const View = union(enum) {
     nvim: *nvim.Editor,
     rip: *rip.Agent,
@@ -292,7 +293,7 @@ pub const View = union(enum) {
         }
     }
 
-    /// A key that Rex has no binding for. True when this view took it.
+    /// A key pressed in the pane, offered to this view. True when the view took it.
     pub fn key(view: View, keyval: c_uint, mods: u4) bool {
         switch (view) {
             .nvim => |e| {
