@@ -40,17 +40,17 @@ pub fn show(parent: *gtk.Widget, at: gdk.Rectangle, server: *Server, sid: []cons
     showFrom(parent, at, server, sid, bid, target, .terminal);
 }
 
-pub fn showFrom(parent: *gtk.Widget, at: gdk.Rectangle, server: *Server, sid: []const u8, bid: []const u8, target: []const u8, source: enum { terminal, rip }) void {
+pub fn showFrom(parent: *gtk.Widget, at: gdk.Rectangle, server: *Server, sid: []const u8, bid: []const u8, target: []const u8, source: enum { terminal, block }) void {
     if (open) |old| old.dismiss();
     const where = split(target);
     if (where.path.len == 0) return;
     const p = Peek.create(parent, at, server, sid, bid, where.path, where.line) catch return;
     open = p;
-    if (source == .rip) {
-        p.rip = true;
+    if (source == .block) {
+        p.by_block = true;
         p.refresh();
     }
-    p.transfer = download.Download.start(server, sid, bid, where.path, .{ .ctx = p, .finished = Peek.received, .located = Peek.located, .rip = p.rip }) catch {
+    p.transfer = download.Download.start(server, sid, bid, where.path, .{ .ctx = p, .finished = Peek.received, .located = Peek.located, .by_block = p.by_block }) catch {
         p.fail("Connect to this host to look at the file");
         return;
     };
@@ -140,7 +140,8 @@ const Peek = struct {
     /// Brings the file to this computer, when it is on another.
     bring: *gtk.Button,
     transfer: ?*download.Download = null,
-    rip: bool = false,
+    /// The link is a block's own, which its plugin reads and vouches for.
+    by_block: bool = false,
     /// What Rex said when the path turned out not to be a file it could read, kept while the
     /// peek asks whether it is a folder.
     refused: ?[]u8 = null,
@@ -426,12 +427,12 @@ const Peek = struct {
 
     /// Whether there is something on another machine to bring to this computer.
     fn brings(p: *const Peek) bool {
-        return !p.rip and !p.onThisComputer() and !(p.kind == .failed and p.resolved == null);
+        return !p.by_block and !p.onThisComputer() and !(p.kind == .failed and p.resolved == null);
     }
 
     /// The buttons say what the keys do for this file.
     fn refresh(p: *Peek) void {
-        const missing = if (p.rip) !p.validated() else p.kind == .failed and p.resolved == null;
+        const missing = if (p.by_block) !p.validated() else p.kind == .failed and p.resolved == null;
         const editing = p.edits();
         const folder = p.kind == .folder;
         var buf: [96]u8 = undefined;
@@ -469,8 +470,8 @@ const Peek = struct {
         if (p.gone) return;
         // What Rex never found may be a folder, which it doesn't send.
         const data = bytes orelse {
-            // A refused rip link isn't a request to enumerate a folder.
-            if (!p.rip and p.resolved == null) p.askFolder(detail) else p.fail(detail);
+            // A block's link that was refused isn't a request to enumerate a folder.
+            if (!p.by_block and p.resolved == null) p.askFolder(detail) else p.fail(detail);
             return p.resumeLater();
         };
         p.resumeLater();
@@ -803,7 +804,7 @@ const Peek = struct {
         if (p.gone or !p.server.isLive()) return;
         // Do not queue Enter or act on the raw link before its host accepts
         // it and every chunk has been checked against the same file.
-        if (p.rip and !p.validated()) return;
+        if (p.by_block and !p.validated()) return;
         if (p.kind == .failed and p.resolved == null) return;
         if (p.kind == .folder and !p.onThisComputer()) return p.save();
         const editing = p.edits();

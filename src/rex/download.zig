@@ -12,8 +12,8 @@ pub const Listener = struct {
     finished: *const fn (*anyopaque, ?[]const u8, []const u8) void,
     /// Told the file's whole path once Rex has found it, before any of it arrives.
     located: ?*const fn (*anyopaque, []const u8) void = null,
-    /// Rex's terminal downloads reject plugin-owned PTYs.
-    rip: bool = false,
+    /// Read through the block's plugin: Rex's terminal downloads reject plugin-owned PTYs.
+    by_block: bool = false,
 };
 var active: std.ArrayList(*Download) = .empty;
 
@@ -114,7 +114,7 @@ pub const Download = struct {
             .err => return d.finish(false, "Couldn't attach to the file's session"),
             .ok => {},
         }
-        if (d.listener.rip) return d.requestPreview();
+        if (d.listener.by_block) return d.requestPreview();
         const id = glib.uuidStringRandom();
         defer glib.free(id);
         var buf: [48]u8 = undefined;

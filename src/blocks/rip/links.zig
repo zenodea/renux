@@ -37,7 +37,7 @@ pub fn link(ctx: ?*anyopaque, href: []const u8) void {
             const target = filePath(&buf, href) orelse return;
             // One look at a time: a file's peek takes the place of a Browser's card.
             if (Card.shown) |c| c.remove();
-            peek.showFrom(tv.widget(), pointer(tv.widget()), tv.server, tv.session_id, tv.block_id, target, .rip);
+            peek.showFrom(tv.widget(), pointer(tv.widget()), tv.server, tv.session_id, tv.block_id, target, .block);
         },
     }
 }
