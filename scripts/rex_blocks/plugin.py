@@ -281,8 +281,8 @@ class Block:
                 self.app._refresh()
                 doc = self.app.doc
                 if method == 'asset':
-                    if not isinstance(args, dict) or args.pop('revision', doc['revision']) != doc['revision']:
-                        raise ValueError('Document changed while loading this asset')
+                    if isinstance(args, dict) and args.pop('revision', doc['revision']) != doc['revision']:
+                        raise common.BlockError('stale', 'Document changed while loading this asset')
                     return await assets.asset(doc['cwd'], doc['path'], args)
                 # Comments wait for a file lock that another plugin process can hold.
                 return await asyncio.to_thread(self.threads.call, method, args, doc)

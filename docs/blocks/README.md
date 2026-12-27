@@ -125,6 +125,7 @@ An error from the plugin has a `code` that stays the same and a `message` that c
 | `invalid_input` | The arguments are wrong, or don't fit the current state of the block |
 | `not_found` | The plugin has no block with this ID |
 | `file_unreadable` | The Markdown file is missing or can't be read |
+| `stale` | The Markdown document changed while one of its images or figures was loading |
 | `unavailable` | A program, page or permission is missing, the program exited, or the block closed during the call |
 | `timeout` | System, Lazygit or Yazi did not answer in time |
 | `internal` | Anything else |
