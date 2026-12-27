@@ -89,7 +89,7 @@ def _lines(text):
             mark = match[1]
             fence = re.compile(r' {0,3}' + mark[0] + '{%d,} *' % len(mark))
         elif match := re.match(r' {0,3}(#{1,6})(?: +|$)', line):
-            yield n, len(match[1]), re.sub(r' +#+$', '', line[match.end():].rstrip())
+            yield n, len(match[1]), re.sub(r'(?<! ) +#+$', '', line[match.end():].rstrip())
         elif line.strip() and n < len(lines) and re.fullmatch(r' {0,3}(=+|-+) *', lines[n]):
             skip = n + 1
             yield n, 1 if '=' in lines[n] else 2, line.strip()
@@ -104,7 +104,7 @@ _INLINE = re.compile(_LITERAL + r'|`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]
 _AUTOLINK = r'<(?:(?:https?://|mailto:)[^<>\s]+|[\w.+-]+@[\w.-]+)>'
 _TOKEN = re.compile(_LITERAL + '|' + _AUTOLINK + r'|&(?:lt|gt|amp|quot|apos|nbsp|#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6});'
                     r'|(?i:</?(?:kbd|sub|sup|mark)>|<br\s*/?>|'
-                    r'</?(?:a|div|span|center|section|article|picture|source|header|footer|p)(?:\s[^>]*)?/?>)')
+                    r'</?(?:a|div|span|center|section|article|picture|source|header|footer|p)(?:\s[^<>]*)?/?>)')
 
 # Keep in sync with estimate in math.zig: comments on the page quote inline math like this.
 _SYMBOLS = {'pi': 'π', 'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'delta': 'δ', 'theta': 'θ', 'lambda': 'λ',
@@ -265,7 +265,7 @@ def _nested_headings(text, depth=0):
         elif level:
             yield n, level, line
         elif level == 0 and (item := _ITEM_HEADING.match(line)):
-            yield n, len(item[1]), re.sub(r' +#+$', '', item[2].rstrip())
+            yield n, len(item[1]), re.sub(r'(?<! ) +#+$', '', item[2].rstrip())
 
 
 def _headings(text):

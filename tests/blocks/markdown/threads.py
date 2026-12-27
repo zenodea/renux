@@ -124,6 +124,14 @@ class CommentTests(unittest.TestCase):
         self.assertEqual(list(document._headings('---\nOrdinary text\n---\n')),
                          [dict(heading='Ordinary text', level=2, line=2)])
 
+    def test_long_lines_do_not_stall_the_plugin(self):
+        # Every pane waits while one of these runs, so none may slow down with the square of a line's length.
+        for line in ('# ' + '<a ' * 33000, '# a' + ' ' * 100000 + 'b', '- ## a' + ' ' * 100000 + 'b'):
+            start = time.monotonic()
+            list(document._headings(line))
+            threads._sections(line)
+            self.assertLess(time.monotonic() - start, 1, line[:8])
+
     def test_inline_math_wrappers_and_comments(self):
         self.doc['markdown'] = ('<!--\n# Hidden\n-->\n# Area $x^2$\n\nVisible text.\n\n'
                                 '# <span class="badge"><a href="#area">Value</a></span><!-- hidden -->\n'
