@@ -1,6 +1,7 @@
 """Only a local GTK Save may publish a completed Chromium download."""
 import asyncio
 from contextlib import ExitStack, suppress
+import errno
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,10 @@ import stat
 LIMIT = 64 * 1024 * 1024
 _WAITING = 4  # Unsaved files usually sit in memory, behind /tmp.
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class Unusable(OSError):
+    """The download folder cannot be opened or trusted. The text is for the user."""
 
 
 def _valid_name(name):
@@ -49,14 +54,18 @@ def save(folder, item):
                 or info.st_size != item['received'] or info.st_size > LIMIT):
             raise OSError
         target = _destination()
-        with suppress(FileExistsError):
-            os.mkdir(target, 0o700)
-        dest = opened(target, _DIRECTORY)
-        info = os.fstat(dest)
-        if info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise OSError
-        # Linux: link the complete, private inode once. No partial name or overwrite race.
-        out = opened('.', os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=dest)
+        try:
+            with suppress(FileExistsError):
+                os.mkdir(target, 0o700)
+            # The folder may be a link, for example to another disk. The folder it leads to is checked.
+            dest = opened(target, os.O_DIRECTORY)
+            info = os.fstat(dest)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError(errno.EPERM, 'it must be yours, and other users must not be able to write to it')
+            # Linux: link the complete, private inode once. No partial name or overwrite race.
+            out = opened('.', os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=dest)
+        except OSError as error:
+            raise Unusable(f'Cannot use your download folder: {error.strerror}.') from None
         offset = 0
         while offset < item['received']:
             n = os.sendfile(out, src, offset, item['received'] - offset)
@@ -120,9 +129,9 @@ class Downloads:
         elif item['state'] == 'ready':
             try:
                 name, folder = await asyncio.to_thread(save, self.folder, item)
-            except OSError:
-                await self.emit(dict(event='error', message='Cannot save the download. Your download folder needs '
-                                     'enough free space, and only you may have write access to it.'))
+            except OSError as error:
+                message = 'Cannot save the download. Your download folder needs enough free space.'
+                await self.emit(dict(event='error', message=str(error) if isinstance(error, Unusable) else message))
                 return
             await self._finish(ident, state='saved', message=f'Saved to {folder}: {name}')
 
