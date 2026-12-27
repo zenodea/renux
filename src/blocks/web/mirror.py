@@ -35,7 +35,7 @@ async def _dispatch(event, surface, send):
         case ['navigate', url]:
             actions._validate('open', {'url': url})
             await send(dict(op='navigate', url=url))
-        case ['back' | 'forward' | 'reload' as op]:
+        case ['back' | 'forward' | 'reload' | 'inspector' as op]:
             await send(dict(op=op))
 
 

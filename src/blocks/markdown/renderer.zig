@@ -11,6 +11,8 @@ const md = @import("md4c");
 const Hooks = @import("hooks.zig").Hooks;
 const media_files = @import("media.zig");
 const syntax = @import("syntax.zig");
+const math = @import("math.zig");
+const Figure = @import("passages.zig").Figure;
 
 /// Object data on a label: the names of the HTML anchors just before or in it.
 pub const anchor_key = "renux-anchor";
@@ -46,7 +48,7 @@ pub fn warn(page: *gtk.Widget, message: [*:0]const u8) void {
 
 /// `definitions` are the document's link definitions, which show nothing.
 pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitions: []const u8) *gtk.Widget {
-    const box = gtk.Box.new(.vertical, 14);
+    const box = if (hooks.box) |new| new() else gtk.Box.new(.vertical, 14);
     const root = box.as(gtk.Widget);
     installCss(root.getDisplay());
     root.addCssClass("renux-markdown");
@@ -62,9 +64,12 @@ pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitio
     _ = joined.appendLen(@ptrCast(text.ptr), @intCast(@min(text.len, 128 * 1024)));
     const valid = glib.utf8MakeValid(joined.f_str.?, @intCast(joined.f_len));
     defer glib.free(valid);
-    const clean = std.mem.span(valid);
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const source: math.Text = math.extract(arena.allocator(), std.mem.span(valid), lead) catch .{ .bytes = std.mem.span(valid) };
+    const clean = source.bytes;
     const parser: md.MD_PARSER = .{
-        .flags = md.MD_FLAG_NOHTMLBLOCKS | md.MD_FLAG_TABLES | md.MD_FLAG_TASKLISTS | md.MD_FLAG_STRIKETHROUGH | md.MD_FLAG_PERMISSIVEURLAUTOLINKS | md.MD_FLAG_LATEXMATHSPANS,
+        .flags = md.MD_FLAG_NOHTMLBLOCKS | md.MD_FLAG_TABLES | md.MD_FLAG_TASKLISTS | md.MD_FLAG_STRIKETHROUGH | md.MD_FLAG_PERMISSIVEURLAUTOLINKS,
         .enter_block = Renderer.enterBlock,
         .leave_block = Renderer.leaveBlock,
         .enter_span = Renderer.enterSpan,
@@ -75,7 +80,7 @@ pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitio
         .buf = glib.String.new(null),
         .media_text = glib.String.new(null),
         .anchors = glib.String.new(null),
-        .source = clean,
+        .source = source,
         .current = .{ .box = box },
         .hooks = hooks,
         .compact_lists = long_document,
@@ -83,12 +88,13 @@ pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitio
     // md4c text spans point into clean; synthetic breaks may point elsewhere.
     // Resolve the requested source position once, before wrapping or styling.
     if (hooks.jump) |jump| if (jump.label == null) {
-        var lines = std.mem.splitScalar(u8, clean[lead..], '\n');
+        var lines = std.mem.splitAny(u8, clean[lead..], &math.line_ends);
         var line = hooks.first_line;
         while (line < jump.line and lines.next() != null) line += 1;
         if (lines.index) |pos| r.source_start = @intFromPtr(clean.ptr + lead + pos);
         r.source_end = @intFromPtr(clean.ptr) + clean.len;
     };
+    defer r.quoted.deinit(std.heap.c_allocator);
     defer _ = r.anchors.free(1);
     defer _ = r.media_text.free(1);
     defer _ = r.buf.free(1);
@@ -100,9 +106,9 @@ pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitio
         };
         while (root.getFirstChild()) |child| box.remove(child);
         warn(root, "Markdown rendering limit reached. Showing source instead.");
-        const source = plainText(valid + lead);
-        source.addCssClass("monospace");
-        box.append(source);
+        const plain = plainText(valid + lead);
+        plain.addCssClass("monospace");
+        box.append(plain);
     } else r.markAnchors(root); // Nothing followed them in this part.
     return root;
 }
@@ -122,8 +128,12 @@ fn label(leading: f64) *gtk.Label {
 
 // Pango's word-boundary search is quadratic on very long unbroken tokens.
 // Use character wrapping only for those labels, without changing copied text.
-fn wrapLongWords(l: *gtk.Label) void {
-    var words = std.mem.tokenizeAny(u8, std.mem.span(l.getText()), " \t\r\n");
+pub fn wrapLongWords(l: *gtk.Label) void {
+    const text = std.mem.span(l.getText());
+    // GTK asks every label how narrow it can get, and lays its text out one letter a line for
+    // that. A long text takes milliseconds then, but only a fraction with a few letters a line.
+    if (text.len > 80) l.setWidthChars(12);
+    var words = std.mem.tokenizeAny(u8, text, " \t\r\n");
     while (words.next()) |word| if (word.len > 512) {
         l.setWrapMode(.char);
         return;
@@ -169,10 +179,13 @@ const Renderer = struct {
     media_left: usize = 32,
     syntax_left: usize = 32,
     capturing: bool = false,
-    source: []const u8,
+    source: math.Text,
+    /// The formulas in the next label, and how much of its markup was already measured.
+    quoted: std.ArrayList(math.Quoted.Part) = .empty,
+    measured: struct { markup: usize = 0, text: usize = 0 } = .{},
+    formula_tags: usize = 0,
     raw_table: ?RawTable = null,
     anchors: *glib.String,
-    inline_math: bool = false,
     link_open: bool = false,
     empty_anchor: ?struct { start: usize, end: usize } = null,
     trim_leading: bool = false,
@@ -325,9 +338,10 @@ const Renderer = struct {
                 const lang = detailAs(md.MD_BLOCK_CODE_DETAIL, info).lang;
                 if (r.buf.f_len > 0 and r.buf.f_str.?[r.buf.f_len - 1] == '\n') _ = r.buf.truncate(r.buf.f_len - 1);
                 const language = if (lang.size == 0) "" else lang.text[0..lang.size];
-                if (!std.ascii.eqlIgnoreCase(language, "mermaid") or !r.media("mermaid", r.buf.f_str.?[0..r.buf.f_len], "", null)) {
-                    box.append(codePanel(r, r.buf.f_str.?, language));
-                }
+                const code = r.buf.f_str.?[0..r.buf.f_len];
+                if (std.ascii.eqlIgnoreCase(language, "mermaid") and r.media("mermaid", code, "", null)) {
+                    r.readable("Diagram", code);
+                } else box.append(codePanel(r, r.buf.f_str.?, language));
                 _ = r.buf.truncate(0);
             },
             md.MD_BLOCK_TABLE => if (r.wide_table) {
@@ -397,13 +411,17 @@ const Renderer = struct {
         if (r.local_links) {
             // Signal data must outlive parsing, including if a label is
             // reparented when the host assembles document sections.
-            const action: Hooks = .{ .ctx = r.hooks.ctx, .link = r.hooks.link };
+            const action: Hooks = .{ .ctx = r.hooks.ctx, .link = r.hooks.link, .accepts_link = r.hooks.accepts_link, .web = r.hooks.web };
             const hooks: *Hooks = @ptrCast(@alignCast(glib.memdup2(&action, @sizeOf(Hooks)).?));
             l.as(gobject.Object).setDataFull("renux-links", hooks, &glib.free);
             _ = gtk.Label.signals.activate_link.connect(l, *Hooks, &activateLink, hooks, .{});
             r.local_links = false;
         }
         l.setMarkup(r.buf.f_str.?);
+        if (r.quoted.items.len != 0) math.Quoted.set(l, r.quoted.items);
+        r.quoted.clearRetainingCapacity();
+        r.measured = .{};
+        r.formula_tags = 0;
         if (r.source_byte) |byte| {
             r.hooks.jump.?.label = l;
             r.hooks.jump.?.byte = byte;
@@ -449,12 +467,22 @@ const Renderer = struct {
 
     // md4c reports cells, not rows of source. Show the lines they came from.
     fn tableSource(r: *Renderer, raw: RawTable) void {
-        const from = if (std.mem.findScalarLast(u8, r.source[0..raw.from], '\n')) |i| i + 1 else 0;
-        const to = std.mem.findScalarPos(u8, r.source, raw.to, '\n') orelse r.source.len;
-        const text = glib.strndup(@ptrCast(r.source.ptr + from), to - from) orelse return;
-        defer glib.free(text);
-        if (raw.jump) |at| r.source_byte = at - from;
-        r.current.box.append(codePanel(r, text, ""));
+        const all = r.source.bytes;
+        const from = if (std.mem.findScalarLast(u8, all[0..raw.from], '\n')) |i| i + 1 else 0;
+        const to = std.mem.findScalarPos(u8, all, raw.to, '\n') orelse all.len;
+        const text = glib.String.new(null);
+        defer _ = text.free(1);
+        const jump = raw.jump orelse from;
+        for ([_][]const u8{ all[from..jump], all[jump..to] }, 0..) |part, i| {
+            if (i == 1 and raw.jump != null) r.source_byte = text.f_len;
+            var rest = part;
+            while (r.source.split(rest)) |s| : (rest = s.after) {
+                _ = text.appendLen(@ptrCast(s.before.ptr), @intCast(s.before.len));
+                _ = text.appendLen(@ptrCast(s.formula.source.ptr), @intCast(s.formula.source.len));
+            }
+            _ = text.appendLen(@ptrCast(rest.ptr), @intCast(rest.len));
+        }
+        r.current.box.append(codePanel(r, text.f_str.?, ""));
     }
 
     fn flush(r: *Renderer) void {
@@ -528,18 +556,30 @@ const Renderer = struct {
         return r.media(kind, source, alt, width);
     }
 
+    /// The figure that was just added can be read by this text, where comments go by a terminal's.
+    fn readable(r: *Renderer, name: [:0]const u8, text: []const u8) void {
+        if (!r.hooks.plain_quotes) return;
+        const figure = r.current.box.as(gtk.Widget).getLastChild().?;
+        const words = gobject.ext.cast(gtk.Label, figure.getLastChild() orelse return) orelse return;
+        Figure.set(figure, words, name, text, null);
+    }
+
     fn openLink(r: *Renderer, href: []const u8, title: []const u8) !bool {
         if (r.link_open) return false;
-        if (!webLink(href)) {
+        if (r.hooks.accepts_link) |accepts| {
+            if (r.hooks.link == null or !accepts(href)) return false;
+            r.local_links = true;
+        } else if (!webLink(href)) {
             if (r.hooks.link == null or !localLink(href)) return false;
             r.local_links = true;
-        }
+        } else if (r.hooks.web != null) r.local_links = true;
         // A reference definition can expand many times over.
         if (href.len + title.len > r.href_bytes_left) return error.TooManyLinks;
         r.href_bytes_left -= href.len + title.len;
         _ = r.buf.append("<a href=\"");
         escape(r.buf, href);
-        if (title.len != 0) {
+        // rip's pane has no tooltips.
+        if (title.len != 0 and !r.hooks.same_font) {
             _ = r.buf.append("\" title=\"");
             // GtkLabel reparses a link's title as tooltip markup.
             const safe = glib.markupEscapeText(@ptrCast(title.ptr), @intCast(title.len));
@@ -581,8 +621,7 @@ const Renderer = struct {
             const src = detailAs(md.MD_SPAN_IMG_DETAIL, info).src;
             if (src.size != 0 and media_files.projectPath(src.text[0..src.size]) == null) remote = src.text[0..src.size] else r.unwrapBadge();
         }
-        if (kind == md.MD_SPAN_LATEXMATH) r.inline_math = true;
-        if (remote == null and r.canEmbed() and (kind == md.MD_SPAN_IMG or kind == md.MD_SPAN_LATEXMATH_DISPLAY)) {
+        if (remote == null and r.canEmbed() and kind == md.MD_SPAN_IMG) {
             r.capturing = true;
             _ = r.media_text.truncate(0);
         }
@@ -598,9 +637,7 @@ const Renderer = struct {
             md.MD_SPAN_EM => .{ "<i>", "</i>" },
             md.MD_SPAN_STRONG => .{ "<b>", "</b>" },
             md.MD_SPAN_DEL => .{ "<s>", "</s>" },
-            md.MD_SPAN_CODE => .{ code_style, "</span>" },
-            md.MD_SPAN_LATEXMATH => .{ "<span font_family=\"serif\">", "</span>" },
-            md.MD_SPAN_LATEXMATH_DISPLAY => if (r.capturing) .{ "", "" } else .{ "$$", "$$" },
+            md.MD_SPAN_CODE => .{ r.hooks.code_style orelse codeStyle(r.hooks.same_font), "</span>" },
             md.MD_SPAN_A => blk: {
                 const link = detailAs(md.MD_SPAN_A_DETAIL, info);
                 if (link.href.size == 0) break :blk .{ "", "" };
@@ -630,7 +667,6 @@ const Renderer = struct {
                 r.remote_image = null;
             }
         }
-        if (kind == md.MD_SPAN_LATEXMATH) r.inline_math = false;
         r.closeHtml();
         r.spans -= 1;
         if ((kind == md.MD_SPAN_A or kind == md.MD_SPAN_IMG) and r.closing[r.spans][0] != 0) r.link_open = false;
@@ -638,14 +674,8 @@ const Renderer = struct {
         if (r.spans == 0 and r.capturing) {
             r.capturing = false;
             const text = r.media_text.f_str.?[0..r.media_text.f_len];
-            if (kind == md.MD_SPAN_IMG) {
-                const src = detailAs(md.MD_SPAN_IMG_DETAIL, info).src;
-                if (src.size == 0 or !r.embed("image", src.text[0..src.size], text, null)) escape(r.buf, text);
-            } else if (!r.embed("math", std.mem.trim(u8, text, " \t\r\n"), "", null)) {
-                _ = r.buf.append("$$");
-                escape(r.buf, text);
-                _ = r.buf.append("$$");
-            }
+            const src = detailAs(md.MD_SPAN_IMG_DETAIL, info).src;
+            if (src.size == 0 or !r.embed("image", src.text[0..src.size], text, null)) escape(r.buf, text);
         }
         return 0;
     }
@@ -776,7 +806,7 @@ const Renderer = struct {
         if (tag == .a) {
             if (!(r.openLink(attrs.href orelse return, "") catch false)) return;
             r.empty_anchor = .{ .start = start, .end = r.buf.f_len };
-        } else _ = r.buf.append(tag.open());
+        } else _ = r.buf.append(if (tag == .code or tag == .samp or tag == .tt) r.hooks.code_style orelse codeStyle(r.hooks.same_font) else tag.open(r.hooks.same_font));
         r.spans_left -= 1;
         r.label_spans += 1;
         r.html[r.html_depth] = .{ .tag = tag, .depth = r.spans };
@@ -803,10 +833,59 @@ const Renderer = struct {
 
     fn writeText(kind: md.MD_TEXTTYPE, ptr: [*c]const u8, len: md.MD_SIZE, data: ?*anyopaque) callconv(.c) c_int {
         const r: *Renderer = @ptrCast(@alignCast(data.?));
+        var rest: []const u8 = ptr[0..len];
+        if (kind == md.MD_TEXT_NORMAL and r.raw_table == null) while (r.source.split(rest)) |s| : (rest = s.after) {
+            _ = r.writePart(kind, s.before);
+            r.formula(s.formula);
+        };
+        return r.writePart(kind, rest);
+    }
+
+    fn formula(r: *Renderer, f: math.Formula) void {
+        if (r.capturing) {
+            _ = r.media_text.appendLen(@ptrCast(f.plain.ptr), @intCast(f.plain.len));
+            return;
+        }
+        if (f.display and !f.open and r.canEmbed() and r.embed("math", f.tex, "", null)) return r.readable("Formula", f.plain);
+        if (r.image_depth != 0 or f.tex.len > math.max_markup or r.formula_tags > 4096) {
+            r.beforeText();
+            return escape(r.buf, f.source);
+        }
+        if (f.open and r.plainParagraph()) {
+            // Where its picture will be, and as high.
+            r.flushTrimmed();
+            r.paragraph = .center;
+            math.preview(r.buf, f.tex);
+            const l = r.richLabel(1.23).as(gtk.Widget);
+            l.setSizeRequest(-1, media_files.formula_height);
+            r.current.box.append(l);
+            r.trim_leading = true;
+            return;
+        }
+        r.beforeText();
+        const start = r.displayed();
+        const from = r.buf.f_len;
+        math.write(r.buf, f.tex);
+        r.formula_tags += std.mem.countScalar(u8, r.buf.f_str.?[from..r.buf.f_len], '<') / 2;
+        const plain = if (r.hooks.plain_quotes) f.plain else f.estimate;
+        r.quoted.append(std.heap.c_allocator, .{ .start = start, .end = r.displayed(), .plain = plain }) catch {};
+    }
+
+    /// How long the text is so far, without measuring all of it for each formula.
+    fn displayed(r: *Renderer) u32 {
+        if (r.measured.markup > r.buf.f_len) r.measured = .{};
+        r.measured.text += displayedBytes(r.buf.f_str.?[r.measured.markup..r.buf.f_len]);
+        r.measured.markup = r.buf.f_len;
+        return @intCast(r.measured.text);
+    }
+
+    fn writePart(r: *Renderer, kind: md.MD_TEXTTYPE, part: []const u8) c_int {
+        const ptr = part.ptr;
+        const len: md.MD_SIZE = @intCast(part.len);
         if (len == 0) return 0;
         if (r.raw_table) |*raw| {
-            const at = @intFromPtr(ptr) -% @intFromPtr(r.source.ptr);
-            if (at >= r.source.len) return 0;
+            const at = @intFromPtr(ptr) -% @intFromPtr(r.source.bytes.ptr);
+            if (at >= r.source.bytes.len) return 0;
             raw.from = @min(raw.from, at);
             raw.to = @max(raw.to, at + len);
             if (r.source_start != 0 and @intFromPtr(ptr) >= r.source_start) {
@@ -829,7 +908,7 @@ const Renderer = struct {
             _ = (if (r.code) r.buf else r.media_text).appendLen(@ptrCast(ptr), len);
             return 0;
         }
-        var bytes: []const u8 = ptr[0..len];
+        var bytes = part;
         if (r.trim_leading and kind != md.MD_TEXT_HTML) {
             bytes = std.mem.trimStart(u8, bytes, " \t\n");
             if (bytes.len == 0) return 0;
@@ -850,7 +929,7 @@ const Renderer = struct {
         if (kind == md.MD_TEXT_SOFTBR or kind == md.MD_TEXT_BR or html_break) {
             if (r.callout_title != null and r.spans == 0) {
                 r.flush();
-            } else if (kind == md.MD_TEXT_SOFTBR and !r.preformatted()) {
+            } else if (kind == md.MD_TEXT_SOFTBR and !r.hooks.keep_lines and !r.preformatted()) {
                 _ = r.buf.append(" ");
             } else if (r.buf.f_len != 0) r.newline(); // An image can come first.
             r.trim_leading = html_break;
@@ -862,7 +941,6 @@ const Renderer = struct {
                 r.beforeText();
                 escape(r.buf, bytes);
             },
-            md.MD_TEXT_LATEXMATH => if (r.inline_math and r.image_depth == 0) inlineMath(r.buf, bytes) else escape(r.buf, bytes),
             md.MD_TEXT_ENTITY => {
                 // md4c reports entity names verbatim. Only pass the five XML
                 // entities through to GMarkup; decode the usual HTML ones, and
@@ -886,67 +964,39 @@ const Renderer = struct {
                     _ = r.buf.append(symbol);
                 } else escape(r.buf, bytes);
             },
+            md.MD_TEXT_NORMAL => r.plainText(bytes),
             else => escape(r.buf, bytes),
         }
         return 0;
     }
+
+    /// Text in which md4c found no link. It leaves out addresses with a port or without a dot,
+    /// such as http://localhost:5173, which coding agents often write.
+    fn plainText(r: *Renderer, text: []const u8) void {
+        var rest = text;
+        if (!r.link_open and r.image_depth == 0) while (bareLink(rest)) |href| {
+            const at = @intFromPtr(href.ptr) - @intFromPtr(rest.ptr);
+            escape(r.buf, rest[0..at]);
+            const linked = r.openLink(href, "") catch false;
+            escape(r.buf, href);
+            if (linked) _ = r.buf.append("</a>");
+            r.link_open = false;
+            rest = rest[at + href.len ..];
+        };
+        escape(r.buf, rest);
+    }
 };
 
-// GtkLabel cannot contain a MathJax widget. Keep simple inline notation
-// selectable and copyable; leave unsupported TeX commands intact.
-fn inlineMath(buf: *glib.String, bytes: []const u8) void {
-    const symbols = std.StaticStringMap([*:0]const u8).initComptime(.{
-        .{ "pi", "π" },
-        .{ "alpha", "α" },
-        .{ "beta", "β" },
-        .{ "gamma", "γ" },
-        .{ "delta", "δ" },
-        .{ "theta", "θ" },
-        .{ "lambda", "λ" },
-        .{ "mu", "μ" },
-        .{ "sigma", "σ" },
-        .{ "omega", "ω" },
-        .{ "infty", "∞" },
-        .{ "times", "×" },
-        .{ "cdot", "·" },
-        .{ "pm", "±" },
-        .{ "neq", "≠" },
-        .{ "leq", "≤" },
-        .{ "geq", "≥" },
-        .{ "approx", "≈" },
-        .{ "sum", "∑" },
-        .{ "int", "∫" },
-    });
-    var rest = bytes;
-    while (std.mem.findAny(u8, rest, "\\^_")) |i| {
-        escape(buf, rest[0..i]);
-        const op = rest[i];
-        rest = rest[i + 1 ..];
-        if (op == '\\') {
-            var end: usize = 0;
-            while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
-            if (symbols.get(rest[0..end])) |symbol| {
-                _ = buf.append(symbol);
-                rest = rest[end..];
-            } else _ = buf.append("\\");
-            continue;
-        }
-        const braced = std.mem.startsWith(u8, rest, "{");
-        const end = if (braced) std.mem.findScalar(u8, rest[0..@min(rest.len, 32)], '}') orelse 0 else @min(1, rest.len);
-        const from: usize = @intFromBool(braced);
-        const alphabet = "0123456789+-";
-        const script = if (op == '^')
-            [_][*:0]const u8{ "⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "⁺", "⁻" }
-        else
-            [_][*:0]const u8{ "₀", "₁", "₂", "₃", "₄", "₅", "₆", "₇", "₈", "₉", "₊", "₋" };
-        if (end <= from or std.mem.findNone(u8, rest[from..end], alphabet) != null) {
-            _ = buf.append(if (op == '^') "^" else "_");
-            continue;
-        }
-        for (rest[from..end]) |c| _ = buf.append(script[std.mem.findScalar(u8, alphabet, c).?]);
-        rest = rest[end + from ..];
+/// The first web address in plain text, without the punctuation after it.
+fn bareLink(text: []const u8) ?[]const u8 {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, "http")) |at| : (from = at + 4) {
+        if (at > 0 and (std.ascii.isAlphanumeric(text[at - 1]) or text[at - 1] >= 0x80)) continue;
+        const end = std.mem.indexOfAnyPos(u8, text, at, " \t\r\n<>\"") orelse text.len;
+        const href = std.mem.trimEnd(u8, text[at..end], ".,;:!?)'");
+        if (webLink(href)) return href;
     }
-    escape(buf, rest);
+    return null;
 }
 
 // The renderer emits only fixed markup and single-character XML escapes.
@@ -974,7 +1024,11 @@ fn take(local: *usize, shared: ?*usize) bool {
     return true;
 }
 
-const code_style = "<span font_family=\"monospace\" size=\"94%\" weight=\"medium\" background=\"#808080\" background_alpha=\"22%\">";
+fn codeStyle(same_font: bool) [*:0]const u8 {
+    const look = " weight=\"medium\" background=\"#808080\" background_alpha=\"22%\">";
+    return if (same_font) "<span" ++ look else "<span font_family=\"monospace\" size=\"94%\"" ++ look;
+}
+const key_style = " weight=\"bold\" size=\"94%\" background=\"#808080\" background_alpha=\"34%\" underline=\"single\">";
 
 const HtmlTag = enum {
     a,
@@ -1001,7 +1055,7 @@ const HtmlTag = enum {
     kbd,
     mark,
 
-    fn open(tag: HtmlTag) [*:0]const u8 {
+    fn open(tag: HtmlTag, same_font: bool) [*:0]const u8 {
         return switch (tag) {
             .a => unreachable,
             .b, .strong, .summary => "<b>",
@@ -1011,9 +1065,9 @@ const HtmlTag = enum {
             .small => "<small>",
             .sub => "<sub>",
             .sup => "<sup>",
-            .code, .samp, .tt => code_style,
-            .pre => "<span font_family=\"monospace\" size=\"94%\">",
-            .kbd => "<span font_family=\"monospace\" weight=\"bold\" size=\"94%\" background=\"#808080\" background_alpha=\"34%\" underline=\"single\">",
+            .code, .samp, .tt => codeStyle(same_font),
+            .pre => if (same_font) "<span size=\"94%\">" else "<span font_family=\"monospace\" size=\"94%\">",
+            .kbd => if (same_font) "<span" ++ key_style else "<span font_family=\"monospace\"" ++ key_style,
             .mark => "<span background=\"#e5ac00\" background_alpha=\"32%\">",
         };
     }
@@ -1187,8 +1241,9 @@ fn localLink(href: []const u8) bool {
 
 fn activateLink(_: *gtk.Label, uri: [*:0]u8, hooks: *Hooks) callconv(.c) c_int {
     const href = std.mem.span(uri);
-    if (webLink(href)) return 0;
-    if (localLink(href)) hooks.link.?(hooks.ctx, href);
+    if (hooks.accepts_link) |accepts| {
+        if (accepts(href)) hooks.link.?(hooks.ctx, href);
+    } else if (webLink(href)) return @intFromBool(hooks.web != null and hooks.web.?(hooks.ctx, href)) else if (localLink(href)) hooks.link.?(hooks.ctx, href);
     return 1; // Never pass a non-web URI to the desktop handler.
 }
 
@@ -1236,13 +1291,14 @@ fn codePanel(r: *Renderer, text: [*:0]const u8, lang: []const u8) *gtk.Widget {
         var next = code.getFirstChild();
         while (next) |child| : (next = child.getNextSibling()) {
             const l = gobject.ext.cast(gtk.Label, child).?;
-            syntax.highlight(l, std.mem.span(l.getText()), lang);
+            syntax.highlight(l, std.mem.span(l.getText()), lang, r.hooks.syntax);
         }
     }
     code.addCssClass("md-source");
     const copy = gtk.Button.newWithLabel("Copy");
+    copy.as(gtk.Widget).setFocusOnClick(0);
     copy.as(gtk.Widget).addCssClass("flat");
-    copy.as(gtk.Widget).setTooltipText("Copy code");
+    copy.as(gtk.Accessible).updateProperty(.label, "Copy code", @as(c_int, -1));
     const source = glib.strdup(text);
     copy.as(gobject.Object).setDataFull("renux-code", source, &glib.free);
     _ = gtk.Button.signals.clicked.connect(copy, [*:0]u8, &copyCode, source, .{});
@@ -1281,19 +1337,19 @@ fn installCss(display: *gdk.Display) void {
         \\.renux-markdown .h6, .renux-markdown .md-lang, .renux-markdown .md-marker { color: alpha(@view_fg_color, 0.78); }
         \\.renux-markdown link { color: mix(@accent_color, @view_fg_color, 0.3); text-decoration: underline; }
         \\.renux-markdown .md-marker { min-width: 20px; margin-top: 2px; }
-        \\.renux-markdown .md-quote { border-left: 3px solid alpha(@accent_color, 0.72); padding: 4px 0 4px 14px; color: alpha(@view_fg_color, 0.86); }
+        \\.renux-markdown .md-quote { background-color: alpha(@view_fg_color, 0.06); border-radius: 10px; padding: 10px 14px; color: alpha(@view_fg_color, 0.86); }
         \\.renux-markdown .md-rule { min-height: 2px; margin: 8px 0; background-color: alpha(@view_fg_color, 0.16); }
-        \\.renux-markdown .md-callout { padding: 12px 16px; border-left: 3px solid; border-radius: 2px 9px 9px 2px; color: @view_fg_color; }
+        \\.renux-markdown .md-callout { padding: 12px 16px; border-radius: 10px; color: @view_fg_color; }
         \\.renux-markdown .md-callout-title { font-weight: 700; }
-        \\.renux-markdown .md-note { border-color: @blue_3; background-color: alpha(@blue_3, 0.09); }
+        \\.renux-markdown .md-note { background-color: alpha(@blue_3, 0.09); }
         \\.renux-markdown .md-note > .md-callout-title { color: mix(@blue_3, @view_fg_color, 0.48); }
-        \\.renux-markdown .md-tip { border-color: @green_4; background-color: alpha(@green_4, 0.09); }
+        \\.renux-markdown .md-tip { background-color: alpha(@green_4, 0.09); }
         \\.renux-markdown .md-tip > .md-callout-title { color: mix(@green_4, @view_fg_color, 0.48); }
-        \\.renux-markdown .md-important { border-color: @purple_2; background-color: alpha(@purple_2, 0.1); }
+        \\.renux-markdown .md-important { background-color: alpha(@purple_2, 0.1); }
         \\.renux-markdown .md-important > .md-callout-title { color: mix(@purple_2, @view_fg_color, 0.48); }
-        \\.renux-markdown .md-warning { border-color: @orange_3; background-color: alpha(@orange_3, 0.09); }
+        \\.renux-markdown .md-warning { background-color: alpha(@orange_3, 0.09); }
         \\.renux-markdown .md-warning > .md-callout-title { color: mix(@orange_4, @view_fg_color, 0.5); }
-        \\.renux-markdown .md-caution { border-color: @red_2; background-color: alpha(@red_2, 0.09); }
+        \\.renux-markdown .md-caution { background-color: alpha(@red_2, 0.09); }
         \\.renux-markdown .md-caution > .md-callout-title { color: mix(@red_2, @view_fg_color, 0.48); }
         \\.renux-markdown .md-code, .renux-markdown .md-table { border-radius: 10px; border: 1px solid alpha(@view_fg_color, 0.14); }
         \\.renux-markdown .md-code { background-color: alpha(@view_fg_color, 0.045); }
@@ -1313,6 +1369,20 @@ const heading = @import("sections.zig").titled;
 test "Markdown only gives GTK unambiguous HTTP(S) links" {
     for ([_][]const u8{ "https://example.org", "HTTP://localhost:8080/a?x=1&y=2" }) |url| try std.testing.expect(webLink(url));
     for ([_][]const u8{ "file:///tmp/x", "javascript:alert(1)", "data:text/plain,a", "//example.org", "https:///path", "https://a@b", "https://a\nb", "https://a\x00b" }) |url| try std.testing.expect(!webLink(url));
+}
+
+test "bare addresses of a development server are links, without the punctuation after them" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "It runs at http://localhost:5173/a?b=1&c=2.", "http://localhost:5173/a?b=1&c=2" },
+        .{ "(see http://127.0.0.1:8080/one)", "http://127.0.0.1:8080/one" },
+        .{ "http and https://, then https://example.org:8443", "https://example.org:8443" },
+        .{ "xhttp://localhost:1", null },
+        .{ "http://user:secret@localhost:1/", null },
+        .{ "file:///etc/passwd", null },
+    }) |case| {
+        const found = bareLink(case[0]);
+        if (case[1]) |href| try std.testing.expectEqualStrings(href, found.?) else try std.testing.expect(found == null);
+    }
 }
 
 test "Markdown host links, image attributes and callout markers" {
@@ -1356,7 +1426,7 @@ test "Markdown GTK integration: inline formulas, wrappers and safe HTML anchors"
     window.setChild(page);
     const first = page.getFirstChild().?;
     const area = gobject.ext.cast(gtk.Label, first).?;
-    try std.testing.expectEqualStrings("The area is π r², roughly.", std.mem.span(area.getText()));
+    try std.testing.expectEqualStrings("The area is πr², roughly.", std.mem.span(area.getText()));
     try std.testing.expectEqual(@as(f32, 0.5), area.getXalign());
     const next = first.getNextSibling().?;
     try std.testing.expectEqualStrings("x₁₂ < y⁻³ and $x^2$.", std.mem.span(gobject.ext.cast(gtk.Label, next).?.getText()));
@@ -1480,7 +1550,7 @@ test "Markdown GTK integration: host callbacks and shared budgets" {
         }
     };
     var host: Host = .{};
-    var images: usize = 4;
+    var images: usize = 6;
     var highlights: usize = 1;
     const hooks: Hooks = .{ .ctx = &host, .link = Host.link, .media = Host.show, .media_left = &images, .syntax_left = &highlights };
     const page = renderWith(
@@ -1494,6 +1564,14 @@ test "Markdown GTK integration: host callbacks and shared budgets" {
         \\Before $x_1$ after
         \\
         \\$$y^2$$
+        \\
+        \\Speed \(v_1\), \[optional\] and `\(x\)`
+        \\
+        \\\[ v = \frac{d}{t} \]
+        \\
+        \\\[
+        \\\begin{aligned}x &= y \\ z &= w\end{aligned}
+        \\\]
         \\
         \\```mermaid
         \\graph TD
@@ -1514,12 +1592,16 @@ test "Markdown GTK integration: host callbacks and shared budgets" {
     var handled: c_int = 0;
     gobject.signalEmitByName(first.as(gobject.Object), "activate-link", @as([*:0]const u8, "README.md#intro"), &handled);
     try std.testing.expect(host.followed and handled != 0);
-    try std.testing.expectEqual(4, host.calls);
+    try std.testing.expectEqual(6, host.calls);
     try std.testing.expectEqual(0, images);
     const colored = syntax.available("sh");
     try std.testing.expectEqual(@intFromBool(!colored), highlights);
     var child = first;
-    for ([_][]const u8{ "image:a%20b.png:Map", "image:other.png:Alt", "Before x₁ after", "math:y^2:", "mermaid:graph TD:", "fallback" }) |expected| {
+    for ([_][]const u8{
+        "image:a%20b.png:Map", "image:other.png:Alt", "Before x₁ after", "math:y^2:",
+        "Speed v₁, [optional] and \\(x\\)", "math:v = \\frac{d}{t}:",
+        "math:\\begin{aligned}x &= y \\\\ z &= w\\end{aligned}:", "mermaid:graph TD:", "fallback",
+    }) |expected| {
         child = child.getNextSibling().?;
         try std.testing.expectEqualStrings(expected, std.mem.span(gobject.ext.cast(gtk.Label, child).?.getText()));
     }
@@ -1536,6 +1618,71 @@ test "Markdown GTK integration: host callbacks and shared budgets" {
     try std.testing.expectEqual(32, host.calls);
     try std.testing.expectEqual(68, images);
     try std.testing.expectEqual(@as(usize, if (colored) 68 else 100), highlights);
+}
+
+test "Markdown GTK integration: a message full of math" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    @import("adw").init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const text =
+        \\Where:
+        \\
+        \\- \(C_i\) — original encrypted message.
+        \\- $C'_i$ — output encrypted message.
+        \\- \(pk\) — public key.
+        \\
+        \\The key property is:
+        \\$$
+        \\\operatorname{Dec}_{sk}(C'_i)
+        \\=
+        \\\operatorname{Dec}_{sk}(C_{\pi(i)})
+        \\$$
+        \\In other words, **the messages** remain.
+        \\
+        \\| $a_i$ | $$b^2$$ |
+        \\|---|---|
+        \\
+        \\# On \(\mathbb{Z}_q\)
+        \\
+        \\$$
+        \\x
+        \\=
+    ;
+    const Host = struct {
+        fn show(_: ?*anyopaque, _: []const u8, source: []const u8, _: []const u8) *gtk.Widget {
+            const z = glib.strndup(@ptrCast(source.ptr), source.len).?;
+            defer glib.free(z);
+            return gtk.Label.new(z).as(gtk.Widget);
+        }
+    };
+    var jump: @import("hooks.zig").SourceJump = .{ .line = 13 };
+    const page = renderWith(text, .{ .media = Host.show, .jump = &jump });
+    window.setChild(page);
+    var child = page.getFirstChild();
+    var item = child.?.getNextSibling().?.getFirstChild();
+    for ([_][]const u8{ "Ci — original encrypted message.", "C′i — output encrypted message.", "pk — public key." }) |expected| {
+        const l = gobject.ext.cast(gtk.Label, item.?.getLastChild().?.getFirstChild().?).?;
+        try std.testing.expectEqualStrings(expected, std.mem.span(l.getText()));
+        item = item.?.getNextSibling();
+    }
+    for ([_]?[]const u8{
+        "Where:", null, "The key property is:", "\\operatorname{Dec}_{sk}(C'_i)\n=\n\\operatorname{Dec}_{sk}(C_{\\pi(i)})",
+        "In other words, the messages remain.", null, "On ℤq", "x =",
+    }) |expected| {
+        const w = child orelse return error.Missing;
+        child = w.getNextSibling();
+        const l = gobject.ext.cast(gtk.Label, w) orelse {
+            try std.testing.expect(expected == null);
+            continue;
+        };
+        try std.testing.expectEqualStrings(expected orelse return error.Unexpected, std.mem.span(l.getText()));
+        try std.testing.expectEqual(@intFromBool(std.mem.eql(u8, expected.?, "On ℤq")), w.hasCssClass("md-heading"));
+        // The formula that is still open waits where its picture will be.
+        if (child == null) try std.testing.expectEqual(@as(f32, 0.5), l.getXalign());
+    }
+    // Lines are still counted as in the file.
+    try std.testing.expect(std.mem.startsWith(u8, std.mem.span(jump.label.?.getText())[jump.byte..], "In other words"));
 }
 
 test "Markdown GTK integration: displayed headings, safe markup, code, and fallback" {

@@ -32,8 +32,8 @@ def files():
     for name in ('manifest.json', 'worker.js', 'document.js', 'diagnostics.js',
                  'devtools_page.html', 'devtools_page.js', 'editing.js'):
         yield BROWSER / 'extension' / name
-    for name in ('plugin.py', 'setup_native.py', 'common.py', 'browser.py', 'lazygit.py',
-                 'system.py', 'yazi.py', 'SKILL.md', 'package.json', 'package-lock.json',
+    for name in ('plugin.py', 'setup_native.py', 'blocks.txt', 'common.py', 'browser.py', 'lazygit.py',
+                 'system.py', 'yazi.py', 'rip.py', 'SKILL.md', 'package.json', 'package-lock.json',
                  'nvim/__init__.py', 'nvim/editor.py', 'nvim/ui.py', 'markdown/__init__.py',
                  'markdown/assets.py', 'markdown/document.py', 'markdown/threads.py',
                  'markdown/render.mjs', 'web/__init__.py', 'web/actions.py', 'web/runtime.py',

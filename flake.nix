@@ -47,7 +47,7 @@
               "--system" "${pkgs.callPackage (ghostty + "/deps/packages.nix") {}}"
               # wlroots includes protocol headers, but wayland-protocols.pc has no Cflags.
               "--search-prefix" "${pkgs.wayland-protocols}"
-              "-Doptimize=ReleaseFast"
+              "-Doptimize=ReleaseFast" "-Dall"
             ];
             meta = {
               description = "Native Linux client for Rex";

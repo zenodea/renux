@@ -16,8 +16,8 @@ from . import actions, runtime
 _ENTER = b'\033[?1049h\033[?25l\033[?1000h\033[?1006h\033[?2004h'
 _LEAVE = (b'\033\\\033_Ga=d,d=I,i=1,q=2;\033\\\033_Ga=d,d=I,i=2,q=2;\033\\'
           b'\033[?2026l\033[?2004l\033[?1006l\033[?1000l\033[?25h\033[?1049l')
-_HINT = 'Ctrl+L URL   Alt+Left/Right history   Ctrl+R reload'
-_COMMANDS = {'\x12': 'reload', '\x1b[1;3D': 'back', '\x1b[1;3C': 'forward'}
+_HINT = 'Ctrl+L URL   Alt+Left/Right history   Ctrl+R reload   F12 DevTools'
+_COMMANDS = {'\x1b[24~': 'inspector', '\x12': 'reload', '\x1b[1;3D': 'back', '\x1b[1;3C': 'forward'}
 _CSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 _MOUSE = re.compile(r'\x1b\[<(0|64|65);([0-9]{1,5});([0-9]{1,5})M')
 

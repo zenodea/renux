@@ -8,6 +8,9 @@ const gpa = std.heap.c_allocator;
 
 /// The narrowest the sidebar goes: room for a row's icon, a few letters and its menu.
 pub const sidebar_min: f64 = 130;
+/// The widths in Chat that a double click on an edge brings back.
+pub const chat_sidebar_usual: f64 = 248;
+pub const chat_thread_usual: f64 = 418;
 pub const ColorScheme = enum { auto, light, dark };
 
 /// What the card beside a window's row shows when the pointer rests on it: a line for each
@@ -130,6 +133,9 @@ pub const Settings = struct {
     popup_glass: bool = false,
     /// The sidebar's width in pixels, set by dragging its edge.
     sidebar_width: f64 = 292,
+    /// Of the places and of a thread in the Chat of a rip pane.
+    chat_sidebar_width: f64 = chat_sidebar_usual,
+    chat_thread_width: f64 = chat_thread_usual,
     /// How far a trackpad's movement scrolls a terminal, as a multiple of the fingers' own.
     scroll_speed: f64 = 2,
     /// After a prefix such as ctrl+a, list the keys that can follow.
@@ -164,6 +170,7 @@ pub const Settings = struct {
     picker_terminal: bool = true,
     picker_yazi: bool = true,
     picker_nvim: bool = true,
+    picker_rip: bool = true,
     picker_web: bool = true,
     picker_files: bool = true,
     picker_viewer: bool = true,
@@ -373,6 +380,8 @@ const ranges = [_]struct { []const u8, f64, f64 }{
     .{ "window_opacity", 0.2, 1 },
     .{ "terminal_opacity", 0.2, 1 },
     .{ "sidebar_width", sidebar_min, 480 },
+    .{ "chat_sidebar_width", 180, 1200 },
+    .{ "chat_thread_width", 300, 2400 },
     .{ "scroll_speed", 0.5, 5 },
     .{ "sidebar_text_scale", 0.8, 1.4 },
     .{ "fade_inactive", 0, 0.6 },
@@ -1436,7 +1445,7 @@ test "block picker keeps the split preference and saves window and block choices
     load();
     try std.testing.expect(current.split_picker and !current.window_picker);
     try std.testing.expect(current.picker_terminal and current.picker_yazi and current.picker_nvim and current.picker_web);
-    try std.testing.expect(current.picker_files and current.picker_viewer and current.picker_lazygit and current.picker_system);
+    try std.testing.expect(current.picker_files and current.picker_viewer and current.picker_lazygit and current.picker_system and current.picker_rip);
     current.split_picker = false;
     current.window_picker = true;
     current.picker_terminal = false;

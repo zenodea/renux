@@ -106,7 +106,7 @@ _TOKEN = re.compile(_LITERAL + '|' + _AUTOLINK + r'|&(?:lt|gt|amp|quot|apos|nbsp
                     r'|(?i:</?(?:kbd|sub|sup|mark)>|<br\s*/?>|'
                     r'</?(?:a|div|span|center|section|article|picture|source|header|footer|p)(?:\s[^>]*)?/?>)')
 
-# Keep selectable inline math in sync with renderer.zig's inlineMath.
+# Keep in sync with estimate in math.zig: comments on the page quote inline math like this.
 _SYMBOLS = {'pi': 'π', 'alpha': 'α', 'beta': 'β', 'gamma': 'γ', 'delta': 'δ', 'theta': 'θ', 'lambda': 'λ',
             'mu': 'μ', 'sigma': 'σ', 'omega': 'ω', 'infty': '∞', 'times': '×', 'cdot': '·', 'pm': '±',
             'neq': '≠', 'leq': '≤', 'geq': '≥', 'approx': '≈', 'sum': '∑', 'int': '∫'}

@@ -1,5 +1,6 @@
 //! First-use setup, never a prerequisite for launching Renux or connecting to a remote host.
 const std = @import("std");
+const options = @import("build_options");
 const adw = @import("adw");
 const gtk = @import("gtk");
 const gobject = @import("gobject");
@@ -16,6 +17,7 @@ pub fn haveChromium() bool {
 
 const Missing = enum {
     python,
+    rip,
     nvim,
     yazi,
     lazygit,
@@ -23,6 +25,7 @@ const Missing = enum {
     fn hint(m: Missing) [:0]const u8 {
         return switch (m) {
             .python => "Install Python",
+            .rip => "Install rip",
             .nvim => "Install Neovim",
             .yazi => "Install Yazi",
             .lazygit => "Install Lazygit",
@@ -32,6 +35,7 @@ const Missing = enum {
     fn instructions(m: Missing) [:0]const u8 {
         return switch (m) {
             .python => "Install Python 3.11 or newer so Renux can start the local browser helper. Then check again.",
+            .rip => "Install rip with live view support and make sure rip is on your PATH. Older versions open in the terminal.",
             .nvim => "Install Neovim with your package manager and make sure nvim is on your PATH.",
             .yazi => "Install Yazi with your package manager and make sure yazi is on your PATH.",
             .lazygit => "Install Lazygit and Git with your package manager, then check again.",
@@ -44,6 +48,7 @@ fn missing(s: *Server, kind: Kind) ?Missing {
     // A configured Rex plugin may find a program via its own PATH.
     if (s.hasCreator(kind)) return null;
     return switch (kind) {
+        .rip => if (!have("rip")) .rip else null,
         .nvim => if (!have("nvim")) .nvim else null,
         .yazi => if (!have("yazi")) .yazi else null,
         .lazygit => if (!have("lazygit") or !have("git")) .lazygit else null,
@@ -54,7 +59,8 @@ fn missing(s: *Server, kind: Kind) ?Missing {
 pub fn hint(s: *Server, kind: Kind) ?[:0]const u8 {
     if (!s.localBlocks()) return null;
     if (missing(s, kind)) |m| return m.hint();
-    if (kind.info().plugin_only and !s.hasCreator(kind)) return "Set up";
+    if (kind == .markdown and !options.markdown) return null;
+    if ((kind.info().plugin_only or (kind == .rip and options.rip)) and !s.hasCreator(kind)) return "Set up";
     return null;
 }
 
@@ -91,7 +97,7 @@ pub fn prepare(root: *gtk.Widget, s: *Server, kind: Kind, ready: Ready) bool {
 
 /// Only offer during the first welcome. A dismissal doesn't hide the picker entries.
 pub fn welcome(root: *gtk.Widget, s: *Server) void {
-    if (!s.supportsBrowser() or s.state != .online or s.hasCreator(.web) or s.hasCreator(.markdown)) return;
+    if (options.blocks.len == 0 or !s.localBlocks() or s.state != .online or s.hasCreator(.web) or s.hasCreator(.markdown)) return;
     const setup = Setup.start(root, s, null) orelse return;
     setup.check();
 }
@@ -142,7 +148,7 @@ const Setup = struct {
         if (job.root() == null) return job.free();
         if (job.choice) |c| {
             if (missing(job.server, c.kind)) |m| return job.ask(m.hint(), m.instructions(), "Check Again", "check");
-            if (!c.kind.info().plugin_only or job.server.hasCreator(c.kind)) return job.open();
+            if (hint(job.server, c.kind) == null) return job.open();
         }
         job.run();
     }
@@ -154,7 +160,7 @@ const Setup = struct {
         dialog.as(gtk.Widget).addCssClass("native-block-setup");
         const consent = std.mem.eql(u8, id, "enable");
         dialog.addResponse("cancel", if (consent) "Not Now" else if (action.len == 0) "Close" else "Cancel");
-        if (job.choice) |c| if (!c.kind.info().plugin_only and action.len > 0) dialog.addResponse("terminal", "Open Anyway");
+        if (job.choice) |c| if (!c.kind.info().plugin_only) dialog.addResponse("terminal", "Open Anyway");
         if (action.len > 0) {
             dialog.addResponse(id.ptr, action.ptr);
             dialog.setResponseAppearance(id.ptr, .suggested);
@@ -199,7 +205,7 @@ const Setup = struct {
         switch (proc.getExitStatus()) {
             0 => job.open(),
             2 => if (!job.enabling and output != null and output.?[0] != 0)
-                job.ask("Enable native blocks?", "To open " ++ (if (@import("build_options").chromium) "Browser and Markdown" else "Markdown") ++ " here, Renux needs to add its plugin to your local Rex configuration. It will back up any existing file and reload the configuration for all clients.\n\nClients with block access can see unsaved work.", "Enable", "enable")
+                job.ask("Enable native blocks?", "Included blocks: " ++ options.blocks ++ ".\n\nRenux needs to add its plugin to your local Rex configuration. It will back up any existing file and reload the configuration for all clients.\n\nClients with block access can see unsaved work.", "Enable", "enable")
             else
                 job.failed(null),
             else => job.failed(output),

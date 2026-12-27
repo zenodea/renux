@@ -25,7 +25,6 @@ chrome.runtime.onConnect.addListener(client => {
     if (client.name !== 'inspector' || client.sender?.url !== chrome.runtime.getURL('devtools_page.html')) return;
     inspectors.add(client);
     if (inspectors.size === 1) {
-        stream = null;
         access(null);
         send({event: 'inspector', active: true});
     }
@@ -260,7 +259,7 @@ let pages = Promise.resolve();
 function receive(command) {
     // Revoke queued operations immediately, not after awaiting a slow page.
     if (command.op === 'sharing') {
-        stream = inspectors.size ? null : command.stream;
+        stream = command.stream;
         return;
     }
     if (command.op === 'agentAccess') {

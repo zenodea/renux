@@ -14,6 +14,7 @@ const control = @import("../../rex/control.zig");
 const json = @import("../../util/json.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const preview = @import("../../ui/preview.zig");
+const math = @import("math.zig");
 const gpa = std.heap.c_allocator;
 
 const Kind = enum { image, math, mermaid };
@@ -25,6 +26,8 @@ var running: usize = 0;
 var scheduled = false;
 
 pub const max_images = 32;
+/// Room for a formula of one line, before its picture arrives as well.
+pub const formula_height = 44;
 const cache_key = "renux-md-asset";
 
 // The picture already owns the texture. Borrow its metadata only while building
@@ -111,7 +114,16 @@ pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, text: []cons
         job.previous = a.generation;
     }
     fallback.as(gtk.Widget).setVisible(0);
-    status.as(gtk.Widget).setSizeRequest(-1, if (k == .math) 44 else 96);
+    status.as(gtk.Widget).setSizeRequest(-1, if (k == .math) formula_height else 96);
+    if (k == .math and source.len <= math.max_markup) {
+        // Readable until the picture is there.
+        const buf = glib.String.new(null);
+        defer _ = buf.free(1);
+        math.preview(buf, source);
+        status.as(gtk.Widget).removeCssClass("caption");
+        status.setJustify(.center);
+        status.setMarkup(buf.f_str.?);
+    }
     job.destroy_id = gtk.Widget.signals.destroy.connect(root, *Load, &Load.destroy, job, .{});
     schedule();
     return root;
@@ -134,6 +146,8 @@ fn unavailable(box: *gtk.Box) *gtk.Widget {
     status.setVisible(1);
     const label = gobject.ext.cast(gtk.Label, status).?;
     label.setXalign(0);
+    label.setJustify(.left);
+    status.addCssClass("caption");
     label.setText("Preview unavailable");
     status.setSizeRequest(-1, -1);
     root.getLastChild().?.setVisible(1);
@@ -179,8 +193,10 @@ const Load = struct {
     problem: ?[:0]u8 = null,
 
     fn create(tv: *TermView, box: *gtk.Box, kind: Kind, source: []const u8) !*Load {
-        const doc = tv.document orelse return error.NoDocument;
-        if (doc.dead or doc.retired or doc.len == 0) return error.NoDocument;
+        const revision = if (tv.document) |doc| blk: {
+            if (doc.dead or doc.retired or doc.len == 0) return error.NoDocument;
+            break :blk doc.revision[0..doc.len];
+        } else if (tv.rip != null and !tv.rip.?.retired and kind != .image) "" else return error.NoDocument;
         try waiting.ensureUnusedCapacity(gpa, 1);
         const j = try gpa.create(Load);
         errdefer gpa.destroy(j);
@@ -191,7 +207,7 @@ const Load = struct {
             .box = box,
             .kind = kind,
             .source = copy,
-            .revision = try gpa.dupe(u8, doc.revision[0..doc.len]),
+            .revision = try gpa.dupe(u8, revision),
             .dark = adw.StyleManager.getDefault().getDark() != 0,
             .cancel = gio.Cancellable.new(),
         };
@@ -235,6 +251,8 @@ const Load = struct {
         const owner = j.owner.get() orelse return null;
         if (j.tv.document) |doc| {
             if (!doc.dead and !doc.retired and doc.dark == j.dark and std.mem.eql(u8, j.revision, doc.revision[0..doc.len]) and j.tv.server.isLive()) return owner;
+        } else if (j.tv.rip) |agent| {
+            if (!agent.retired and j.kind != .image and j.tv.server.isLive()) return owner;
         }
         owner.unref();
         return null;
@@ -469,26 +487,28 @@ pub fn limitWidth(widget_: *gtk.Widget, width: u16) void {
 fn display(box: *gtk.Box, kind: Kind, texture: *gdk.Texture, source: []const u8, generation: [64]u8) void {
     const root = box.as(gtk.Widget);
     const label = gobject.ext.cast(gtk.Label, root.getLastChild().?).?;
-    const picture = gtk.Picture.newForPaintable(texture.as(gdk.Paintable));
-    picture.setAlternativeText(label.getText());
-    picture.setContentFit(.contain);
-    picture.setCanShrink(1);
-    const button = gtk.Button.new();
-    button.setChild(picture.as(gtk.Widget));
-    button.as(gtk.Widget).addCssClass("flat");
-    button.as(gtk.Widget).setCursorFromName("zoom-in");
-    button.as(gtk.Widget).setTooltipText("Enlarge");
-    button.as(gtk.Widget).setSizeRequest(44, 44);
-    _ = gtk.Button.signals.clicked.connect(button, *gtk.Picture, &enlarge, picture, .{});
-    if (kind == .math) button.as(gtk.Widget).addCssClass("md-math");
-    button.as(gtk.Widget).setHalign(.center);
-    button.as(gtk.Widget).setLayoutManager(gtk.CustomLayout.new(&mode, &measure, &allocate).as(gtk.LayoutManager));
+    const shown = picture(texture, label.getText());
+    if (kind == .math) shown.addCssClass("md-math");
     root.getFirstChild().?.setVisible(0);
     label.as(gtk.Widget).setVisible(0);
-    box.prepend(button.as(gtk.Widget));
+    box.prepend(shown);
     const a = gpa.create(Asset) catch return;
     a.* = .{ .texture = texture, .kind = kind, .generation = generation, .source = gpa.dupe(u8, source) catch return gpa.destroy(a) };
-    button.as(gobject.Object).setDataFull(cache_key, a, &Asset.free);
+    shown.as(gobject.Object).setDataFull(cache_key, a, &Asset.free);
+}
+
+/// A picture that keeps its shape in a scrolled column.
+pub fn picture(texture: *gdk.Texture, alt: [*:0]const u8) *gtk.Widget {
+    const pic = gtk.Picture.newForPaintable(texture.as(gdk.Paintable));
+    pic.setAlternativeText(alt);
+    pic.setContentFit(.contain);
+    pic.setCanShrink(1);
+    const box = gtk.Box.new(.horizontal, 0);
+    box.append(pic.as(gtk.Widget));
+    const w = box.as(gtk.Widget);
+    w.setHalign(.center);
+    w.setLayoutManager(gtk.CustomLayout.new(&mode, &measure, &allocate).as(gtk.LayoutManager));
+    return w;
 }
 
 // A vertical viewport gives a shrinkable GtkPicture its minimum height (zero).
@@ -497,23 +517,23 @@ fn mode(_: *gtk.Widget) callconv(.c) gtk.SizeRequestMode {
     return .height_for_width;
 }
 
-fn naturalWidth(button: *gtk.Widget, w: c_int, h: c_int) c_int {
+fn naturalWidth(box: *gtk.Widget, w: c_int, h: c_int) c_int {
     // The host sets a 20 px em. Equations were rasterized at double density.
-    const limit: c_int = @intCast(@intFromPtr((button.getParent() orelse return w).as(gobject.Object).getData(width_key)));
-    const natural = if (button.hasCssClass("md-math") != 0) @divTrunc(w * @import("zoom.zig").percent(button), 200) else w;
+    const limit: c_int = @intCast(@intFromPtr((box.getParent() orelse return w).as(gobject.Object).getData(width_key)));
+    const natural = if (box.hasCssClass("md-math") != 0) @divTrunc(w * @import("../shared/zoom.zig").percent(box), 200) else w;
     return @max(1, @min(@divTrunc(460 * w, h), natural, if (limit > 0) limit else w));
 }
 
-fn measure(button: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int, nat: *c_int, mb: *c_int, nb: *c_int) callconv(.c) void {
+fn measure(box: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int, nat: *c_int, mb: *c_int, nb: *c_int) callconv(.c) void {
     min.* = 0;
     nat.* = 0;
     mb.* = -1;
     nb.* = -1;
-    const pic = gobject.ext.cast(gtk.Picture, button.getFirstChild() orelse return) orelse return;
+    const pic = gobject.ext.cast(gtk.Picture, box.getFirstChild() orelse return) orelse return;
     const image = pic.getPaintable() orelse return;
     const w = image.getIntrinsicWidth();
     const h = image.getIntrinsicHeight();
-    const width = naturalWidth(button, w, h);
+    const width = naturalWidth(box, w, h);
     if (axis == .horizontal) {
         nat.* = width;
     } else {
@@ -523,42 +543,11 @@ fn measure(button: *gtk.Widget, axis: gtk.Orientation, size: c_int, min: *c_int,
     }
 }
 
-fn allocate(button: *gtk.Widget, width: c_int, height: c_int, baseline: c_int) callconv(.c) void {
-    const child = button.getFirstChild() orelse return;
+fn allocate(box: *gtk.Widget, width: c_int, height: c_int, baseline: c_int) callconv(.c) void {
+    const child = box.getFirstChild() orelse return;
     const image = gobject.ext.cast(gtk.Picture, child).?.getPaintable() orelse return;
-    // The button's minimum hit target must not stretch a small equation.
-    const w = @min(width, naturalWidth(button, image.getIntrinsicWidth(), image.getIntrinsicHeight()));
+    const w = @min(width, naturalWidth(box, image.getIntrinsicWidth(), image.getIntrinsicHeight()));
     child.sizeAllocate(&.{ .f_x = @divTrunc(width - w, 2), .f_y = 0, .f_width = w, .f_height = height }, baseline);
-}
-
-fn enlarge(button: *gtk.Button, original: *gtk.Picture) callconv(.c) void {
-    const dialog = adw.Dialog.new();
-    dialog.setTitle("Image preview");
-    dialog.setContentWidth(1100);
-    dialog.setContentHeight(780);
-    const box = gtk.Box.new(.vertical, 0);
-    const header = adw.HeaderBar.new();
-    const zoom = gtk.ToggleButton.newWithLabel("Actual size");
-    zoom.as(gtk.Widget).setSizeRequest(-1, 44);
-    header.packStart(zoom.as(gtk.Widget));
-    box.append(header.as(gtk.Widget));
-    const picture = gtk.Picture.newForPaintable(original.getPaintable());
-    picture.setAlternativeText(original.getAlternativeText());
-    picture.setContentFit(.contain);
-    const scroll = gtk.ScrolledWindow.new();
-    scroll.as(gtk.Widget).setVexpand(1);
-    scroll.setChild(picture.as(gtk.Widget));
-    box.append(scroll.as(gtk.Widget));
-    _ = gtk.ToggleButton.signals.toggled.connect(zoom, *gtk.Picture, &toggle, picture, .{});
-    dialog.setChild(box.as(gtk.Widget));
-    dialog.setFocus(zoom.as(gtk.Widget));
-    dialog.present(button.as(gtk.Widget));
-}
-
-fn toggle(button: *gtk.ToggleButton, picture: *gtk.Picture) callconv(.c) void {
-    const actual = button.getActive() != 0;
-    picture.setCanShrink(@intFromBool(!actual));
-    picture.setContentFit(if (actual) .scale_down else .contain);
 }
 
 test "Markdown GTK integration: README icon uses bounded width without wrapper labels" {
@@ -592,13 +581,13 @@ test "Markdown GTK integration: README icon uses bounded width without wrapper l
     defer texture.as(gobject.Object).unref();
     display(gobject.ext.cast(gtk.Box, root).?, .image, texture, "data/icons/dev.renux.png", @splat('0'));
     const button = root.getFirstChild().?;
-    const picture = gobject.ext.cast(gtk.Picture, button.getFirstChild().?).?;
-    try std.testing.expectEqualStrings("Renux icon", std.mem.span(picture.getAlternativeText().?));
+    const drawn = gobject.ext.cast(gtk.Picture, button.getFirstChild().?).?;
+    try std.testing.expectEqualStrings("Renux icon", std.mem.span(drawn.getAlternativeText().?));
     for ([_]c_int{ 96, 390, 790 }) |width| {
         var height: c_int = undefined;
         page.measure(.vertical, width, &height, null, null, null);
         page.allocate(width, height, -1, null);
-        const pic = picture.as(gtk.Widget);
+        const pic = drawn.as(gtk.Widget);
         try std.testing.expect(pic.getWidth() > 0 and pic.getWidth() <= width);
         if (width > 128) try std.testing.expectEqual(128, pic.getWidth());
         try std.testing.expectEqual(@divTrunc(pic.getWidth(), 2), pic.getHeight());
@@ -621,6 +610,7 @@ test "Markdown live revisions reuse the equation texture and zoom it with the do
     var cache: Cache = .{};
     var tv: TermView = undefined;
     tv.document = null; // No host: a cache miss can only show the fallback.
+    tv.rip = null;
     const old = widget(&tv, &cache, "math", "x", "");
     const section = gtk.Expander.new("Closed");
     section.setChild(old);
@@ -635,7 +625,7 @@ test "Markdown live revisions reuse the equation texture and zoom it with the do
     const button = replacement.getFirstChild().?;
     const pic = gobject.ext.cast(gtk.Picture, button.getFirstChild().?) orelse return error.MissingImage;
     try std.testing.expect(pic.getPaintable().? == texture.as(gdk.Paintable));
-    const zoom = @import("zoom.zig");
+    const zoom = @import("../shared/zoom.zig");
     const ctrl = @import("../../terminal/keys.zig").ctrl;
     for ([_]c_int{ 12, 24, 12 }) |expected| {
         if (expected == 24) {

@@ -5,6 +5,7 @@ const gobject = @import("gobject");
 const cairo = @import("cairo");
 const rsvg = @import("rsvg");
 const table = @import("program_icons.zig");
+pub const Icon = table.Icon;
 const draw = @import("../util/draw.zig");
 const settings = @import("../settings/settings.zig");
 
@@ -58,7 +59,7 @@ const slugs = std.StaticStringMap([]const u8).initComptime(.{
 const agents = std.StaticStringMap(void).initComptime(.{
     .{"claude"}, .{"claude-code"},  .{"codex"}, .{"codex-cli"}, .{"opencode"}, .{"pi"},
     .{"gemini"}, .{"cursor-agent"}, .{"amp"},   .{"aider"},     .{"copilot"},  .{"goose"},
-    .{"crush"},  .{"droid"},        .{"qwen"},  .{"cline"},     .{"kiro"},
+    .{"crush"},  .{"droid"},        .{"qwen"},  .{"cline"},     .{"kiro"},     .{"rip"},
 });
 
 /// Whether what a block runs (given as `name/script`) is a coding agent.
@@ -499,6 +500,8 @@ test "program names map to icons" {
     try std.testing.expect(isAgent("codex"));
     try std.testing.expect(!isAgent("-zsh"));
     try std.testing.expect(!isAgent("nvim"));
+    try std.testing.expect(isAgent("rip"));
+    try std.testing.expectEqualStrings("rip", iconFor(null, "rip").?.slug);
     try std.testing.expect(!isAgent(null));
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("~/renux", shortFolder(&buf, "file://mac.local/Users/someone/renux"));

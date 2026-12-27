@@ -29,6 +29,21 @@ READY = 'Native blocks are available.'
 MAX_CONFIG = 1024 * 1024
 
 
+FLAVORS = {
+    'Browser': 'dev.renux.web.browser', 'Markdown': 'dev.renux.markdown.document',
+    'Nvim': 'dev.renux.nvim.editor', 'Yazi': 'dev.renux.yazi.browser',
+    'Rip': 'dev.renux.rip.agent',
+    'Lazygit': 'dev.renux.lazygit.repository', 'System': 'dev.renux.system.monitor',
+}
+
+
+def selected():
+    try:
+        return set(Path(__file__).with_name('blocks.txt').read_text().split())
+    except FileNotFoundError:
+        return set(FLAVORS)  # Running directly from a checkout.
+
+
 class Rex:
     def __init__(self, url):
         self.deadline = time.monotonic() + 10
@@ -85,11 +100,15 @@ class Rex:
 
     def advertised(self):
         creators = self.call('block', 'types')['creators']
-        # These two terminal flavors have no optional program dependencies.
+        # Browser and Markdown always advertise. Others depend on host programs.
         flavors = {f['flavor'] for c in creators if c.get('plugin')
                    and (c.get('availability') or {}).get('state', 'available') == 'available'
                    for f in c['flavors'] if 'terminal' in (f.get('ui') or [])}
-        return {'dev.renux.web.browser', 'dev.renux.markdown.document'} <= flavors
+        blocks = selected()
+        required = blocks & {'Browser', 'Markdown'}
+        if required:
+            return all(FLAVORS[name] in flavors for name in required)
+        return any(FLAVORS[name] in flavors for name in blocks)
 
     def reload(self):
         if self.call('config', 'reload')['diagnostics']:

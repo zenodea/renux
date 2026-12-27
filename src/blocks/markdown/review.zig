@@ -757,7 +757,9 @@ pub const Review = struct {
         r.doc.root.getClipboard().setText(z.ptr);
     }
     fn comment(_: *gtk.Button, r: *Review) callconv(.c) void {
-        const s = passages.selected(r.root()) orelse return;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const s = passages.quoted(arena.allocator(), r.root(), passages.selected(r.root()) orelse return) catch return;
         if (s.quote.len > 2048 or s.context.len > 1024) return r.doc.term.server.notifyMessage("Select a shorter quote");
         r.compose(.{ .note = Draft.init(s.quote, s.context, "", passages.placeOf(r.root(), s)) catch return });
     }

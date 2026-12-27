@@ -30,6 +30,13 @@ const Choices = struct {
             choices.kinds[choices.len] = kind;
             choices.len += 1;
         }
+        // Without Browser (e.g. on remote hosts), promote the next tile
+        // instead of putting Yazi back alongside rip in the main grid.
+        if (choices.len > 4 and show.contains(.rip)) {
+            if (std.mem.indexOfScalar(Kind, choices.kinds[0..4], .yazi)) |i| {
+                std.mem.rotate(Kind, choices.kinds[i..5], 1);
+            }
+        }
         return choices;
     }
 
@@ -154,15 +161,19 @@ test "picker navigation stays in its column and stops at the edges" {
     try expect(@as(?usize, 4), step(6, 7, 'k'));
 }
 
-test "Browser is a main choice, Lazygit is in More blocks, and Markdown is preview-only" {
+test "rip is the second main tile, Yazi leads More blocks, and Markdown is preview-only" {
     const choices = Choices.filtered(.full);
-    try std.testing.expectEqualSlices(Kind, &.{ .terminal, .yazi, .nvim, .web }, choices.kinds[0..4]);
-    try std.testing.expectEqualSlices(Kind, &.{ .files, .viewer, .lazygit, .system }, choices.kinds[4..choices.len]);
+    try std.testing.expectEqualSlices(Kind, &.{ .terminal, .rip, .nvim, .web }, choices.kinds[0..4]);
+    try std.testing.expectEqualSlices(Kind, &.{ .yazi, .files, .viewer, .lazygit, .system }, choices.kinds[4..choices.len]);
+    var remote: std.EnumSet(Kind) = .full;
+    remote.remove(.web);
+    const fewer = Choices.filtered(remote);
+    try std.testing.expectEqualSlices(Kind, &.{ .terminal, .rip, .nvim, .files, .yazi }, fewer.kinds[0..5]);
 }
 
 test "filtered picker keeps the table's order and navigates an unpaired last tile" {
     const choices = Choices.filtered(.initMany(&.{ .web, .yazi, .files, .markdown }));
-    try std.testing.expectEqualSlices(Kind, &.{ .yazi, .web, .files }, choices.kinds[0..choices.len]);
+    try std.testing.expectEqualSlices(Kind, &.{ .web, .yazi, .files }, choices.kinds[0..choices.len]);
     const expect = std.testing.expectEqual;
     try expect(@as(?usize, 2), step(0, choices.len, 'j'));
     try expect(@as(?usize, 2), step(1, choices.len, gdk.KEY_Down));
@@ -286,7 +297,7 @@ fn mapped(root: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     if (adw.getEnableAnimations(root) != 0) root.addCssClass("arriving");
 }
 
-fn iconFor(kind: Kind, size: c_int) *gtk.Widget {
+pub fn iconFor(kind: Kind, size: c_int) *gtk.Widget {
     const icon = kind.info().icon;
     switch (icon) {
         .terminal => return icons.image(.terminal, size),

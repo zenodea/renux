@@ -36,6 +36,8 @@ fn measure(w: *gtk.Widget, orientation: gtk.Orientation, for_size: c_int, min: *
 
 fn allocate(w: *gtk.Widget, width: c_int, height: c_int, _: c_int) callconv(.c) void {
     const child = w.getFirstChild() orelse return;
+    // A narrow single-window view gives its hidden sidebar no allocation.
+    if (width == 0 or height == 0) return;
     // How far the split view has the sidebar's place hanging out of itself, on either side:
     // all of it when the sidebar is hidden, none when it is shown.
     var shift: f32 = 0;

@@ -13,8 +13,8 @@ const markdown = @import("sections.zig");
 const Review = @import("review.zig").Review;
 const Search = @import("search.zig").Search;
 const passages = @import("passages.zig");
-const scrolling = @import("scroll.zig");
-const zooming = @import("zoom.zig");
+const scrolling = @import("../shared/scroll.zig");
+const zooming = @import("../shared/zoom.zig");
 const caret = @import("caret.zig");
 const flash = @import("flash.zig");
 const assets = @import("media.zig");
@@ -226,6 +226,12 @@ pub const Document = struct {
         return if (path[0] == '/') "." else std.fs.path.dirname(d.review.path) orelse ".";
     }
 
+    fn web(ctx: ?*anyopaque, href: []const u8) bool {
+        const d: *Document = @ptrCast(@alignCast(ctx.?));
+        const browser = @import("../web/link.zig");
+        return browser.held(d.term.widget()) and browser.beside(d.term, href);
+    }
+
     fn link(ctx: ?*anyopaque, href: []const u8) void {
         const d: *Document = @ptrCast(@alignCast(ctx.?));
         const z = gpa.dupeSentinel(u8, href, 0) catch return;
@@ -340,7 +346,7 @@ pub const Document = struct {
         // The host names a goto's source line: its title for the heading can differ from ours.
         const to_heading = source.line == 0 and !same_revision;
         if (to_heading) source.line = std.math.cast(u32, json.int(result.ok, "heading_line") orelse 0) orelse 0;
-        const content = markdown.render(text, .{ .ctx = d, .link = link, .media = media, .media_left = &images, .syntax_left = &highlights, .jump = if (source.line > 0) &source else null }, if (same_file) d.clamp.getChild() else null);
+        const content = markdown.render(text, .{ .ctx = d, .link = link, .web = web, .media = media, .media_left = &images, .syntax_left = &highlights, .jump = if (source.line > 0) &source else null }, if (same_file) d.clamp.getChild() else null);
         d.media_cache = .{};
         content.setMarginStart(24);
         content.setMarginEnd(24);

@@ -388,7 +388,7 @@ pub const Font = struct {
         return .regular;
     }
 
-    fn of(f: Font, face: Face) *pango.FontDescription {
+    pub fn of(f: Font, face: Face) *pango.FontDescription {
         return switch (face) {
             .regular => f.regular,
             .bold => f.bold,
@@ -447,7 +447,14 @@ const Canvas = extern struct {
         // The window's cursor layer follows the cursor this drew, if this pane has it.
         defer if (on_drawn) |f| f(v);
         v.forgetPendingDraw();
-        // Neovim's transparent cells must reveal the pane, not its fallback TUI.
+        // Translucent native views must reveal the pane, not the fallback TUI.
+        // Keep the terminal mapped for keyboard input and instant switching.
+        if (v.rip) |r| if (r.covers()) {
+            v.shader_look.cursor_visible = false;
+            r.drawBlank(sn, self.as(gtk.Widget));
+            r.checkCursor();
+            return;
+        };
         if (v.editor) |e| if (e.visible()) {
             v.shader_look.cursor_visible = false;
             // Focus, blink and cursor preference changes invalidate the canvas.
@@ -523,6 +530,7 @@ pub const ShaderSource = extern struct {
         // The cursor is in the terminal's points; the header puts it lower in this picture.
         var at: graphene.Point = undefined;
         if (v.widget().computePoint(w, &.{ .f_x = 0, .f_y = 0 }, &at) != 0) v.shader_origin = .{ at.f_x, at.f_y };
+        v.lookAtRip();
         v.shader_drawn = shader.updateInput(&v.shader_pane, w, node);
         if (!v.shader_drawn) sn.appendNode(node);
     }
@@ -904,7 +912,13 @@ fn blinkTick(_: ?*anyopaque) callconv(.c) c_int {
     }
     blink_drawn = false;
     blink_on = !blink_on;
-    blink_view.?.widget().queueDraw();
+    const v = blink_view.?;
+    // A pane with its own view of the program draws its own cursor.
+    if (v.rip) |r| if (r.covers()) {
+        r.drawCursor();
+        return 1;
+    };
+    v.widget().queueDraw();
     return 1;
 }
 
@@ -1064,6 +1078,7 @@ pub const TermView = struct {
     /// that treats them alike asks `BlockView`.
     document: ?*@import("../blocks/markdown/block.zig").Document = null,
     editor: ?*@import("../blocks/nvim/block.zig").Editor = null,
+    rip: ?*@import("../blocks/rip/block.zig").Agent = null,
     browser: ?*@import("../blocks/web/block.zig").Browser = null,
     title_buf: [256]u8 = undefined,
     title_len: usize = 0,
@@ -1195,6 +1210,19 @@ pub const TermView = struct {
         return v;
     }
 
+    /// The pane is hidden with its tab. It stops following its terminal until it comes back.
+    pub fn putAway(v: *TermView) void {
+        peek.closeFor(v.widget());
+        if (v.stream()) |st| st.removeListener(v);
+    }
+
+    pub fn bringBack(v: *TermView) void {
+        const st = v.server.terminal(v.session_id, v.block_id) orelse return;
+        st.addListener(.{ .ctx = v, .changed = changed });
+        v.updateTitle();
+        v.resendSize();
+    }
+
     /// Stops this view telling the server about its size, for a card on its way out.
     pub fn freeze(v: *TermView) void {
         v.frozen = true;
@@ -1231,6 +1259,21 @@ pub const TermView = struct {
 
     pub fn widget(v: *TermView) *gtk.Widget {
         return v.canvas.as(gtk.Widget);
+    }
+
+    /// A shader over the pane is told of rip's cursor in the terminal's points, as of its own.
+    fn lookAtRip(v: *TermView) void {
+        const r = v.rip orelse return;
+        if (!r.covers()) return;
+        v.shader_look.cursor_visible = false;
+        if (!r.visible()) return;
+        var look = v.shader_look;
+        const area = r.cursor(&look) orelse return;
+        var at: graphene.Point = undefined;
+        if (area.computePoint(v.widget(), &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) return;
+        look.cursor[0] = at.f_x;
+        look.cursor[1] = at.f_y;
+        v.shader_look = look;
     }
 
     pub fn suspendCursor(v: *TermView, suspended: bool) void {
@@ -1280,6 +1323,14 @@ pub const TermView = struct {
             if (v.term()) |t| t.readModes();
             return;
         };
+        if (v.rip) |r| {
+            r.hear();
+            r.wake();
+            if (r.visible()) {
+                if (v.term()) |t| t.readModes();
+                return;
+            }
+        }
         // Keep keyboard/paste modes current without drawing the hidden TUI.
         // Its output is also an early signal that a GUI redraw is ready.
         if (v.editor) |e| if (e.visible()) {
@@ -1620,6 +1671,7 @@ pub const TermView = struct {
     fn sendPressAfter(v: *TermView, key: keys.Key, keycode: c_uint, prefix: []const []const u8) void {
         if (v.browser) |b| if (b.visible()) return;
         if (v.editor) |e| e.typing();
+        if (v.rip) |r| r.wake();
         const now = glib.getMonotonicTime();
         if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
         last_press = now;
@@ -1770,12 +1822,13 @@ pub const TermView = struct {
             }
         }
         if (v.document) |doc| if (doc.key(keyval, mods)) return 1;
+        if (v.rip) |r| if (r.key(keyval, mods)) return 1;
         // Agents use Ctrl+V for attachments; shells still need it for literal-next. A file or
         // a picture is Renux's to hand over. Text the agent fetches itself, from the clipboard
         // of the computer it runs on: on another computer that is not where the person copied,
         // so there Renux pastes its own clipboard and the agent never looks at the other one.
         if (mods == keys.ctrl and (keyval == 'v' or keyval == 'V')) if (v.server.blockInfo(v.block_id)) |info| {
-            if (programs.isAgent(info.program) or programs.isAgent(info.status_app)) {
+            if (v.rip != null or programs.isAgent(info.program) or programs.isAgent(info.status_app)) {
                 const clipboard = v.widget().getClipboard();
                 if (v.onRemoteHost() or clipboardKind(clipboard.getFormats()) != .text) {
                     v.pasteFrom(clipboard);
@@ -2004,6 +2057,7 @@ pub const TermView = struct {
         const text = std.mem.span(str);
         if (v.preedit) |old| gpa.free(old);
         v.preedit = if (text.len == 0) null else gpa.dupeSentinel(u8, text, 0) catch null;
+        if (v.rip) |r| if (r.visible()) r.composer.preedit();
         v.widget().queueDraw();
     }
 
@@ -2042,6 +2096,7 @@ pub const TermView = struct {
             rest = rest[n..];
         }
         if (rest.len == 0) return;
+        if (v.rip) |r| if (rest.len == 1 and r.key(rest[0], 0)) return;
         if (v.document) |doc| {
             // A jump target can be one non-ASCII character committed by GTK.
             const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
@@ -2081,6 +2136,7 @@ pub const TermView = struct {
             if (!e.openDropped(files)) return 0;
             if (!v.active_pane) if (v.on_focus) |f| f.f(f.ctx, v.block_id);
         } else if (!v.insertFiles(files, false)) return 0;
+        if (v.rip) |r| r.wake();
         _ = v.widget().grabFocus();
         return 1;
     }
@@ -2196,6 +2252,7 @@ pub const TermView = struct {
     fn pasteFrom(v: *TermView, clipboard: *gdk.Clipboard) void {
         if (v.browser) |b| if (b.visible()) return;
         if (v.document) |d| if (d.visible()) return;
+        if (v.rip) |r| r.wake();
         // The view or host could be gone when the clipboard read finishes.
         const ids = gpa.create(PasteTarget) catch return;
         const session_id = gpa.dupe(u8, v.session_id) catch return gpa.destroy(ids);
@@ -3352,9 +3409,11 @@ pub const TermView = struct {
         v.openLink(l, .preview);
     }
 
-    /// Opens a link. Web, mail and file links open at once; one that opens an app, such as
+    /// Opens a link. With Ctrl a web page opens in a Browser beside the pane, if there can be one.
+    /// Web, mail and file links open at once; one that opens an app, such as
     /// vscode:, asks first unless its scheme was trusted with Always Open.
     fn openLink(v: *TermView, url: [:0]const u8, action: LinkAction) void {
+        if (action == .open and @import("../blocks/web/link.zig").beside(v, url)) return;
         if (std.mem.startsWith(u8, url, paths.prefix)) return v.openFileLink(url[paths.prefix.len..], action);
         if (std.mem.startsWith(u8, url, "file://")) {
             // OSC 8 file links belong to this pane's host, not the desktop's filesystem.
@@ -3432,6 +3491,10 @@ pub const TermView = struct {
     /// Copies the selection to the clipboard, or to the primary selection that middle-click pastes.
     pub fn copySelection(v: *TermView, primary: bool) void {
         if (v.editor) |e| if (!primary and e.visible()) return e.copySelection();
+        if (v.rip) |r| if (!primary and r.visible()) {
+            _ = r.copy();
+            return;
+        };
         const t = v.term() orelse return;
         const text = t.selectionText() orelse return;
         defer gpa.free(text);
@@ -3508,7 +3571,7 @@ pub const TermView = struct {
         return 0;
     }
 
-    fn pastePrimary(v: *TermView) void {
+    pub fn pastePrimary(v: *TermView) void {
         v.pasteFrom(v.widget().getPrimaryClipboard());
     }
 
@@ -4897,20 +4960,21 @@ test "channel lookup preserves the contrast calculation" {
     for (linear_channels, 0..) |value, i| try std.testing.expectEqual(linearChannel(@intCast(i)), value);
 }
 
+/// From 1 for the same brightness to 21 for black on white.
+pub fn contrast(a: u32, b: u32) f64 {
+    const la = luminance(a);
+    const lb = luminance(b);
+    return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+}
+
 /// Text colors too close to their background move toward black or white until they read.
 fn readable(fg: u32, bg: u32) u32 {
-    const lb = luminance(bg);
-    const contrast = struct {
-        fn f(a: f64, b: f64) f64 {
-            return (@max(a, b) + 0.05) / (@min(a, b) + 0.05);
-        }
-    }.f;
-    if (contrast(luminance(fg), lb) >= 3) return fg;
-    const target: u32 = if (lb > 0.4) 0x000000 else 0xffffff;
+    if (contrast(fg, bg) >= 3) return fg;
+    const target: u32 = if (luminance(bg) > 0.4) 0x000000 else 0xffffff;
     var t: f64 = 0.2;
     while (t <= 1.0) : (t += 0.2) {
         const c = mix(fg, target, t);
-        if (contrast(luminance(c), lb) >= 3) return c;
+        if (contrast(c, bg) >= 3) return c;
     }
     return target;
 }

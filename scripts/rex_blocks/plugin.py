@@ -23,14 +23,26 @@ import termios
 import time
 import typing
 
-import browser
 import common
-import lazygit
-import system
-import yazi
-from markdown import assets, document, threads
-from nvim import editor
-from web import actions
+from setup_native import selected
+
+blocks = selected()
+browser = document = editor = lazygit = rip = system = yazi = None
+if 'Browser' in blocks:
+    import browser
+    from web import actions
+if 'Markdown' in blocks:
+    from markdown import assets, document, threads
+if 'Nvim' in blocks:
+    from nvim import editor
+if 'Lazygit' in blocks:
+    import lazygit
+if 'Rip' in blocks:
+    import rip
+if 'System' in blocks:
+    import system
+if 'Yazi' in blocks:
+    import yazi
 
 
 class App(typing.NamedTuple):
@@ -48,6 +60,8 @@ class App(typing.NamedTuple):
 APPS = {
     'dev.renux.nvim': App(editor, 'editor', 'Nvim', 'Edit files in Neovim.', ('nvim',),
                           concurrent=('gui',), keep_output=True),
+    'dev.renux.rip': App(rip, 'agent', 'rip', 'Work with the rip coding agent.', ('rip',),
+                        concurrent=('gui', 'asset'), keep_output=True),
     'dev.renux.yazi': App(yazi, 'browser', 'Yazi', 'Browse and select files in Yazi.', ('yazi', 'ya')),
     'dev.renux.lazygit': App(lazygit, 'repository', 'Lazygit', 'Review a Git repository in Lazygit.', ('lazygit', 'git')),
     'dev.renux.markdown': App(document, 'document', 'Markdown', 'Preview a live file or Markdown text.',
@@ -56,6 +70,7 @@ APPS = {
     'dev.renux.web': App(browser, 'browser', 'Browser', 'Open an embedded Chromium window in local Renux.',
                          keep_output=True, private_input=True),
 }
+APPS = {name: app for name, app in APPS.items() if app.module is not None}
 
 
 def log(message):
@@ -186,6 +201,8 @@ class Block:
         self.tmp = tempfile.TemporaryDirectory(prefix='rex-block-', dir='/tmp')
         try:
             self.app = module.Integration(self.tmp.name, self.cwd)
+            if module is rip:
+                self.cwd = self.app.cwd
             if module is document:
                 self.app.configure(options)
                 self.threads = threads.Threads(self.tmp.name, self.app.cwd)
@@ -205,7 +222,7 @@ class Block:
             return
         env = dict(os.environ, REX_BLOCK=self.bid, REX_SESSION=self.sid, PWD=self.cwd,
                    TERM='xterm-256color', COLORTERM='truecolor')
-        for name in ('REX_PLUGIN_PIPES', 'NVIM', 'NVIM_LISTEN_ADDRESS'):
+        for name in ('REX_PLUGIN_PIPES', 'NVIM', 'NVIM_LISTEN_ADDRESS', 'RIP_VIEW_SOCKET'):
             env.pop(name, None)
         env.update(self.app.env)
         inherited = ()
@@ -229,6 +246,8 @@ class Block:
             self.proc = subprocess.Popen([sys.executable, '-I', '-c', launch, *self.app.argv, *map(str, inherited)],
                                          cwd=self.cwd, env=env, stdin=slave, stdout=slave, stderr=slave,
                                          pass_fds=inherited, start_new_session=True)
+            if self.kind.module is rip:
+                self.app.pid = self.proc.pid
             self.initial_url = None
             self.output = asyncio.create_task(self.pump())
         except Exception:
@@ -246,7 +265,7 @@ class Block:
             self.following = None
 
     async def call(self, msg, blocks):
-        if isinstance(self.app, browser.Integration):
+        if self.kind.module is browser:
             # Never start a browser or queue actions across a change of tab or access.
             return await actions.request(self.bid, msg.get('method'), msg.get('args') or {})
         method = msg.get('method')
@@ -255,7 +274,7 @@ class Block:
             if self.proc.poll() is not None:
                 raise RuntimeError('Application exited')
             args = msg.get('args') or {}
-            if not isinstance(self.app, document.Integration):
+            if self.kind.module is not document:
                 return await self.app.call(method, args)
             if method == 'asset' or method in threads.METHODS:
                 # An asset overlaps other calls, so there must be no await between here and reading doc.
@@ -271,7 +290,7 @@ class Block:
                 if not isinstance(args, dict) or set(args) != {'block_id'} or not isinstance(args['block_id'], str):
                     raise ValueError('Expected an Nvim block ID')
                 source = blocks.get(args['block_id'])
-                if not source or source.sid != self.sid or not isinstance(source.app, editor.Integration):
+                if not source or source.sid != self.sid or source.kind.module is not editor:
                     raise ValueError('Choose an Nvim block in this session')
                 source.start({})
                 snapshot = await source.app.preview(self.cwd)

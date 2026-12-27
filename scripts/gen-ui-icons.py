@@ -36,6 +36,15 @@ KINDS = [
     ("eye", "visibility", ""),
     ("effects", "auto_awesome", ""),
     ("overview", "grid_view", ""),
+    # The rip pane. Icon themes such as Breeze lack several of these.
+    ("comment", "add_comment", ""),
+    ("chat", "forum", ""),
+    ("tasks", "checklist", ""),
+    ("write", "edit_note", ""),
+    ("picture", "image", ""),
+    ("globe", "language", ""),
+    ("thought", "lightbulb", ""),
+    ("file", "description", ""),
     # What a host can be shown as, picked in Settings > Remote Hosts.
     ("host_laptop", "laptop", ""),
     ("host_desktop", "desktop_windows", ""),

@@ -5,6 +5,7 @@ const TermView = @import("../terminal/termview.zig").TermView;
 const catalog = @import("catalog.zig");
 
 pub const nvim = @import("nvim/block.zig");
+pub const rip = @import("rip/block.zig");
 pub const markdown = @import("markdown/block.zig");
 pub const web = @import("web/block.zig");
 
@@ -15,6 +16,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     switch (catalog.Kind.ofFlavor(block.flavor) orelse return) {
         .web => web.attach(body, tv),
         .nvim => nvim.attach(body, tv),
+        .rip => rip.attach(body, tv),
         .markdown => markdown.attach(body, tv),
         else => {},
     }
@@ -24,11 +26,13 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
 /// has to answer all of it here. What only one kind can do is asked of that kind by name.
 pub const View = union(enum) {
     nvim: *nvim.Editor,
+    rip: *rip.Agent,
     markdown: *markdown.Document,
     web: *web.Browser,
 
     pub fn of(tv: *const TermView) ?View {
         if (tv.editor) |e| return .{ .nvim = e };
+        if (tv.rip) |r| return .{ .rip = r };
         if (tv.document) |d| return .{ .markdown = d };
         if (tv.browser) |b| return .{ .web = b };
         return null;
@@ -38,6 +42,7 @@ pub const View = union(enum) {
     pub fn visible(view: View) bool {
         return switch (view) {
             .nvim => |e| e.visible(),
+            .rip => |r| r.visible(),
             .markdown => |d| d.visible(),
             .web => |b| b.visible(),
         };
@@ -46,7 +51,7 @@ pub const View = union(enum) {
     /// The widget that takes the keyboard, or null when the terminal does and passes keys on.
     pub fn focusTarget(view: View) ?*gtk.Widget {
         return switch (view) {
-            .nvim, .markdown => null,
+            .nvim, .markdown, .rip => null,
             .web => |b| if (b.visible()) b.focusTarget() else null,
         };
     }
@@ -55,7 +60,7 @@ pub const View = union(enum) {
     pub fn title(view: View) ?[]const u8 {
         return switch (view) {
             .nvim => |e| if (e.title.len != 0) e.title else null,
-            .markdown => null,
+            .markdown, .rip => null,
             .web => |b| if (b.visible()) std.mem.span(b.title()) else null,
         };
     }
@@ -74,6 +79,7 @@ pub const View = union(enum) {
         return switch (view) {
             .nvim => "Use Nvim Visual mode and Ctrl+Shift+C to copy, or switch to the terminal view",
             .markdown => "Press v to select text in the document, then y to copy it",
+            .rip => "Select text in rip and press Ctrl+Shift+C, or switch to the terminal with Ctrl+Shift+F12",
             .web => "Select text in Chromium and use Ctrl+C to copy",
         };
     }
@@ -86,6 +92,7 @@ pub const View = union(enum) {
                 e.term.server.notifyMessage("Use / to search in Nvim, or switch to the terminal view");
             },
             .markdown => |d| d.search.open(false),
+            .rip => |r| if (r.visible()) r.search.open(false) else return false,
             .web => |b| _ = b.key('f', 0, @import("../terminal/keys.zig").ctrl),
         }
         return true;
@@ -96,6 +103,7 @@ pub const View = union(enum) {
         switch (view) {
             .nvim => |e| e.focusChanged(on),
             .markdown => |d| d.syncCaret(),
+            .rip => |r| if (on) r.wake(),
             .web => {},
         }
     }
@@ -135,11 +143,12 @@ test {
     _ = @import("markdown/passages.zig");
     _ = @import("markdown/renderer.zig");
     _ = @import("markdown/review.zig");
-    _ = @import("markdown/scroll.zig");
+    _ = @import("shared/scroll.zig");
     _ = @import("markdown/search.zig");
     _ = @import("markdown/sections.zig");
     _ = @import("markdown/syntax.zig");
-    _ = @import("markdown/zoom.zig");
+    _ = @import("shared/zoom.zig");
+    _ = @import("rip/block.zig");
     _ = @import("web/block.zig");
     _ = @import("web/page.zig");
 }

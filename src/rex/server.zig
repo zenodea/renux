@@ -87,6 +87,8 @@ pub const BlockInfo = struct {
     markdown_line: ?u32 = null,
     // A local page belongs to the Rex block, not a temporary workspace card.
     web_view: ?*@import("gtk").Widget = null,
+    /// The link that a new Browser was opened for, until it goes there.
+    web_link: ?[]u8 = null,
 
     fn releasePage(b: *BlockInfo) void {
         if (b.web_view) |w| w.as(@import("gobject").Object).unref();
@@ -97,7 +99,7 @@ pub const BlockInfo = struct {
         b.releasePage();
         if (b.drafts) |drafts| drafts.release();
         b.drafts = null;
-        inline for (.{ "status_app", "status_kind", "message", "task", "program", "folder", "title" }) |f| {
+        inline for (.{ "status_app", "status_kind", "message", "task", "program", "folder", "title", "web_link" }) |f| {
             if (@field(b, f)) |v| gpa.free(v);
             @field(b, f) = null;
         }
@@ -1921,7 +1923,7 @@ pub const Server = struct {
     /// what that host advertises, and never offer to edit its configuration.
     pub fn canCreate(s: *const Server, kind: SplitBlock) bool {
         if (kind == .web) return s.supportsBrowser();
-        if (!kind.info().plugin_only or s.localBlocks()) return true;
+        if (!kind.info().plugin_only or (s.localBlocks() and @import("build_options").markdown)) return true;
         const known = if (s.creators) |*c| c else return true;
         return known.ready.contains(kind);
     }
@@ -1998,7 +2000,7 @@ pub const Server = struct {
                         .command = .{ "sh", "-c", "for app in overtop \"$HOME/.cargo/bin/overtop\" btop top; do command -v \"$app\" >/dev/null && exec \"$app\"; done; exit 127" },
                     },
                 } }),
-                .yazi, .nvim, .lazygit => try jw.write(.{ .block = .{
+                .yazi, .nvim, .lazygit, .rip => try jw.write(.{ .block = .{
                     .flavor = l.shell.block.flavor,
                     .options = .{
                         .shell = "none",
@@ -2063,7 +2065,7 @@ pub const Server = struct {
         defer s.forgetCreators();
         try std.testing.expect(!s.hasCreator(.web) and !s.hasCreator(.markdown));
         try std.testing.expectEqual(@import("build_options").chromium, s.canCreate(.web));
-        try std.testing.expectEqual(@import("builtin").os.tag == .linux, s.canCreate(.markdown));
+        try std.testing.expectEqual(@import("builtin").os.tag == .linux and @import("build_options").markdown, s.canCreate(.markdown));
         var remote = "http://127.0.0.1:1234".*;
         s.url = &remote;
         try std.testing.expect(!s.localBlocks() and !s.canCreate(.web) and !s.canCreate(.markdown));
@@ -2153,7 +2155,7 @@ pub const Server = struct {
 
     const ShellTarget = union(enum) {
         window: struct { source: ?[]const u8 = null, block: SplitBlock = .terminal, request: ?WindowRequest = null },
-        split: struct { anchor: []const u8, horizontal: bool, before: bool, block: SplitBlock = .terminal, request: ?SplitRequest = null, follow: bool = false, link: ?MarkdownLink = null },
+        split: struct { anchor: []const u8, horizontal: bool, before: bool, block: SplitBlock = .terminal, request: ?SplitRequest = null, follow: bool = false, link: ?MarkdownLink = null, page: ?[]const u8 = null },
         floating: struct { window: []const u8, bounds: [4]f64 },
 
         fn failed(target: ShellTarget) void {
@@ -2241,6 +2243,7 @@ pub const Server = struct {
                     var split = t;
                     split.anchor = try a.dupe(u8, t.anchor);
                     if (split.link) |*link| link.path = try a.dupe(u8, link.path);
+                    if (split.page) |url| split.page = try a.dupe(u8, url);
                     break :blk .{ .split = split };
                 },
                 .floating => |t| .{ .floating = .{ .window = try a.dupe(u8, t.window), .bounds = t.bounds } },
@@ -2422,6 +2425,11 @@ pub const Server = struct {
         s.newShell(sid, .{ .split = .{ .anchor = bid, .horizontal = true, .before = false, .block = .markdown, .link = link } }, null);
     }
 
+    /// Opens a web page in a new Browser to the right of a pane.
+    pub fn openBrowser(s: *Server, sid: []const u8, bid: []const u8, url: []const u8) void {
+        s.newShell(sid, .{ .split = .{ .anchor = bid, .horizontal = true, .before = false, .block = .web, .page = url } }, null);
+    }
+
     pub fn previewNvim(s: *Server, sid: []const u8, bid: []const u8) void {
         s.newShell(sid, .{ .split = .{ .anchor = bid, .horizontal = true, .before = false, .block = .markdown, .follow = true } }, null);
     }
@@ -2469,6 +2477,15 @@ pub const Server = struct {
             if (ids.len == 1 and ids[0] == .string) {
                 if (p.server.infoFor(ids[0].string)) |info| info.markdown_line = link.line;
             }
+            return;
+        };
+        if (r == .ok and p.target == .split) if (p.target.split.page) |url| {
+            const ids = json.array(r.ok, "block_ids");
+            if (ids.len != 1 or ids[0] != .string) return;
+            const info = p.server.infoFor(ids[0].string) orelse return;
+            setStr(&info.web_link, url);
+            // The pane may be there already.
+            if (info.web_view) |w| if (@import("../blocks/web/page.zig").Page.fromWidget(w).owner) |b| b.takeLink();
             return;
         };
         if (r == .ok and p.target == .split and p.target.split.follow) {

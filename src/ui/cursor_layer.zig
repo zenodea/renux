@@ -19,6 +19,15 @@ pub var current: ?*const fn () ?*TermView = null;
 var state: shader.Pane = .{};
 var tick: c_uint = 0;
 
+/// Where rip's cursor was when this last drew, in the layer's points.
+var placed: ?[4]f32 = null;
+var following = false;
+
+fn ripOf(tv: *TermView) @TypeOf(tv.rip) {
+    const r = tv.rip orelse return null;
+    return if (r.visible()) r else null;
+}
+
 // Markdown draws above the terminal, so it can move without a terminal snapshot.
 pub fn documentChanged(root: *gtk.Widget) void {
     const tv = (current orelse return)() orelse return;
@@ -55,7 +64,13 @@ pub const CursorLayer = extern struct {
         var canvas = tv.widget();
         const doc = if (tv.document) |d| (if (d.root.getMapped() != 0) d else null) else null;
         const editor = if (tv.editor) |e| (if (e.visible()) e else null) else null;
-        const hidden = if (tv.browser) |b| b.visible() else if (editor) |e| blk: {
+        const rip = ripOf(tv);
+        const blank = if (tv.rip) |r| r.covers() and !r.visible() else false;
+        const hidden = if (tv.browser) |b| b.visible() else if (blank) true else if (rip) |r| blk: {
+            self.follow();
+            canvas = r.cursor(&look) orelse break :blk true;
+            break :blk false;
+        } else if (editor) |e| blk: {
             canvas = e.root;
             look = e.paint.look;
             break :blk !look.cursor_visible;
@@ -66,9 +81,10 @@ pub const CursorLayer = extern struct {
         } else false;
         // The prompt grace period is driven by terminal snapshots; a native
         // document can cover that canvas before it ever paints a prompt.
-        if (tv.cursor_suspended or (doc == null and editor == null and tv.cursor_starting) or hidden) {
+        if (tv.cursor_suspended or (doc == null and editor == null and rip == null and tv.cursor_starting) or hidden) {
             // This empty snapshot clears any trail. Don't connect the next pane to it.
             state.forgetCursor();
+            placed = null;
             if (tick != 0) self.as(gtk.Widget).removeTickCallback(tick);
             tick = 0;
             return;
@@ -82,6 +98,7 @@ pub const CursorLayer = extern struct {
         if (canvas.computePoint(w, &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) return;
         look.cursor[0] = at.f_x;
         look.cursor[1] = at.f_y;
+        placed = if (rip != null) look.cursor else null;
         const native = w.getNative() orelse return;
         const scale: f32 = if (native.getSurface()) |s| @floatCast(s.getScale()) else 1;
         shader.drawCursor(&state, @floatFromInt(w.getWidth()), @floatFromInt(w.getHeight()), scale, &look, sn);
@@ -93,6 +110,28 @@ pub const CursorLayer = extern struct {
             w.removeTickCallback(tick);
             tick = 0;
         }
+    }
+
+    /// rip's text scrolls and its parts fold and slide without being drawn again. So look where the
+    /// cursor is each time that something in the window has a new place.
+    fn follow(self: *Self) void {
+        if (following) return;
+        const clock = self.as(gtk.Widget).getFrameClock() orelse return;
+        following = true;
+        _ = gdk.FrameClock.signals.layout.connect(clock, *Self, &laidOut, self, .{ .after = true });
+    }
+
+    fn laidOut(_: *gdk.FrameClock, self: *Self) callconv(.c) void {
+        if (!shader.cursor.active()) return;
+        const tv = (current orelse return)() orelse return;
+        const r = ripOf(tv) orelse return;
+        var look = tv.shader_look;
+        const now: ?[4]f32 = if (r.cursor(&look)) |area| blk: {
+            var at: graphene.Point = undefined;
+            if (area.computePoint(self.as(gtk.Widget), &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) break :blk null;
+            break :blk .{ at.f_x, at.f_y, look.cursor[2], look.cursor[3] };
+        } else null;
+        if (!std.meta.eql(now, placed)) self.as(gtk.Widget).queueDraw();
     }
 
     fn ticked(widget: *gtk.Widget, _: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int {

@@ -2,6 +2,12 @@
 
 Choose **Browser** in a local Renux window or split. Renux provides the address bar, navigation buttons and Agent panel. Chromium tabs are keyboard-only. Chromium renders the pages. Enter a web address, or words to search with DuckDuckGo. Start with `?` to always search. Local and private-network addresses open over http. **File Browser** is a separate block.
 
+## Open a link
+
+Ctrl+click a web link in a local terminal, rip or Markdown pane to open it in a Browser to the right. If the tab already shows a Browser with Agent set to **Private**, the link opens there in a new Chromium tab. A Browser that an agent can use is left alone, because a new tab would end its access. New Browsers start **Private**.
+
+In a pane on another computer, or in a build without Browser, the link opens in your default browser as before.
+
 To open a new Browser at a specific address from Rex:
 
 ```sh
@@ -26,7 +32,7 @@ The optional `url` is an HTTP(S) address, not a search query. The first local Re
 | Copy or paste plain text | Ctrl+C or Ctrl+V (also Ctrl+Insert, Shift+Insert and Ctrl+Shift+V) |
 | Open the page in your default browser | External-link icon in the address bar |
 | Open in desktop Chromium | Ctrl+Shift+Enter |
-| Toggle docked Chromium Developer Tools | F12, Ctrl+Shift+I or Ctrl+Shift+J |
+| Toggle docked Chromium Developer Tools | Toolbar button beside Open in default browser, F12, Ctrl+Shift+I or Ctrl+Shift+J |
 | Switch between the native view and Kitty graphics | Ctrl+Shift+U |
 
 Rex key bindings still take priority. Full screen (F11), new windows (Ctrl+N and Ctrl+Shift+N), the element picker (Ctrl+Shift+C) and reopening a closed tab (Ctrl+Shift+T) are blocked. If you close the last tab, click the reload button or press `Ctrl+R` to start a new session in the same pane.
@@ -71,7 +77,7 @@ A bar above the page shows the download and how much has arrived. When it is com
 
 The active tab streams automatically to the Rex block, even while Renux shows the native view. **Attached clients with Kitty graphics can see the page, and clients with terminal input can control it.** This includes remote clients connected to the same Rex server. Network connectivity alone does not grant Rex access. The Chromium owner must stay running on the Rex host with a local Unix-socket connection.
 
-`Ctrl+Shift+U` switches only your local display. It does not interrupt other clients, restart Chromium or change the Agent mode. The stream follows tab switches and pauses while DevTools or the file chooser is open. `Ctrl+Q` also returns from the local Kitty view. Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`.
+`Ctrl+Shift+U` switches only your local display. It does not interrupt other clients, restart Chromium or change the Agent mode. The stream follows tab switches and pauses for the file chooser. `F12` toggles DevTools in either view. **Attached terminals can see DevTools, including cookies and tokens. Anyone with terminal input can use the console, even when Agent access is Private.** `Ctrl+Q` also returns from the local Kitty view. Kitty supports clicks, wheel scrolling, basic US-keyboard typing, `Ctrl+L` for a full HTTP(S) URL, `Alt+Left/Right` and `Ctrl+R`.
 
 ## Agent access
 
@@ -95,7 +101,7 @@ For a source build, install development files for wlroots 0.20, Wayland server a
 
 ```sh
 pkg-config --modversion wlroots-0.20
-zig build -Doptimize=ReleaseFast -p "$HOME/.local"
+zig build -Dchromium -Doptimize=ReleaseFast -p "$HOME/.local"
 python3 -B tests/blocks/web/kitty.py
 uv run --no-project --with msgpack --with python-xlib python -B tests/blocks/web/gui.py "$HOME/.local/bin/renux"
 ```

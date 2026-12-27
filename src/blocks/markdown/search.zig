@@ -15,6 +15,7 @@ pub const Search = struct {
     direction: *gtk.Label,
     entry: *gtk.Entry,
     count: *gtk.Label,
+    reveal: *gtk.Revealer,
     root: ?*gtk.Widget = null,
     backwards: bool = false,
     index: usize = 0,
@@ -25,8 +26,7 @@ pub const Search = struct {
     pub fn create(tv: *TermView, parent: *gtk.Box) *Search {
         const s = gpa.create(Search) catch @panic("out of memory");
         const row = gtk.Box.new(.horizontal, 2);
-        s.* = .{ .tv = tv, .bar = row.as(gtk.Widget), .direction = gtk.Label.new("/"), .entry = gtk.Entry.new(), .count = gtk.Label.new("") };
-        s.bar.setVisible(0);
+        s.* = .{ .tv = tv, .bar = row.as(gtk.Widget), .direction = gtk.Label.new("/"), .entry = gtk.Entry.new(), .count = gtk.Label.new(""), .reveal = gtk.Revealer.new() };
         s.bar.setMarginStart(10);
         s.bar.setMarginEnd(10);
         s.direction.setWidthChars(2);
@@ -53,8 +53,16 @@ pub const Search = struct {
             _ = gtk.Button.signals.clicked.connect(button, *Search, b[2], s, .{});
             row.append(button.as(gtk.Widget));
         }
-        parent.append(s.bar);
+        // Slides in from the top edge.
+        s.reveal.setTransitionType(.slide_down);
+        s.reveal.setTransitionDuration(140);
+        s.reveal.setChild(s.bar);
+        parent.append(s.reveal.as(gtk.Widget));
         return s;
+    }
+
+    pub fn isOpen(s: *const Search) bool {
+        return s.reveal.getRevealChild() != 0;
     }
 
     pub fn destroy(s: *Search) void {
@@ -68,13 +76,13 @@ pub const Search = struct {
         s.root = root;
         // Under X11, destroying the old GtkLabel releases PRIMARY asynchronously.
         // Wait for that event before selecting in the replacement tree.
-        if (s.bar.getVisible() != 0 and s.reload_idle == 0) s.reload_idle = glib.idleAdd(&reloaded, s);
+        if (s.isOpen() and s.reload_idle == 0) s.reload_idle = glib.idleAdd(&reloaded, s);
     }
 
     fn reloaded(data: ?*anyopaque) callconv(.c) c_int {
         const s: *Search = @ptrCast(@alignCast(data.?));
         s.reload_idle = 0;
-        if (s.bar.getVisible() != 0) s.update(.{ .nth = s.index }, false);
+        if (s.isOpen()) s.update(.{ .nth = s.index }, false);
         return 0;
     }
 
@@ -85,7 +93,7 @@ pub const Search = struct {
         const title: [*:0]const u8 = if (backwards) "Find backwards" else "Find in document";
         s.entry.setPlaceholderText(title);
         s.entry.as(gtk.Accessible).updateProperty(.label, title, @as(c_int, -1));
-        s.bar.setVisible(1);
+        s.reveal.setRevealChild(1);
         _ = s.entry.as(gtk.Widget).grabFocus();
         // Transfer PRIMARY to the entry before clearing a native label selection.
         s.entry.as(gtk.Editable).selectRegion(0, -1);
@@ -93,9 +101,9 @@ pub const Search = struct {
     }
 
     pub fn close(s: *Search) bool {
-        if (s.bar.getVisible() == 0) return false;
+        if (!s.isOpen()) return false;
         _ = s.tv.widget().grabFocus();
-        s.bar.setVisible(0);
+        s.reveal.setRevealChild(0);
         s.entry.as(gtk.Editable).setText("");
         s.count.setText("");
         if (s.root) |root| passages.clear(root);
@@ -103,7 +111,7 @@ pub const Search = struct {
     }
 
     pub fn repeat(s: *Search, reverse: bool) bool {
-        if (s.bar.getVisible() == 0 or s.entry.as(gtk.Editable).getText()[0] == 0) return false;
+        if (!s.isOpen() or s.entry.as(gtk.Editable).getText()[0] == 0) return false;
         const root = s.root orelse return false;
         s.update(.{ .near = .{ .from = .ofCaret(root), .backwards = s.backwards != reverse, .past = true } }, true);
         s.origin = .ofCaret(root);
@@ -137,6 +145,10 @@ pub const Search = struct {
         }
         passages.prepareMatch(root);
         hit.select();
+        if (s.tv.rip) |r| {
+            if (scroll) r.revealMatch(hit.label, hit.start);
+            return;
+        }
         const doc = s.tv.document orelse return;
         doc.syncCaret();
         if (scroll) {
@@ -147,12 +159,16 @@ pub const Search = struct {
     }
 
     fn changed(_: *gtk.Entry, s: *Search) callconv(.c) void {
-        if (s.bar.getVisible() != 0) s.update(.{ .near = .{ .from = s.origin, .backwards = s.backwards } }, true);
+        if (s.isOpen()) s.update(.{ .near = .{ .from = s.origin, .backwards = s.backwards } }, true);
     }
 
     fn accept(_: *gtk.Entry, s: *Search) callconv(.c) void {
         if (s.entry.as(gtk.Editable).getText()[0] == 0) {
             _ = s.close();
+            return;
+        }
+        if (s.tv.rip != null) {
+            _ = s.repeat(false);
             return;
         }
         // Enter accepts the preview without skipping it. Return the keyboard

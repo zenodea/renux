@@ -41,7 +41,7 @@ const gpa = std.heap.c_allocator;
 /// The window's corner radius while see-through, which the Mac's frosted glass matches.
 const window_radius = 12;
 
-const css = @embedFile("../blocks/markdown/style.css") ++
+const css = @embedFile("../blocks/markdown/style.css") ++ @import("../blocks/rip/block.zig").css ++
     \\window.renux, window.renux .sidebar-pane { background-color: @renux_shell; }
     \\*, *:focus-visible, *:focus-within { outline: none; outline-width: 0; }
     \\.native-block-setup button:focus { outline: 2px solid @window_fg_color; outline-offset: -3px; }
@@ -691,6 +691,7 @@ pub const App = struct {
             const name: ?[:0]u8 = gpa.dupeSentinel(u8, if (std.c.getenv("RENUX_FONT")) |f| std.mem.span(f) else settings.current.font, 0) catch null;
             defer if (name) |z| gpa.free(z);
             termview.font = termview.Font.init(name orelse "Monospace 11");
+            @import("../blocks/blocks.zig").rip.useFont();
         }
         const provider = gtk.CssProvider.new();
         provider.loadFromString(css);
@@ -5431,6 +5432,7 @@ pub const App = struct {
         // it drew with the old one.
         var old = termview.font;
         termview.font = termview.Font.init(name);
+        @import("../blocks/blocks.zig").rip.useFont();
         if (old) |*f| f.deinit();
         for (a.hosts.items) |h| h.workspace.fontChanged();
     }
@@ -5712,6 +5714,7 @@ pub const App = struct {
                 while (it.next()) |st| st.*.hostColorsChanged();
             }
         }
+        @import("../blocks/blocks.zig").rip.useFont();
         if (!std.meta.eql(a.applied_text, TextSetup.now())) a.metricsChanged();
         a.redrawAll();
     }

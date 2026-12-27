@@ -63,6 +63,8 @@ pub const FindBar = struct {
         f.revealer.setTransitionDuration(120);
         f.revealer.as(gtk.Widget).setHalign(.end);
         f.revealer.as(gtk.Widget).setValign(.start);
+        // Closed, it keeps its size and would take the clicks for what is under it.
+        f.revealer.as(gtk.Widget).setCanTarget(0);
         _ = gtk.Widget.signals.destroy.connect(f.revealer.as(gtk.Widget), *FindBar, &destroyed, f, .{});
         return f;
     }
@@ -82,6 +84,7 @@ pub const FindBar = struct {
 
     /// Shows the bar and puts the keyboard in it, with what was searched last selected.
     pub fn open(f: *FindBar) void {
+        f.revealer.as(gtk.Widget).setCanTarget(1);
         f.revealer.setRevealChild(1);
         _ = f.entry.as(gtk.Widget).grabFocus();
         f.fresh = true;
@@ -90,6 +93,7 @@ pub const FindBar = struct {
 
     /// Hides the bar, clears the pane's matches and gives the pane the keyboard back.
     pub fn close(f: *FindBar) void {
+        f.revealer.as(gtk.Widget).setCanTarget(0);
         f.revealer.setRevealChild(0);
         f.stop();
         _ = f.view.widget().grabFocus();

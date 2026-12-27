@@ -505,9 +505,9 @@ pub fn withoutComments(a: Allocator, text: []const u8) ![]const u8 {
 // Ask the same Markdown parser about literal ranges instead of approximating
 // fences in nested quotes/lists, escaped delimiters, inline code and math.
 /// What md4c says about one byte: ordinary text, any text at all, or inside a
-/// list item or a quote.
-const Source = struct { prose: bool = false, shown: bool = false, contained: bool = false };
-const Prose = struct {
+/// list item or a quote. Bytes with the same number are in the same block.
+pub const Source = struct { prose: bool = false, shown: bool = false, contained: bool = false, block: u32 = 0 };
+pub const Prose = struct {
     source: []const u8,
     mask: []Source,
     blocks_left: usize = 2048,
@@ -515,9 +515,11 @@ const Prose = struct {
     containers: usize = 0,
     wide_table: bool = false,
     link_depth: usize = 0,
-    mode: enum { sections, comments },
+    block: u32 = 0,
+    /// Looking for math, md4c must not know about it: this shows what the text is without.
+    mode: enum { sections, comments, math },
 
-    fn scan(a: Allocator, body: []const u8, mode: @FieldType(Prose, "mode")) ![]Source {
+    pub fn scan(a: Allocator, body: []const u8, mode: @FieldType(Prose, "mode")) ![]Source {
         const source = try a.dupe(u8, body);
         // Otherwise md4c may consume a one-word note as a link definition.
         for (source, 0..) |*c, i| if (c.* == '[') {
@@ -527,8 +529,13 @@ const Prose = struct {
         };
         var p = Prose{ .source = source, .mask = try a.alloc(Source, source.len), .mode = mode };
         @memset(p.mask, .{});
+        const plain = md.MD_FLAG_NOHTML | md.MD_FLAG_TABLES;
+        const flags: c_uint = if (mode == .math)
+            plain | md.MD_FLAG_TASKLISTS | md.MD_FLAG_STRIKETHROUGH | md.MD_FLAG_PERMISSIVEURLAUTOLINKS
+        else
+            plain | md.MD_FLAG_LATEXMATHSPANS;
         const parser: md.MD_PARSER = .{
-            .flags = md.MD_FLAG_NOHTML | md.MD_FLAG_LATEXMATHSPANS | md.MD_FLAG_TABLES,
+            .flags = flags,
             .enter_block = enterBlock,
             .leave_block = leaveBlock,
             .enter_span = enterSpan,
@@ -541,6 +548,7 @@ const Prose = struct {
     fn enterBlock(kind: md.MD_BLOCKTYPE, info: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         // Splitting the file must not grant every section a fresh widget budget.
         const p: *Prose = @ptrCast(@alignCast(data.?));
+        p.block += 1;
         if (p.wide_table) return 0; // Shown as source, in a single block.
         if (kind == md.MD_BLOCK_TABLE) {
             const table: *const md.MD_BLOCK_TABLE_DETAIL = @ptrCast(@alignCast(info.?));
@@ -554,26 +562,32 @@ const Prose = struct {
     }
     fn leaveBlock(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
+        p.block += 1;
         if (kind == md.MD_BLOCK_TABLE) p.wide_table = false;
         if (kind == md.MD_BLOCK_LI or kind == md.MD_BLOCK_QUOTE) p.containers -= 1;
         return 0;
     }
-    fn enterSpan(kind: md.MD_SPANTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+    fn enterSpan(kind: md.MD_SPANTYPE, info: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
-        if (kind == md.MD_SPAN_A or kind == md.MD_SPAN_IMG) p.link_depth += 1;
+        if (p.linked(kind, info)) p.link_depth += 1;
         return 0;
     }
-    fn leaveSpan(kind: md.MD_SPANTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+    fn leaveSpan(kind: md.MD_SPANTYPE, info: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
-        if (kind == md.MD_SPAN_A or kind == md.MD_SPAN_IMG) p.link_depth -= 1;
+        if (p.linked(kind, info)) p.link_depth -= 1;
         return 0;
+    }
+    /// The text of a link can hold a formula, but an address in the text cannot.
+    fn linked(p: *Prose, kind: md.MD_SPANTYPE, info: ?*anyopaque) bool {
+        if (p.mode != .math) return kind == md.MD_SPAN_A or kind == md.MD_SPAN_IMG;
+        return kind == md.MD_SPAN_A and @as(*const md.MD_SPAN_A_DETAIL, @ptrCast(@alignCast(info.?))).is_autolink != 0;
     }
     fn mark(kind: md.MD_TEXTTYPE, ptr: [*c]const u8, len: md.MD_SIZE, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
         const start = @intFromPtr(ptr) -% @intFromPtr(p.source.ptr);
         if (start > p.mask.len or len > p.mask.len - start) return 0;
         const prose = kind == md.MD_TEXT_NORMAL and (p.mode == .comments or p.link_depth == 0);
-        @memset(p.mask[start..][0..len], .{ .prose = prose, .shown = true, .contained = p.containers != 0 });
+        @memset(p.mask[start..][0..len], .{ .prose = prose, .shown = true, .contained = p.containers != 0, .block = p.block });
         return 0;
     }
 };

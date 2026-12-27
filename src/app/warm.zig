@@ -20,7 +20,7 @@ var source: c_uint = 0;
 /// The kinds of drawing a dialog uses, each tried under the ways GTK clips: not at all, to a
 /// rectangle, to a rounded one, and through a mask (as for a rounded card inside a rounded
 /// dialog), alone and with a rectangle. Each pairing is a program of its own.
-const kinds = 12;
+const kinds = 13;
 const clips = 5;
 
 /// Starts warming once the window has had time to draw its first frames.
@@ -167,6 +167,21 @@ fn sample(sn: *gtk.Snapshot, kind: usize, win: *gtk.Window) void {
             defer layout.as(gobject.Object).unref();
             sn.translate(&.{ .f_x = 6, .f_y = 20 });
             sn.appendLayout(layout, &light);
+        },
+        11 => {
+            // The last lines of a page that fades out at its end, as in blocks/shared/soft.zig.
+            const layout = win.as(gtk.Widget).createPangoLayout("Settings");
+            defer layout.as(gobject.Object).unref();
+            const stops = [2]gsk.ColorStop{ .{ .f_offset = 0, .f_color = ink(1, 1, 1, 1) }, .{ .f_offset = 1, .f_color = ink(1, 1, 1, 0) } };
+            sn.pushMask(.alpha);
+            sn.appendLinearGradient(&area, &.{ .f_x = 0, .f_y = 8.5 }, &.{ .f_x = 0, .f_y = 48.5 }, &stops, stops.len);
+            sn.pop();
+            sn.pushClip(&area);
+            sn.appendColor(&dark, &box(4.5, 20.5, 60, 60));
+            sn.translate(&.{ .f_x = 6, .f_y = 20 });
+            sn.appendLayout(layout, &light);
+            sn.pop();
+            sn.pop();
         },
         else => {
             const cr = sn.appendCairo(&area);

@@ -171,18 +171,26 @@ pub const Stream = struct {
 
     fn applyColors(s: *Stream) void {
         const t = s.term orelse return;
+        const c = s.colors();
+        t.setColors(c.fg, c.bg, c.cursor, if (c.palette) |*p| p else null);
+    }
+
+    fn colors(s: *Stream) Colors {
         const theme = @import("../theme/theme.zig");
-        const c = chooseColors(s.server.own_colors, @import("../theme/themes.zig").active, s.theme orelse s.server.host_colors) orelse Colors{};
-        const fg = if (c.fg != 0) c.fg else theme.default_fg;
-        const bg = if (c.bg != 0) c.bg else theme.default_bg;
+        var c = chooseColors(s.server.own_colors, @import("../theme/themes.zig").active, s.theme orelse s.server.host_colors) orelse Colors{};
+        if (c.fg == 0) c.fg = theme.default_fg;
+        if (c.bg == 0) c.bg = theme.default_bg;
         // Colors 16 to 255 can be made from the theme's own 16, so they belong to it.
-        var extended: [256]u32 = if (c.palette) |p| p else builtin_palette;
         if (@import("../settings/settings.zig").current.extended_palette) {
-            @import("../theme/themes.zig").extendPalette(&extended, bg, fg);
-            t.setColors(fg, bg, c.cursor, &extended);
-            return;
+            if (c.palette == null) c.palette = builtin_palette;
+            @import("../theme/themes.zig").extendPalette(&c.palette.?, c.bg, c.fg);
         }
-        t.setColors(fg, bg, c.cursor, if (c.palette) |*p| p else null);
+        return c;
+    }
+
+    /// What programs in this terminal choose from by number.
+    pub fn palette(s: *Stream) [256]u32 {
+        return s.colors().palette orelse builtin_palette;
     }
 
     fn cancelRetry(s: *Stream) void {

@@ -71,19 +71,19 @@ A second test used `rex.plugin{ name = 'notes', command = { '/usr/bin/python3', 
 
 [`scripts/rex_blocks/plugin.py`](../../scripts/rex_blocks/plugin.py) runs each program on its own pseudo-terminal. Each block has a private temporary directory and targets its own running app. Only the optional graphical Nvim view needs an extra Python package (`msgpack`). Tested on Linux with Python 3.14, Nvim 0.13, Yazi and ya 26.9.1, Lazygit 0.68 and Git. The code uses Python 3.11+ and Nvim 0.11+ APIs. Use the tested tool versions or newer for the app-specific controls. Run `python3 tests/blocks/integration.py` to exercise the methods in a disposable server with a temporary home and test repository.
 
-This is opt-in. Use only on a trusted Rex server: clients with block access can read unsaved text, paths, selections and diagnostics and can open files. This is a new block creator, not a way to add methods to existing shells. Plugin restart and server snapshot restoration of editor contents are **not** implemented. Save changes before restarting the plugin or server. Prefer a disposable session for evaluation.
+This is opt-in. Use only on a trusted Rex server: clients with block access can read unsaved text, paths, selections and diagnostics and can open files. In a [rip block](rip.md), this includes drafts, comments, project messages, recent conversations, attachments and tool output. This is a new block creator, not a way to add methods to existing shells. Plugin restart and server snapshot restoration of editor contents are **not** implemented. Save changes before restarting the plugin or server. Prefer a disposable session for evaluation.
 
 ### Enable from Renux on Linux
 
-On first launch choose **Enable** when Renux offers native blocks, or choose **Not Now**. With Chromium installed, you can return to setup through **New Block… → Browser**. The plugin is included with Renux. No Rex configuration changes until you confirm. A running, compatible plugin needs no setup.
+On first launch choose **Enable** when Renux offers native blocks, or choose **Not Now**. With Chromium installed, you can return to setup through **New Block… → Browser**. Release packages include all blocks. [Source builds](../../README.md#build-from-source-on-linux) install only the selected blocks and skip setup when none are selected. No Rex configuration changes until you confirm. A running, compatible plugin needs no setup.
 
-Renux checks the selected local Rex socket, process, account, configuration and existing plugins. It validates the change with Rex, keeps an existing `init.lua` beside it as `init.lua.renux-*.bak`, reloads the server configuration for all clients and checks that both blocks are available. It doesn't restart the server. A failed verification restores the file if it hasn't changed. Check `rex server status` and `rex block types --json` before retrying: the server may still be starting the plugin. Renux won't reload again over it.
+Renux checks the selected local Rex socket, process, account, configuration and existing plugins. It validates the change with Rex, keeps an existing `init.lua` beside it as `init.lua.renux-*.bak`, reloads the server configuration for all clients and checks that the plugin advertises the selected Browser and Markdown blocks, or at least one selected block if neither was built. It doesn't restart the server. A failed verification restores the file if it hasn't changed. Check `rex server status` and `rex block types --json` before retrying: the server may still be starting the plugin. Renux won't reload again over it.
 
 Use manual setup for a linked or managed config, another plugin, a remote host, or when the local server can't be verified. Never add a second registration to upgrade an existing one.
 
 ### Manual setup
 
-Point the server's `init.lua` at `plugin.py` on the Rex host. Installing Renux puts it in `share/renux/rex_blocks/` under the install prefix, such as `~/.local/share/renux/rex_blocks/plugin.py`. On a host without Renux, use `scripts/rex_blocks/plugin.py` in a stable, trusted checkout. Replace the absolute path below, keep the plugin's files together, and use a Python 3.11+ interpreter:
+Point the server's `init.lua` at `plugin.py` on the Rex host. Installing Renux with any block puts it in `share/renux/rex_blocks/` under the install prefix, such as `~/.local/share/renux/rex_blocks/plugin.py`. On a host without Renux, use `scripts/rex_blocks/plugin.py` in a stable, trusted checkout. Replace the absolute path below, keep the plugin's files together, and use a Python 3.11+ interpreter:
 
 ```lua
 rex.plugin {
@@ -100,7 +100,7 @@ The plugin offers a block only if it finds the block's programs on its `PATH`. F
   command = { '/usr/bin/env', 'PATH=/opt/homebrew/bin:/usr/bin:/bin', 'python3', '-B', '/home/you/.local/share/renux/rex_blocks/plugin.py' },
 ```
 
-`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, Yazi and Lazygit still launch as ordinary terminals. The local Linux picker offers setup through Browser. Open Markdown from a Neovim preview or a [Rex command](markdown.md), not the picker. Remote hosts never offer Browser creation. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
+`rex config check` checks the declaration; `rex config reload` applies it. Inspect `rex block types --json` to see which creators started. Renux asks each host which flavors it can create when it connects, after a config reload or a failed launch, and before opening a block that the host lacked last time. Without the plugin, System, Nvim, rip, Yazi and Lazygit still launch as ordinary terminals. The local Linux picker offers setup through Browser and rip when included in the build. Open Markdown from a Neovim preview or a [Rex command](markdown.md), not the picker. Remote hosts never offer Browser creation. Existing terminals are not converted. The programs inherit the Rex host's configuration and start in the source working directory when known. Splits ask the source block for its directory; System, Markdown, rip and Lazygit use their launch directories. Updating scripts on disk does not update an already running plugin. Save your work and close plugin panes before replacing the running plugin.
 
 The [agent guide](../../scripts/rex_blocks/SKILL.md) covers discovery, reuse, targeting and method arguments. With an existing session on the test server:
 
@@ -129,12 +129,13 @@ An error from the plugin has a `code` that stays the same and a `message` that c
 | `timeout` | System, Lazygit or Yazi did not answer in time |
 | `internal` | Anything else |
 
-A call that Rex cancels gets no reply. A call that is still running when its block closes gets `unavailable`. Calls to one block run in order, except graphical Nvim updates, Markdown images and figures, and Browser actions, which don't wait for other calls.
+A call that Rex cancels gets no reply. A call that is still running when its block closes gets `unavailable`. Calls to one block run in order, except graphical Nvim and rip updates, rip figures, Markdown images and figures, and Browser actions, which don't wait for other calls.
 
 For `dev.renux.yazi.browser`, use `selected` for the visible selection and `cd`, `reveal` or `select` for navigation. For `dev.renux.lazygit.repository`, `status`, `staged` and `diff` use Git in the launch repository. `open_diff` uses Lazygit's private socket to request a **commit** diff for a specific line. No method stages, discards or commits changes.
 
 - [Browser: embedded Chromium tabs](browser.md)
 - [Graphical Neovim](nvim.md)
+- [rip: coding agent with a shared terminal](rip.md)
 - [Markdown](markdown.md)
 
 ### System

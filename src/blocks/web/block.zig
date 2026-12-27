@@ -66,6 +66,14 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     _ = gtk.Entry.signals.activate.connect(b.find, *Browser, &search, b, .{});
     b.find.setMaxLength(4096);
     b.viewport.attach(b, bar);
+    b.devtools = gtk.ToggleButton.new();
+    b.devtools.as(gtk.Button).setIconName("utilities-terminal-symbolic");
+    const tools = b.devtools.as(gtk.Widget);
+    tools.setTooltipText("Toggle DevTools (F12) · Shared with attached terminals");
+    tools.as(gtk.Accessible).updateProperty(.label, @as([*:0]const u8, "Developer Tools"), @as(c_int, -1));
+    tools.setFocusOnClick(0);
+    _ = gtk.Button.signals.clicked.connect(b.devtools.as(gtk.Button), *Browser, &Browser.devtoolsClicked, b, .{});
+    bar.append(tools);
     box.append(b.bar);
     b.transfer = gtk.Box.new(.horizontal, 4);
     b.transfer.as(gtk.Widget).addCssClass("toolbar");
@@ -112,6 +120,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     _ = gtk.GestureClick.signals.pressed.connect(click, *Browser, &clicked, b, .{});
     b.root.addController(click.as(gtk.EventController));
     b.sync();
+    b.takeLink();
 }
 
 fn clicked(_: *gtk.GestureClick, _: c_int, x: f64, y: f64, b: *Browser) callconv(.c) void {
@@ -261,6 +270,7 @@ pub const Browser = struct {
     bar: *gtk.Widget,
     view: *gtk.Widget,
     address: *gtk.Entry,
+    devtools: *gtk.ToggleButton = undefined,
     start: *gtk.Widget = undefined,
     find: *gtk.Entry,
     back: *gtk.Button = undefined,
@@ -301,7 +311,7 @@ pub const Browser = struct {
             b.find.as(gtk.Widget).setVisible(0);
             b.address.as(gtk.Widget).setVisible(1);
             b.find.as(gtk.Editable).setText("");
-            if (!b.opening or !b.page.blank) b.setAddress(b.page.url.ptr);
+            if (!b.opening or !b.page.blank) b.setAddress(b.shownAddress().ptr);
             if (refocus) _ = b.focusTarget().grabFocus();
             b.opening = false;
         }
@@ -425,14 +435,16 @@ pub const Browser = struct {
     }
     pub fn sync(b: *Browser) void {
         const running = !b.page.stopped;
-        const kitty = running and b.page.view == .kitty;
+        const kitty = running and b.page.kitty;
         const switched = kitty != (b.root.getVisible() == 0);
         const refocus = !running and b.hasFocus();
         const dialog = running and b.page.dialog;
-        const blank = !running or (b.page.blank and b.page.view != .inspector and !dialog);
+        const blank = !running or (b.page.blank and !b.page.inspecting and !dialog);
         b.bar.setSensitive(@intFromBool(!dialog));
         b.viewport.menu.as(gtk.Widget).setSensitive(@intFromBool(running));
         b.syncViewport();
+        b.devtools.setActive(@intFromBool(running and b.page.inspecting));
+        b.devtools.as(gtk.Widget).setSensitive(@intFromBool(running and !b.page.inspector_pending));
         b.transfer.as(gtk.Widget).setSensitive(@intFromBool(!dialog));
         b.dock.setVisible(@intFromBool(!dialog));
         const loading = running and b.page.loading;
@@ -466,6 +478,10 @@ pub const Browser = struct {
             b.address.as(gtk.Widget).setSensitive(0);
             b.agent.setActive(0);
         }
+        if (running) {
+            const start: *adw.StatusPage = @ptrCast(b.start);
+            start.setDescription(if (b.page.link.len != 0) "Opening the link…" else start_hint);
+        }
         // Keep Chromium sized and focusable, but don't let its white page bleed
         // through the start screen's edge at fractional display scales.
         b.view.setOpacity(if (blank) 0 else 1);
@@ -482,7 +498,7 @@ pub const Browser = struct {
         if (refocus) _ = b.reload.as(gtk.Widget).grabFocus();
         const field = b.address.as(gtk.Editable);
         const text = std.mem.span(field.getText());
-        if ((!b.editing() or (!b.edited and text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.page.url)) b.setAddress(b.page.url.ptr);
+        if ((!b.editing() or (!b.edited and text.len == 0 and !b.opening)) and !std.mem.eql(u8, text, b.shownAddress())) b.setAddress(b.shownAddress().ptr);
         b.syncExternal();
         if (switched) {
             b.root.setVisible(@intFromBool(!kitty));
@@ -510,9 +526,9 @@ pub const Browser = struct {
     }
     pub fn focusTarget(b: *Browser) *gtk.Widget {
         if (b.page.stopped) return b.reload.as(gtk.Widget);
-        if (b.page.view == .inspector or b.page.dialog) return b.view;
+        if (b.page.inspecting or b.page.dialog) return b.view;
         if (b.find.as(gtk.Widget).getVisible() != 0) return b.find.as(gtk.Widget);
-        return if (b.page.blank) b.address.as(gtk.Widget) else b.view;
+        return if (b.page.blank and b.page.link.len == 0) b.address.as(gtk.Widget) else b.view;
     }
     fn retry(b: *Browser) void {
         const info = b.term.server.blockInfo(b.term.block_id) orelse return;
@@ -542,6 +558,10 @@ pub const Browser = struct {
         b.address.as(gtk.Editable).setText(text);
         b.edited = false;
     }
+    /// The link that is on its way is shown before its page is there.
+    fn shownAddress(b: *const Browser) [:0]const u8 {
+        return if (b.page.link.len != 0) b.page.link else b.page.url;
+    }
     fn canOpenExternal(b: *Browser) bool {
         return !b.page.stopped and !b.opening and !b.page.blank and !b.page.loading and
             std.mem.eql(u8, std.mem.span(b.address.as(gtk.Editable).getText()), b.page.url) and completeAddress(b.page.url);
@@ -561,6 +581,29 @@ pub const Browser = struct {
             if (@import("../../util/proc.zig").start(&.{ program, url })) return;
         }
         b.term.server.notifyMessage("Could not start the system Chromium browser");
+    }
+    /// Whether a link may open in here: not where an agent works, as a new tab takes its access away.
+    pub fn takesLinks(b: *const Browser) bool {
+        return !b.retired and !b.page.stopped and b.page.native() and b.page.access == .private;
+    }
+    /// Goes to the link that this pane was opened for.
+    pub fn takeLink(b: *Browser) void {
+        const info = b.term.server.blockInfo(b.term.block_id) orelse return;
+        const url = info.web_link orelse return;
+        info.web_link = null;
+        defer gpa.free(url);
+        b.follow(url);
+    }
+    /// A link from another pane. The keyboard goes with it.
+    pub fn openLink(b: *Browser, url: []const u8) void {
+        if (b.term.on_focus) |f| f.f(f.ctx, b.term.block_id);
+        if (std.mem.eql(u8, b.page.url, url)) _ = b.view.grabFocus() else b.follow(url);
+    }
+    fn follow(b: *Browser, url: []const u8) void {
+        if (b.retired or !completeAddress(url)) return;
+        b.page.visit(url);
+        b.sync();
+        if (b.term.active_pane and b.term.widget().getMapped() != 0) _ = b.view.grabFocus();
     }
     pub fn openUrl(b: *Browser, input: []const u8) void {
         if (b.retired) return;
@@ -597,19 +640,18 @@ pub const Browser = struct {
         const direction: i8 = if (step > 0) 1 else if (step < 0) -1 else 0;
         b.page.send(.{ .op = "zoom", .step = direction });
     }
-    fn toggleInspector(b: *Browser) void {
-        _ = b.view.grabFocus();
-        b.page.toggle(.inspector);
+    fn devtoolsClicked(_: *gtk.Button, b: *Browser) callconv(.c) void {
+        if (!b.retired) b.toggleInspector();
     }
-    fn toggleKitty(b: *Browser) void {
-        if (b.page.view == .inspector) return b.term.server.notifyMessage("Close DevTools with F12 before switching to Kitty");
-        b.page.toggle(.kitty);
+    fn toggleInspector(b: *Browser) void {
+        if (!b.page.kitty) _ = b.view.grabFocus();
+        b.page.toggle(.inspector);
     }
     // Tab belongs to the website. F6 leaves it without sending a key to Chromium.
     fn cycleFocus(b: *Browser, reverse: bool) void {
         const focus = (b.root.getRoot() orelse return).getFocus();
         const address_bar = if (b.find.as(gtk.Widget).getVisible() != 0) b.find else b.address;
-        const regions = [_]*gtk.Widget{ b.view, address_bar.as(gtk.Widget), b.viewport.menu.as(gtk.Widget), b.transfer.as(gtk.Widget), b.dock };
+        const regions = [_]*gtk.Widget{ b.view, address_bar.as(gtk.Widget), b.viewport.menu.as(gtk.Widget), b.devtools.as(gtk.Widget), b.transfer.as(gtk.Widget), b.dock };
         var at: usize = 0;
         if (focus) |f| {
             for (regions, 0..) |region, i| if (f == region or f.isAncestor(region) != 0) {
@@ -640,8 +682,12 @@ pub const Browser = struct {
         const cut = (mods == keys.ctrl and k == 'x') or (mods == keys.shift and (k == gdk.KEY_Delete or k == gdk.KEY_KP_Delete));
         // Let the local file chooser handle its own navigation and Escape.
         if (b.page.dialog and !b.page.stopped) return cut;
-        if ((mods == ctrl_shift and k == 'u') or (b.page.view == .kitty and mods == keys.ctrl and k == 'q')) {
-            b.toggleKitty();
+        if ((mods == ctrl_shift and k == 'u') or (b.page.kitty and mods == keys.ctrl and k == 'q')) {
+            b.page.toggle(.kitty);
+            return true;
+        }
+        if ((k == gdk.KEY_F12 and mods == 0) or (mods == ctrl_shift and (k == 'i' or k == 'j'))) {
+            if (!b.page.stopped) b.toggleInspector();
             return true;
         }
         if (!b.visible()) return false;
@@ -649,10 +695,7 @@ pub const Browser = struct {
             b.cycleFocus(mods == keys.shift);
             return true;
         }
-        if (k == gdk.KEY_F12) {
-            if (mods == 0 and !b.page.stopped) b.toggleInspector();
-            return true;
-        }
+        if (k == gdk.KEY_F12) return true;
         if (k == gdk.KEY_F11) {
             b.term.server.notifyMessage("Full screen isn't available here. The page already fills the pane.");
             return true;
@@ -684,7 +727,6 @@ pub const Browser = struct {
             gdk.KEY_Return, gdk.KEY_KP_Enter => b.openChromium(),
             '+' => b.zoom(1),
             'w' => closeTab(b),
-            'i', 'j' => b.toggleInspector(),
             'c' => b.term.server.notifyMessage("Press Ctrl+C to copy, or F12 for Developer Tools."),
             't' => b.term.server.notifyMessage("Closed tabs can't be reopened here."),
             else => return false,

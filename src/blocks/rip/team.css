@@ -1,0 +1,103 @@
+.rip-view .rip-team { margin-bottom: 0; }
+/* A tint and no color of its own: the pane may be see-through. theme.zig has the light one. */
+.rip-view .team-sidebar { background: alpha(black, 0.2); }
+.rip-view .team-places { padding: 12px 10px; }
+.rip-view .team-back { font-weight: 500; color: alpha(@view_fg_color, 0.8); }
+.rip-view .team-project { padding: 8px 10px 6px; font-weight: 700; font-size: 1.08em; }
+.rip-view .team-section { padding: 10px 2px 2px 10px; }
+.rip-view .team-section-name { color: @renux_secondary; font-size: 0.9em; font-weight: 600; }
+/* As the edge of Renux's own sidebar. */
+.rip-view .team-edge:hover, .rip-view .team-edge.dragged { background-image: linear-gradient(to right, transparent 3px, alpha(@accent_bg_color, 0.6) 3px, alpha(@accent_bg_color, 0.6) 5px, transparent 5px); }
+.rip-view .team-left { border-right: 1px solid @renux_stroke_subtle; }
+/* Left of everything is a side for the numbers of comments, as they never cover an avatar.
+   It is there without comments too, so that nothing moves for the first one. */
+.rip-view .team-main { padding-left: 18px; }
+.rip-view .team-left > * { margin-left: 36px; margin-right: 18px; }
+/* Room around a picked message, whose avatar is still under the title. */
+.rip-view .team-page { margin-left: -8px; }
+.rip-view .team-left > .team-page { margin-left: 28px; }
+/* The pane's own margins are narrower there. */
+.rip-view .team-main.team-near { padding: 0 8px 0 26px; }
+
+.rip-view .team-head { padding: 0; border-bottom: 1px solid @renux_stroke_subtle; }
+.rip-view .team-bar { min-height: 54px; }
+.rip-view .team-bar .rip-head { margin: 0; }
+.rip-view .team-title { font-weight: 700; font-size: 1.1em; }
+.rip-view .team-about { color: @renux_secondary; font-size: 0.92em; }
+.rip-view .team-question { color: @warning_color; font-size: 0.92em; padding: 2px 0 6px; }
+.rip-view .team-tabs { min-height: 36px; margin-top: -4px; }
+
+.rip-view .team-action.flat { min-width: 0; min-height: 34px; padding: 0 10px; border-radius: 8px; font-weight: normal; }
+/* The places of a rip that doesn't send the sidebar. */
+.rip-view .team-action.team-row { padding: 7px 10px; }
+.rip-view .team-action.flat:hover { background-color: alpha(@view_fg_color, 0.08); }
+.rip-view .team-action.flat:active { background-color: alpha(@view_fg_color, 0.14); }
+.rip-view .team-action.flat:focus-visible { outline: 2px solid @accent_color; outline-offset: -2px; }
+.rip-view .team-action.team-tab { min-height: 32px; padding: 0 2px; border-radius: 0; border-bottom: 2px solid transparent; color: @renux_secondary; font-size: 0.92em; font-weight: 600; background: none; }
+.rip-view .team-action.team-tab:hover { color: @view_fg_color; background: none; }
+.rip-view .team-action.team-tab.active { color: @view_fg_color; border-color: @accent_color; }
+.rip-view .team-action.team-icon { min-width: 28px; min-height: 28px; padding: 0; color: alpha(@view_fg_color, 0.75); }
+.rip-view .team-action.team-control { min-height: 30px; padding: 0 11px; background-color: alpha(@view_fg_color, 0.06); font-size: 0.92em; font-weight: 500; }
+.rip-view .team-action.team-control:hover { background-color: alpha(@view_fg_color, 0.11); }
+.rip-view .team-action.team-control.team-icon { padding: 0 8px; }
+.rip-view .team-action.team-danger { color: mix(@error_color, @view_fg_color, 0.34); }
+.rip-view .team-action.asks { color: @warning_color; }
+.rip-view .team-action.team-quiet { min-height: 28px; color: @renux_secondary; font-size: 0.9em; font-weight: 500; }
+.rip-view .team-action.team-quiet:hover { color: @view_fg_color; }
+
+.rip-view .team-action.team-place { color: alpha(@view_fg_color, 0.78); font-weight: 500; }
+.rip-view .team-action.team-place.team-loud { color: @view_fg_color; font-weight: 700; }
+.rip-view .team-action.team-place.team-selected { color: @view_fg_color; background-color: alpha(@accent_bg_color, 0.5); }
+.rip-view .team-hash { min-width: 22px; color: @renux_secondary; font-weight: 400; }
+.rip-view .team-state { color: @renux_secondary; font-size: 0.85em; font-weight: 400; }
+.rip-view .team-selected .team-state, .rip-view .team-selected .team-hash { color: alpha(@view_fg_color, 0.85); }
+.rip-view .team-badge { min-width: 9px; padding: 0 6px; border-radius: 10px; background: @accent_bg_color; color: @accent_fg_color; font-size: 0.82em; font-weight: 700; }
+.rip-view .team-badge.asks { background: @warning_color; color: @view_bg_color; }
+.rip-view .team-draft { color: @warning_color; font-size: 0.85em; font-weight: 500; }
+
+.rip-view .team-face { color: @view_bg_color; font-weight: 700; background: mix(@view_bg_color, @view_fg_color, 0.55); }
+.rip-view .team-face-post { min-width: 36px; min-height: 36px; border-radius: 9px; font-size: 1.05em; margin-top: 2px; }
+.rip-view .team-face-row { min-width: 22px; min-height: 22px; border-radius: 6px; font-size: 0.82em; }
+.rip-view .team-face-small { min-width: 20px; min-height: 20px; border-radius: 5px; font-size: 0.8em; margin-top: 6px; }
+.rip-view .team-dot { min-width: 7px; min-height: 7px; margin: 0 -4px -4px 0; border-radius: 7px; border: 2px solid mix(@view_bg_color, black, 0.13); background: @renux_secondary; }
+.rip-view .team-dot.going { background: @success_color; }
+.rip-view .team-dot.asks { background: @warning_color; }
+.rip-view .team-dot.failed { background: @error_color; }
+
+.rip-view .team-list { padding: 10px 0 10px 8px; }
+.rip-view .team-message { margin-left: -8px; }
+.rip-view .team-post { padding: 6px 8px; border-radius: 9px; }
+.rip-view .team-name { font-weight: 700; }
+.rip-view .team-time, .rip-view .team-owner { color: @renux_secondary; font-size: 0.85em; }
+.rip-view .team-going { color: mix(@success_color, @view_fg_color, 0.34); font-size: 0.85em; }
+.rip-view .team-new { margin: 4px 0; }
+.rip-view .team-new separator { background: alpha(@error_color, 0.55); min-height: 1px; }
+.rip-view .team-new-text { color: mix(@error_color, @view_fg_color, 0.34); font-size: 0.85em; font-weight: 600; }
+.rip-view .team-card { margin-top: 5px; padding: 10px 14px 12px; border-radius: 10px; border: 1px solid @renux_stroke_subtle; background: alpha(@view_fg_color, 0.035); }
+.rip-view .team-card.team-asks { border-color: alpha(@warning_color, 0.6); }
+.rip-view .team-task { font-weight: 600; }
+.rip-view .team-pill { padding: 1px 8px; border-radius: 10px; font-size: 0.82em; font-weight: 600; color: @renux_secondary; background: alpha(@view_fg_color, 0.09); }
+.rip-view .team-pill.done { color: mix(@success_color, @view_fg_color, 0.34); background: alpha(@success_color, 0.16); }
+.rip-view .team-pill.going { color: mix(@accent_color, @view_fg_color, 0.45); background: alpha(@accent_bg_color, 0.22); }
+.rip-view .team-pill.asks { color: mix(@warning_color, @view_fg_color, 0.34); background: alpha(@warning_color, 0.18); }
+.rip-view .team-pill.failed { color: mix(@error_color, @view_fg_color, 0.34); background: alpha(@error_color, 0.15); }
+.rip-view flowboxchild { padding: 0; }
+.rip-view .team-action.team-choice { min-height: 26px; padding: 4px 13px; color: @accent_fg_color; background: @accent_bg_color; font-size: 0.94em; font-weight: 600; }
+.rip-view .team-action.team-choice:hover { background: mix(@accent_bg_color, @view_fg_color, 0.12); }
+.rip-view .team-action.team-choice:active { background: mix(@accent_bg_color, @view_fg_color, 0.24); }
+.rip-view .team-action.team-replies { min-height: 32px; margin: 3px 0 0 -7px; padding: 0 10px 0 7px; }
+.rip-view .team-link { color: mix(@accent_color, @view_fg_color, 0.34); font-size: 0.92em; font-weight: 600; }
+.rip-view .team-action.team-hover { min-height: 24px; margin: -5px 0 0; opacity: 0; border: 1px solid @renux_stroke_subtle; background: @view_bg_color; font-size: 0.9em; font-weight: 500; transition: opacity 100ms ease-out; }
+.rip-view .team-post:hover .team-hover, .rip-view .team-hover:focus-visible { opacity: 1; }
+.rip-view .team-message.team-selected > .team-post { background-color: alpha(@accent_bg_color, 0.1); }
+
+.rip-view .team-worker { padding: 12px 14px; margin-bottom: 8px; border-radius: 10px; border: 1px solid @renux_stroke_subtle; }
+.rip-view .team-worker.team-selected { border-color: alpha(@accent_color, 0.6); }
+.rip-view .team-purpose { color: alpha(@view_fg_color, 0.9); }
+.rip-view .team-empty { color: @renux_secondary; padding: 14px 8px; }
+.rip-view .team-note { color: @warning_color; font-size: 0.92em; margin: 4px 6px; }
+.rip-view .team-choices { padding: 4px; border: 1px solid @renux_stroke_subtle; border-radius: 10px; }
+.rip-view .team-choices button.team-selected { background-color: alpha(@accent_bg_color, 0.16); }
+.rip-view .rip-composer button.flat.team-action.team-idle { min-height: 0; padding: 12px 10px 10px; border-radius: 14px; border: 1px solid @renux_stroke; background: alpha(@view_fg_color, 0.032); font-weight: normal; }
+.rip-view .rip-composer button.flat.team-action.team-idle:hover { border-color: alpha(@view_fg_color, 0.4); }
+.rip-view .team-idle-text { color: @renux_secondary; }

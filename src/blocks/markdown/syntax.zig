@@ -18,12 +18,16 @@ const Colored = struct { language: usize, len: usize, hash: u64, ranges: []const
 var recent: [64]?Colored = @splat(null);
 var next_recent: usize = 0;
 
-pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8) void {
+/// `own`: colors that go before the app's.
+pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8, own: ?*const Colors) void {
     if (source.len == 0 or source.len > 16 * 1024) return;
     const index = language(lang) orelse return;
     const ranges = colored(index, source) orelse return;
     if (ranges.len == 0) return;
-    const colors = palette(label.as(gtk.Widget).getStyleContext());
+    var colors = palette(label.as(gtk.Widget).getStyleContext());
+    if (own) |o| for (o.values, &colors.values) |chosen, *c| {
+        if (chosen) |rgb| c.* = rgb;
+    };
     const attrs = pango.AttrList.copy(label.getAttributes()) orelse pango.AttrList.new();
     defer attrs.unref();
     for (ranges) |range| {
@@ -40,9 +44,42 @@ pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8) void {
     label.setAttributes(attrs);
 }
 
-/// Whether fences in this language can be colored here. Loads the grammar.
+/// Only known code fences spend the highlight budget.
 pub fn available(lang: []const u8) bool {
-    return load(language(lang) orelse return false) != null;
+    return language(lang) != null;
+}
+
+// An optional parser may be missing or outside the trusted library paths.
+// Keep common code landmarks, without guessing a grammar or changing the text.
+fn basic(source: []const u8, lang: []const u8, out: *std.ArrayList(Range)) void {
+    const hashes = std.mem.eql(u8, lang, "python") or std.mem.eql(u8, lang, "bash") or std.mem.eql(u8, lang, "ruby") or std.mem.eql(u8, lang, "yaml");
+    var i: usize = 0;
+    while (i < source.len and out.items.len < 8192) {
+        const start = i;
+        const c = source[i];
+        i += 1;
+        const kind: Token = if ((hashes and c == '#') or (!hashes and std.mem.startsWith(u8, source[start..], "//"))) blk: {
+            i = std.mem.indexOfScalarPos(u8, source, i, '\n') orelse source.len;
+            break :blk .comment;
+        } else if (c == '"' or c == '\'' or c == '`') blk: {
+            while (i < source.len and source[i] != '\n') {
+                i += 1;
+                if (source[i - 1] == c) break;
+                if (source[i - 1] == '\\' and i < source.len) i += 1;
+            }
+            break :blk .string;
+        } else if (std.ascii.isAlphanumeric(c) or c == '_') blk: {
+            while (i < source.len and (std.ascii.isAlphanumeric(source[i]) or source[i] == '_')) i += 1;
+            if (std.ascii.isDigit(c)) break :blk .number;
+            const word = source[start..i];
+            for ([_][]const u8{ "const", "var", "let", "fn", "def", "if", "else", "for", "while", "switch", "try", "catch", "return", "this", "self", "function", "class", "import", "export", "int", "pub", "struct", "true", "false", "null" }) |k| {
+                if (std.mem.eql(u8, k, word)) break :blk .keyword;
+            }
+            if (i < source.len and source[i] == '(') break :blk .name;
+            continue;
+        } else continue;
+        out.append(gpa, .{ .start = @intCast(start), .end = @intCast(i), .kind = kind }) catch return;
+    }
 }
 
 // Borrowed until the next call.
@@ -51,14 +88,16 @@ fn colored(index: usize, source: []const u8) ?[]const Range {
     for (recent) |entry| if (entry) |c| {
         if (c.language == index and c.len == source.len and c.hash == hash) return c.ranges;
     };
-    const parser = ts.ts_parser_new() orelse return null;
-    defer ts.ts_parser_delete(parser);
-    if (!ts.ts_parser_set_language(parser, load(index) orelse return null)) return null;
-    // Don't remember a parse that ran out of time: the machine may be less busy next time.
-    const tree = parse(parser, source) orelse return null;
-    defer ts.ts_tree_delete(tree);
     var ranges: std.ArrayList(Range) = .empty;
-    collect(&ranges, tree, source.len);
+    if (load(index)) |grammar| {
+        const parser = ts.ts_parser_new() orelse return null;
+        defer ts.ts_parser_delete(parser);
+        if (!ts.ts_parser_set_language(parser, grammar)) return null;
+        // Don't remember a parse that ran out of time: the machine may be less busy next time.
+        const tree = parse(parser, source) orelse return null;
+        defer ts.ts_tree_delete(tree);
+        collect(&ranges, tree, source.len);
+    } else basic(source, grammarName(index), &ranges);
     const owned = ranges.toOwnedSlice(gpa) catch {
         ranges.deinit(gpa);
         return null;
@@ -128,7 +167,7 @@ fn load(index: usize) ?*const ts.TSLanguage {
         return grammar;
     }
     grammars[index] = .missing;
-    std.log.debug("no Tree-sitter grammar for {s}; its Markdown fences stay plain", .{name});
+    std.log.debug("no trusted Tree-sitter grammar for {s}; using basic colors", .{name});
     return null;
 }
 
@@ -293,7 +332,9 @@ fn parse(parser: *ts.TSParser, source: []const u8) ?*ts.TSTree {
     }, .{ .payload = &input, .progress_callback = Input.expired });
 }
 
-const Token = enum { keyword, string, number, comment, name };
+/// The last four look like others unless someone gives them a color.
+pub const Token = enum { keyword, string, number, comment, name, type, primitive, added, removed };
+pub const Colors = std.EnumArray(Token, ?Rgb);
 
 // Work directly from syntax nodes, without requiring a specific editor's
 // highlight queries, Lua predicates or injection support.
@@ -311,11 +352,11 @@ fn token(node: ts.TSNode, cursor: *ts.TSTreeCursor) ?Token {
         if (field != null and (std.mem.eql(u8, std.mem.span(field), "function") or std.mem.eql(u8, std.mem.span(field), "name"))) return .name;
     }
     return std.StaticStringMap(Token).initComptime(.{
-        .{ "keyword", .keyword },    .{ "primitive_type", .keyword },   .{ "builtin_type", .keyword },  .{ "tag_name", .keyword },
+        .{ "keyword", .keyword },    .{ "primitive_type", .primitive }, .{ "builtin_type", .primitive }, .{ "tag_name", .keyword },
         .{ "true", .number },        .{ "false", .number },             .{ "null", .number },           .{ "nil", .number },
         .{ "boolean", .number },     .{ "boolean_literal", .number },   .{ "boolean_scalar", .number }, .{ "bool_lit", .number },
         .{ "int_literal", .number }, .{ "char_literal", .string },      .{ "rune_literal", .string },   .{ "literal", .string },
-        .{ "addition", .string },    .{ "deletion", .name },            .{ "type_identifier", .name },  .{ "builtin_identifier", .name },
+        .{ "addition", .added },     .{ "deletion", .removed },         .{ "type_identifier", .type },  .{ "builtin_identifier", .name },
         .{ "command_name", .name },  .{ "property_identifier", .name }, .{ "attribute_name", .name },
     }).get(kind);
 }
@@ -323,12 +364,19 @@ fn token(node: ts.TSNode, cursor: *ts.TSTreeCursor) ?Token {
 fn palette(ctx: *gtk.StyleContext) std.EnumArray(Token, Rgb) {
     const fg = color(ctx, "view_fg_color", Rgb.of(0xcccccc));
     const bg = color(ctx, "view_bg_color", Rgb.of(0x222222));
+    const keyword = tint(ctx, "accent_color", fg, bg);
+    const string = tint(ctx, "success_color", fg, bg);
+    const name = tint(ctx, "error_color", fg, bg);
     return .init(.{
-        .keyword = tint(ctx, "accent_color", fg, bg),
-        .string = tint(ctx, "success_color", fg, bg),
+        .keyword = keyword,
+        .string = string,
         .number = tint(ctx, "warning_color", fg, bg),
-        .name = tint(ctx, "error_color", fg, bg),
+        .name = name,
         .comment = bg.mix(fg, 0.66),
+        .type = name,
+        .primitive = keyword,
+        .added = string,
+        .removed = name,
     });
 }
 
@@ -342,6 +390,19 @@ fn tint(ctx: *gtk.StyleContext, name: [*:0]const u8, fg: Rgb, bg: Rgb) Rgb {
 fn color(ctx: *gtk.StyleContext, name: [*:0]const u8, fallback: Rgb) Rgb {
     var rgba: gdk.RGBA = undefined;
     return if (ctx.lookupColor(name, &rgba) != 0) Rgb.fromRgba(&rgba) else fallback;
+}
+
+test "Basic syntax colors respect UTF-8 byte offsets and quoted comments" {
+    var ranges: std.ArrayList(Range) = .empty;
+    defer ranges.deinit(gpa);
+    const src = "def f(π): return 42, '#ok' # result";
+    basic(src, "python", &ranges);
+    const spans = ranges.items;
+    try std.testing.expectEqual(6, spans.len);
+    try std.testing.expectEqual(.name, spans[1].kind);
+    try std.testing.expectEqualStrings("42", src[spans[3].start..spans[3].end]);
+    try std.testing.expectEqual(.string, spans[4].kind);
+    try std.testing.expectEqual(.comment, spans[5].kind);
 }
 
 test "Markdown fence labels only select known grammars" {
@@ -364,16 +425,13 @@ test "Markdown GTK integration: Tree-sitter colors byte ranges without replacing
     defer attrs.unref();
     attrs.insert(pango.attrLineHeightNew(1.15));
     label.setAttributes(attrs);
-    highlight(label, source, "unknown");
+    highlight(label, source, "unknown", null);
     try std.testing.expect(label.getAttributes() == attrs);
     const large: [16385]u8 = @splat('x');
-    highlight(label, &large, "c");
+    highlight(label, &large, "c", null);
     try std.testing.expect(label.getAttributes() == attrs);
-    highlight(label, source, "c");
-    if (label.getAttributes() == attrs) {
-        // Distinguish a missing optional grammar from a failed highlighter.
-        return if (available("c")) error.MissingHighlight else error.SkipZigTest;
-    }
+    highlight(label, source, "c", null);
+    try std.testing.expect(label.getAttributes() != attrs);
     try std.testing.expectEqualStrings(source, std.mem.span(label.getText()));
     const list = label.getAttributes().?.toString();
     defer glib.free(list);
@@ -389,7 +447,7 @@ test "Markdown GTK integration: Tree-sitter colors byte ranges without replacing
     const text = long.items[0 .. long.items.len - 1 :0];
     label.setText(text);
     label.setAttributes(attrs);
-    highlight(label, text, "c");
+    highlight(label, text, "c", null);
     const all = label.getAttributes().?.toString();
     defer glib.free(all);
     const last = std.mem.findLast(u8, text, "return").?;

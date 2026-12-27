@@ -39,6 +39,7 @@ struct pane {
     int width, height;
     int viewport_width, viewport_height;
     double scale;
+    graphene_point_t origin;
     void (*blocked)(void *);
     void *blocked_data;
     bool (*dialog)(void *, bool);
@@ -69,6 +70,7 @@ static void configure_screen(struct pane *p, int width, int height) {
         g_warning("Could not resize the private browser output to %dx%d", width, height);
     wlr_output_state_finish(&state);
 }
+static void wake(struct pane *p);
 static void configure(struct pane *p) {
     if (!p->top || !p->top->base->initialized)
         return;
@@ -77,13 +79,34 @@ static void configure(struct pane *p) {
     int h = fixed ? p->viewport_height : gtk_widget_get_height(p->box);
     GtkNative *native = gtk_widget_get_native(p->pic);
     GdkSurface *outer = native ? gtk_native_get_surface(native) : NULL;
-    double s = outer && !fixed ? gdk_surface_get_scale(outer) : 1;
+    double s = outer ? gdk_surface_get_scale(outer) : 1;
+    if (fixed) {
+        // Render enough pixels for the fitted preview. Whole multiples keep
+        // the requested CSS dimensions exact; cap tiny previews at 4x.
+        double fit = MIN((double)gtk_widget_get_width(p->box) / w,
+                         (double)gtk_widget_get_height(p->box) / h);
+        s = CLAMP(ceil(fit * s), 1, 4);
+    }
     // A pane started in Kitty may not have had a GTK allocation yet.
     if (w < 1 || h < 1) {
         if (p->width)
             return;
         w = 1280;
         h = 900;
+    }
+    // Moving a split can change pixel alignment even on an idle page.
+    graphene_point_t origin = GRAPHENE_POINT_INIT(0, 0);
+    if (outer && !fixed && gtk_widget_compute_point(p->pic, GTK_WIDGET(native),
+            &GRAPHENE_POINT_INIT(0, 0), &origin)) {
+        double dx, dy;
+        gtk_native_get_surface_transform(native, &dx, &dy);
+        origin.x -= dx;
+        origin.y -= dy;
+    }
+    if (!graphene_point_equal(&origin, &p->origin) || p->scale != s) {
+        p->origin = origin;
+        p->layers = 0;
+        wake(p);
     }
     if (p->width == w && p->height == h && p->scale == s)
         return;
@@ -202,20 +225,37 @@ static void update_layer(struct wlr_surface *surface, int x, int y, void *data) 
     layer->index = frame->count;
     wlr_surface_send_frame_done(surface, &frame->when);
 }
+struct paint {
+    GtkSnapshot *snapshot;
+    struct pane *pane;
+};
 static void paint_layer(struct wlr_surface *surface, int x, int y, void *data) {
     struct layer *layer = surface->data;
     if (!layer->texture)
         return;
-    GtkSnapshot *snapshot = data;
+    struct paint *paint = data;
+    GtkSnapshot *snapshot = paint->snapshot;
+    struct pane *p = paint->pane;
     struct wlr_fbox src;
     wlr_surface_get_buffer_source_box(surface, &src);
     if (src.width <= 0 || src.height <= 0)
         return;
     double sx = surface->current.width / src.width, sy = surface->current.height / src.height;
+    double left = x - src.x * sx, top = y - src.y * sy;
+    // Chromium rounds its source to whole pixels. Don't stretch those pixels
+    // back across a fractional span, or filter them at a fractional offset.
+    double s = p->scale;
+    if ((!p->viewport_width || p->background) && s > 1 &&
+                 fabs(surface->current.width * s - src.width) < 1 &&
+                 fabs(surface->current.height * s - src.height) < 1) {
+        sx = sy = 1 / s;
+        left = round((p->origin.x + x) * s - src.x) / s - p->origin.x;
+        top = round((p->origin.y + y) * s - src.y) / s - p->origin.y;
+    }
     gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(x, y, surface->current.width,
                                                            surface->current.height));
     gtk_snapshot_append_texture(snapshot, layer->texture, &GRAPHENE_RECT_INIT(
-        x - src.x * sx, y - src.y * sy, gdk_texture_get_width(layer->texture) * sx,
+        left, top, gdk_texture_get_width(layer->texture) * sx,
         gdk_texture_get_height(layer->texture) * sy));
     gtk_snapshot_pop(snapshot);
 }
@@ -373,7 +413,8 @@ static gboolean tick(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
         if (frame.changed) {
             p->layers = frame.count;
             GtkSnapshot *snapshot = gtk_snapshot_new();
-            wlr_xdg_surface_for_each_surface(p->top->base, paint_layer, snapshot);
+            struct paint paint = {snapshot, p};
+            wlr_xdg_surface_for_each_surface(p->top->base, paint_layer, &paint);
             GdkPaintable *paintable = gtk_snapshot_free_to_paintable(snapshot,
                 &GRAPHENE_SIZE_INIT(p->target->current.width, p->target->current.height));
             gtk_picture_set_paintable(GTK_PICTURE(p->pic), paintable);

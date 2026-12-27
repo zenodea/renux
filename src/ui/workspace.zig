@@ -62,7 +62,7 @@ pub fn shownView(server: *Server, block_id: []const u8) ?*TermView {
 pub fn setShaded(on: bool) void {
     if (on == shaded) return;
     shaded = on;
-    for (every.items) |ws| for (ws.panes.items) |p| {
+    for (every.items) |ws| for ([_][]const Pane{ ws.panes.items, ws.kept.items }) |panes| for (panes) |p| {
         if (on) p.frame.addCssClass("shaded") else p.frame.removeCssClass("shaded");
     };
 }
@@ -119,6 +119,9 @@ const Pane = struct {
     /// Not placed yet: it starts slightly small and clear, then grows in.
     fresh: bool = true,
 };
+
+/// How many rip panes of other tabs stay ready.
+const max_kept = 8;
 
 const Backdrop = struct { layer_id: []u8, widget: *gtk.Widget };
 
@@ -243,6 +246,8 @@ pub const Workspace = struct {
     window_id: ?[]u8 = null,
     focused: ?[]u8 = null,
     panes: std.ArrayList(Pane) = .empty,
+    /// Panes of other tabs, hidden, the most recently left last.
+    kept: std.ArrayList(Pane) = .empty,
     dividers: std.ArrayList(Divider) = .empty,
     minimized: std.ArrayList(Minimized) = .empty,
     /// Where chips were put by hand, by layer.
@@ -385,6 +390,7 @@ pub const Workspace = struct {
             ws.snap = true;
         }
         if (window == null) ws.presentEmpty("No windows in this session", "New Window", "app.new-window");
+        ws.pruneKept();
         ws.empty.setVisible(@intFromBool(window == null));
         const w = window orelse return ws.clear();
         // The dividers are made again; one being dragged is found among them by its two sides.
@@ -586,6 +592,8 @@ pub const Workspace = struct {
     pub fn destroy(ws: *Workspace) void {
         if (std.mem.indexOfScalar(*Workspace, every.items, ws)) |i| _ = every.swapRemove(i);
         ws.clear();
+        for (ws.kept.items) |p| ws.discard(p);
+        ws.kept.deinit(gpa);
         if (ws.bg_idle != 0) _ = glib.Source.remove(ws.bg_idle);
         if (ws.tick != 0) {
             ws.root.removeTickCallback(ws.tick);
@@ -1127,6 +1135,60 @@ pub const Workspace = struct {
     }
 
     fn drop(ws: *Workspace, p: Pane) void {
+        if (!ws.setAside(p)) ws.discard(p);
+    }
+
+    /// A rip pane is put away as it is while another tab is open. Its page belongs to the pane, and
+    /// a new one would first have to ask rip for the whole conversation.
+    fn setAside(ws: *Workspace, p: Pane) bool {
+        if (p.term.rip == null or p.face != null or !ws.exists(p)) return false;
+        ws.kept.append(gpa, p) catch return false;
+        p.frame.setVisible(0);
+        p.term.putAway();
+        if (!ws.stillShown(p.block_id)) ws.server.parkTerminal(p.block_id);
+        if (ws.kept.items.len > max_kept) ws.discard(ws.kept.orderedRemove(0));
+        return true;
+    }
+
+    fn exists(ws: *Workspace, p: Pane) bool {
+        const session = ws.server.sessionView(p.term.session_id) orelse return false;
+        return session.windowOf(p.block_id) != null;
+    }
+
+    /// Lets go of the panes whose blocks closed while they were away.
+    fn pruneKept(ws: *Workspace) void {
+        var i: usize = 0;
+        while (i < ws.kept.items.len) {
+            if (ws.exists(ws.kept.items[i])) i += 1 else ws.discard(ws.kept.orderedRemove(i));
+        }
+    }
+
+    fn bringBack(ws: *Workspace, session_id: []const u8, block_id: []const u8, layer_id: []const u8, rect: view.Rect, bounds: ?view.Rect) bool {
+        const i = for (ws.kept.items, 0..) |p, i| {
+            if (std.mem.eql(u8, p.block_id, block_id)) break i;
+        } else return false;
+        ws.panes.ensureUnusedCapacity(gpa, 1) catch return false;
+        var p = ws.kept.orderedRemove(i);
+        // Its terminal would go on asking the session it was in.
+        if (!std.mem.eql(u8, p.term.session_id, session_id)) {
+            ws.discard(p);
+            return false;
+        }
+        settle(&p, layer_id, rect, bounds);
+        // It takes its place like a new one.
+        p.fresh = true;
+        p.alpha = 0;
+        p.vel = @splat(0);
+        p.minimizing_until = 0;
+        p.frame.removeCssClass("to-tray");
+        p.frame.setOpacity(0);
+        p.frame.setVisible(1);
+        ws.panes.appendAssumeCapacity(p);
+        p.term.bringBack();
+        return true;
+    }
+
+    fn discard(ws: *Workspace, p: Pane) void {
         if (blocks.View.of(p.term)) |b| b.retire();
         p.frame.unparent();
         if (!ws.stillShown(p.block_id)) ws.server.parkTerminal(p.block_id);
@@ -1147,27 +1209,31 @@ pub const Workspace = struct {
         }
     }
 
-    fn place(ws: *Workspace, session_id: []const u8, block_id: []const u8, layer_id: []const u8, rect: view.Rect, bounds: ?view.Rect) void {
+    fn settle(p: *Pane, layer_id: []const u8, rect: view.Rect, bounds: ?view.Rect) void {
         const floating = bounds != null;
+        p.rect = rect;
+        p.bounds = bounds orelse .{};
+        p.seen = true;
+        replace2(&p.layer_id, layer_id);
+        if (p.floating == floating) return;
+        p.floating = floating;
+        if (floating) p.frame.addCssClass("floating") else p.frame.removeCssClass("floating");
+        p.term.floating = floating;
+        p.term.widget().queueDraw();
+        p.grip.setVisible(@intFromBool(floating));
+    }
+
+    fn place(ws: *Workspace, session_id: []const u8, block_id: []const u8, layer_id: []const u8, rect: view.Rect, bounds: ?view.Rect) void {
         for (ws.panes.items) |*p| if (std.mem.eql(u8, p.block_id, block_id)) {
             // A floating layer being dragged here keeps its place until the server hears the drop.
             if (ws.draggingLayer(p.layer_id)) {
                 p.seen = true;
                 return;
             }
-            p.rect = rect;
-            p.bounds = bounds orelse .{};
-            p.seen = true;
-            replace2(&p.layer_id, layer_id);
-            if (p.floating != floating) {
-                p.floating = floating;
-                if (floating) p.frame.addCssClass("floating") else p.frame.removeCssClass("floating");
-                p.term.floating = floating;
-                p.term.widget().queueDraw();
-                p.grip.setVisible(@intFromBool(floating));
-            }
+            settle(p, layer_id, rect, bounds);
             return;
         };
+        if (ws.bringBack(session_id, block_id, layer_id, rect, bounds)) return;
         ws.addPane(session_id, block_id, layer_id, rect, bounds) catch {};
     }
 
@@ -1428,9 +1494,15 @@ pub const Workspace = struct {
                 if (tv == p.term) return 0;
                 from_pane = true;
             };
+            // A link or button on a page, such as the link that opened the new pane.
+            if (tv != p.term and f.isAncestor(p.frame) != 0 and !typesText(f)) from_pane = true;
         };
         if (from_pane) _ = target.grabFocus();
         return 0;
+    }
+
+    fn typesText(w: *gtk.Widget) bool {
+        return w.getAncestor(gtk.Text.getGObjectType()) != null or w.getAncestor(gtk.TextView.getGObjectType()) != null;
     }
 
     /// The card behind a joined layer is lit while one of its panes has the focus.
@@ -1691,7 +1763,7 @@ pub const Workspace = struct {
     }
 
     pub fn headersChanged(ws: *Workspace) void {
-        for (ws.panes.items) |p| p.title_row.setVisible(@intFromBool(show_headers));
+        for ([_][]const Pane{ ws.panes.items, ws.kept.items }) |panes| for (panes) |p| p.title_row.setVisible(@intFromBool(show_headers));
     }
 
     pub fn redraw(ws: *Workspace) void {
@@ -1703,7 +1775,7 @@ pub const Workspace = struct {
 
     /// The terminal font changed: every pane measures its cells again and refits.
     pub fn fontChanged(ws: *Workspace) void {
-        for (ws.panes.items) |p| p.term.fontChanged();
+        for ([_][]const Pane{ ws.panes.items, ws.kept.items }) |panes| for (panes) |p| p.term.fontChanged();
     }
 
     /// After reconnecting, sizes must be sent again.
@@ -2791,11 +2863,11 @@ const PaneArea = extern struct {
 
 /// Where a widget's corner sits on the screen's pixels, and how many of them a unit is: for
 /// placing edges between two pixels rather than inside one.
-const PixelGrid = struct {
+pub const PixelGrid = struct {
     origin: [2]f64 = .{ 0, 0 },
     scale: f64 = 1,
 
-    fn of(w: *gtk.Widget) PixelGrid {
+    pub fn of(w: *gtk.Widget) PixelGrid {
         var g: PixelGrid = .{};
         const native = w.getNative() orelse return g;
         if (native.getSurface()) |surface| g.scale = surface.getScale();
@@ -2810,7 +2882,7 @@ const PixelGrid = struct {
     }
 
     /// The pixel edge at or before a place, along x (0) or y (1).
-    fn down(g: PixelGrid, v: f64, axis: usize) f64 {
+    pub fn down(g: PixelGrid, v: f64, axis: usize) f64 {
         return @floor((v + g.origin[axis]) * g.scale + 0.001) / g.scale - g.origin[axis];
     }
 

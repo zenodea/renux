@@ -14,6 +14,8 @@ const passages = @import("passages.zig");
 const settings = @import("../../settings/settings.zig");
 const termview = @import("../../terminal/termview.zig");
 const draw = @import("../../util/draw.zig");
+const SoftEnd = @import("../shared/soft.zig").SoftEnd;
+const pane_cursor = @import("../rip/cursor.zig");
 const gpa = std.heap.c_allocator;
 const name = "md-reading-caret";
 
@@ -23,6 +25,14 @@ const State = struct {
     byte: c_int = 0,
     goal: ?f64 = null,
     last_motion: i64 = 0,
+    /// The rip pane this belongs to, where the cursor is the terminal's.
+    term: ?*termview.TermView = null,
+    selecting: bool = false,
+
+    /// `w` and `h`: the glyph's size, at the start of the caret's own area.
+    fn paneCursor(self: *const State, w: f64, h: f64) ?termview.PaneCursor {
+        return .resolve(self.term orelse return null, if (self.selecting) pane_cursor.hollow else pane_cursor.block, 0, 0, w, h);
+    }
 
     fn get(root: *gtk.Widget) ?*State {
         return @ptrCast(@alignCast(root.as(gobject.Object).getData(name)));
@@ -43,7 +53,7 @@ const State = struct {
         const obj = self.label.get() orelse return null;
         defer obj.unref();
         const label = gobject.ext.cast(gtk.Label, obj) orelse return null;
-        const w = label.as(gtk.Widget);
+        const w = passages.Figure.around(label) orelse label.as(gtk.Widget);
         if (w.isAncestor(root) == 0 or w.getMapped() == 0) return null;
         return Box.at(root, label, self.byte);
     }
@@ -63,8 +73,17 @@ pub const Box = struct {
     y: f64,
     width: f64,
     height: f64,
+    /// A figure as a whole, which has no letter to be at.
+    figure: bool = false,
 
-    fn at(root: *gtk.Widget, label: *gtk.Label, byte: c_int) ?Box {
+    pub fn at(root: *gtk.Widget, label: *gtk.Label, byte: c_int) ?Box {
+        if (label.as(gtk.Widget).getMapped() == 0) if (passages.Figure.around(label)) |figure| {
+            const w = figure.getFirstChild() orelse return null;
+            var x: f64 = 0;
+            var y: f64 = 0;
+            if (w.translateCoordinates(root, 0, 0, &x, &y) == 0) return null;
+            return .{ .label = label, .byte = 0, .line = 0, .x = x, .y = y, .width = @floatFromInt(w.getWidth()), .height = @floatFromInt(w.getHeight()), .figure = true };
+        };
         const layout = label.getLayout();
         var r: pango.Rectangle = undefined;
         layout.indexToPos(byte, &r);
@@ -85,6 +104,13 @@ pub const Box = struct {
             .width = if (r.f_width != 0) @abs(pixels(r.f_width)) else @max(2, pixels(r.f_height) * 0.35),
             .height = pixels(r.f_height),
         };
+    }
+
+    /// Where the passage begins on the page: a drawing goes before its caption.
+    pub fn top(box: Box, root: *gtk.Widget) f64 {
+        var y: f64 = 0;
+        const figure = passages.Figure.around(box.label) orelse return box.y;
+        return if (figure.translateCoordinates(root, 0, 0, null, &y) != 0) @min(y, box.y) else box.y;
     }
 
     fn onLine(root: *gtk.Widget, label: *gtk.Label, line: c_int, goal: ?f64) ?Box {
@@ -427,6 +453,26 @@ pub fn show(root: *gtk.Widget, enabled: bool) void {
     invalidate(root);
 }
 
+/// Draw it as the cursor of this rip pane.
+pub fn belongs(root: *gtk.Widget, term: *termview.TermView) void {
+    const s = State.get(root) orelse return;
+    s.term = term;
+}
+
+pub fn select(root: *gtk.Widget, selecting: bool) void {
+    const s = State.get(root) orelse return;
+    if (s.selecting == selecting) return;
+    s.selecting = selecting;
+    invalidate(root);
+}
+
+/// It blinks, or the pane got the keyboard or lost it.
+pub fn redraw(root: *gtk.Widget) void {
+    const s = State.get(root) orelse return;
+    const gutter = root.getAncestor(gtk.Overlay.getGObjectType()) orelse return;
+    if (s.enabled) if (layer(gutter)) |w| w.queueDraw();
+}
+
 fn pressed(click: *gtk.GestureClick, n: c_int, x: f64, y: f64, _: ?*anyopaque) callconv(.c) void {
     if (n != 1) return;
     const root = click.as(gtk.EventController).getWidget() orelse return;
@@ -452,11 +498,22 @@ fn invalidate(root: *gtk.Widget) void {
     cursor.queueDraw();
     gutter.queueAllocate();
     @import("../../ui/cursor_layer.zig").documentChanged(root);
+    if (State.get(root)) |s| if (s.term) |tv| {
+        if (s.enabled) pane_cursor.moved(tv);
+        pane_cursor.changed(tv);
+    };
 }
 
 fn content(overlay: *gtk.Overlay) ?*gtk.Widget {
-    const clamp = gobject.ext.cast(adw.Clamp, overlay.getChild() orelse return null) orelse return null;
-    return clamp.getChild();
+    const child = overlay.getChild() orelse return null;
+    if (gobject.ext.cast(adw.Clamp, child)) |clamp| return clamp.getChild();
+    // rip also keeps a floating Jump to latest button on its transcript overlay.
+    const scroll = SoftEnd.within(child) orelse return null;
+    const viewport = gobject.ext.cast(gtk.Viewport, scroll.getChild() orelse return null) orelse return null;
+    // It can be in a box that keeps it in the middle.
+    var page = viewport.getChild();
+    while (page) |w| : (page = w.getFirstChild()) if (State.get(w) != null) return w;
+    return null;
 }
 
 fn position(overlay: *gtk.Overlay, child: *gtk.Widget, rect: *gdk.Rectangle, _: ?*anyopaque) callconv(.c) c_int {
@@ -466,6 +523,7 @@ fn position(overlay: *gtk.Overlay, child: *gtk.Widget, rect: *gdk.Rectangle, _: 
     const s = State.get(root) orelse return 1;
     if (!s.enabled) return 1;
     const box = s.boxAt(root) orelse current(root) orelse return 1;
+    if (box.figure) return 1;
     var x: f64 = 0;
     var y: f64 = 0;
     if (root.translateCoordinates(overlay.as(gtk.Widget), box.x, box.y, &x, &y) == 0) return 1;
@@ -481,7 +539,11 @@ pub fn shaderCursor(root: *gtk.Widget, look: *@import("../../terminal/shader.zig
     const cursor = layer(gutter) orelse return null;
     const vp = root.getAncestor(gtk.Viewport.getGObjectType()) orelse return null;
     const box = s.boxAt(root) orelse return null;
-    if (cursor.getHeight() <= 1 or !box.visible(root, vp)) return null;
+    if (box.figure or cursor.getHeight() <= 1 or !box.visible(root, vp)) return null;
+    if (s.paneCursor(@floatFromInt(cursor.getWidth()), @floatFromInt(cursor.getHeight()))) |c| {
+        pane_cursor.describe(look, c, box.label);
+        return cursor;
+    }
     var fg: gdk.RGBA = undefined;
     box.label.as(gtk.Widget).getColor(&fg);
     look.cursor_visible = true;
@@ -501,6 +563,7 @@ fn paint(area: *gtk.DrawingArea, cr: *cairo.Context, w: c_int, h: c_int, _: ?*an
     const s = State.get(root) orelse return;
     if (!s.enabled or h <= 1) return;
     const box = s.boxAt(root) orelse return;
+    if (s.paneCursor(@floatFromInt(w), @floatFromInt(h))) |c| return pane_cursor.paint(cr, c, box);
     const prefs = &settings.current;
     var fg: gdk.RGBA = undefined;
     box.label.as(gtk.Widget).getColor(&fg);
@@ -530,7 +593,7 @@ fn paint(area: *gtk.DrawingArea, cr: *cairo.Context, w: c_int, h: c_int, _: ?*an
 // A line path includes even transparent backgrounds left after visual mode.
 // Draw the original shaped run instead, clipped by the caret's drawing area.
 // This keeps ligatures, font fallback and color emoji without painting markup.
-fn paintGlyph(cr: *cairo.Context, box: Box) void {
+pub fn paintGlyph(cr: *cairo.Context, box: Box) void {
     const layout = box.label.getLayout();
     const iter = layout.getIter();
     defer iter.free();
@@ -550,10 +613,9 @@ fn paintGlyph(cr: *cairo.Context, box: Box) void {
     }
 }
 
-pub fn attach(root: *gtk.Widget, _: *gtk.ScrolledWindow) void {
+/// Keep a search position even in views without a painted block cursor.
+pub fn track(root: *gtk.Widget) void {
     if (State.get(root) != null) return;
-    const gutter = root.getAncestor(gtk.Overlay.getGObjectType()) orelse return;
-    const overlay = gobject.ext.cast(gtk.Overlay, gutter) orelse return;
     const s = gpa.create(State) catch return;
     s.* = .{};
     s.label.init(null);
@@ -563,6 +625,19 @@ pub fn attach(root: *gtk.Widget, _: *gtk.ScrolledWindow) void {
     click.as(gtk.EventController).setPropagationPhase(.capture);
     _ = gtk.GestureClick.signals.pressed.connect(click, ?*anyopaque, &pressed, null, .{});
     root.addController(click.as(gtk.EventController));
+}
+
+/// The page moved under an overlay that stays where it is. Take the caret along.
+fn scrolled(_: *gtk.Adjustment, overlay: *gtk.Overlay) callconv(.c) void {
+    const s = State.get(content(overlay) orelse return) orelse return;
+    if (s.enabled) overlay.as(gtk.Widget).queueAllocate();
+}
+
+pub fn attach(root: *gtk.Widget, scroll: *gtk.ScrolledWindow) void {
+    if (State.get(root) != null) return;
+    const gutter = root.getAncestor(gtk.Overlay.getGObjectType()) orelse return;
+    const overlay = gobject.ext.cast(gtk.Overlay, gutter) orelse return;
+    track(root);
     if (layer(gutter) != null) return invalidate(root);
     const area = gtk.DrawingArea.new();
     area.as(gtk.Widget).setCanTarget(0);
@@ -570,6 +645,10 @@ pub fn attach(root: *gtk.Widget, _: *gtk.ScrolledWindow) void {
     area.setDrawFunc(&paint, null, null);
     _ = gtk.Overlay.signals.get_child_position.connect(overlay, ?*anyopaque, &position, null, .{});
     overlay.addOverlay(area.as(gtk.Widget));
+    // Around the page, and not in it as in a Markdown pane.
+    if (overlay.as(gtk.Widget).isAncestor(scroll.as(gtk.Widget)) != 0) return;
+    overlay.setClipOverlay(area.as(gtk.Widget), 1);
+    _ = gtk.Adjustment.signals.value_changed.connect(scroll.getVadjustment(), *gtk.Overlay, &scrolled, overlay, .{});
 }
 
 test "Markdown block cursor paints glyphs but not Pango backgrounds" {

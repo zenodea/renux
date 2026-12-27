@@ -528,7 +528,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         initial = next(r for r in requests if r.startswith('/size/'))
 
         def size_menu():
-            click(px=1063, py=75)
+            click(px=1021, py=75)
             time.sleep(.25)
 
         def choose_size(index, width, height):
@@ -558,8 +558,8 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         size_menu()
         for _ in range(5):
             key('Tab')
-        for value in ('590', '702'):
-            if value == '702':
+        for index, value in enumerate(('590', '702')):
+            if index:
                 key('Tab')
             key('Control_L', 'a')
             for digit in value:
@@ -597,7 +597,7 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         wait('desktop Chromium handoff', Path('desktop-urls').exists)
         expected = f'http://127.0.0.1:{httpd.server_port}/visual'
         assert Path('desktop-urls').read_text().strip() == expected
-        click(px=1021, py=75)
+        click(px=982, py=75)
         wait('default browser handoff', Path('default-urls').exists)
         assert Path('default-urls').read_text().strip() == expected
         action('page', denied=True)
@@ -631,17 +631,26 @@ printf '%s\\n' "$@" >> {shlex.quote(str(root / 'default-urls'))}
         point['revision'] = action('visual')['revision']
         assert action('scroll_at', **point, dy=250)['ok']
         wait('visual wheel', lambda: '/moved' in requests)
-        key('F12')
+        click(px=1063, py=75)  # DevTools, beside the viewport picker.
         wait('docked DevTools', lambda: not color('178167', y=535))
-        wait('terminal paused for DevTools', lambda: 'Ctrl+L URL' not in rex('capture', '-b', block))
+        action('page', denied=True)
+        key('Control_L', 'Shift_L', 'u')
+        wait('Kitty with DevTools', lambda: color('178167', y=55) and not color('178167', y=535))
+        time.sleep(1)  # Chromium paints the dock before the extension confirms it.
+        key('F12')
+        wait('Kitty without DevTools', lambda: color('178167', y=535))
+        rex('block', 'send', '-b', block, '\x1b[24~')
+        wait('terminal F12', lambda: not color('178167', y=535))
+        key('Control_L', 'Shift_L', 'u')
+        wait('native with DevTools', lambda: not color('178167', y=55))
         time.sleep(1)
         action('page', denied=True)
-        key('F12')
+        click(px=1063, py=75)
         wait('return from DevTools', lambda: color('178167', y=535))
         time.sleep(.5)
         access('control')
         assert action('page')['mode'] == 'control'
-        wait('stream resumed after DevTools', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
+        wait('stream available after DevTools', lambda: 'Ctrl+L URL' in rex('capture', '-b', block))
         # A second Rex client can use the same running tab before any local toggle.
         rex('block', 'send', '-b', block, 'k')
         wait('Rex terminal input under GTK', lambda: '/typed' in requests)

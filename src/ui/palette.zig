@@ -72,6 +72,7 @@ const Does = union(enum) {
     app: usize,
     /// For the graphical editor in the focused pane.
     nvim: enum { toggle, preview },
+    rip,
 };
 
 const Item = struct {
@@ -132,6 +133,9 @@ pub const Palette = struct {
         _ = gtk.SearchEntry.signals.stop_search.connect(p.entry, *Palette, &stop, p, .{});
         _ = adw.Dialog.signals.closed.connect(p.dialog, *Palette, &closed, p, .{});
 
+        if (p.focused()) |tv| if (tv.rip != null) {
+            p.add("Toggle rip graphical view", "rip", "Ctrl+Shift+F12", "agent terminal gui fallback", .rip);
+        };
         if (p.editor() != null) {
             p.add("Toggle Nvim graphical view", "Neovim", "", "terminal gui fallback", .{ .nvim = .toggle });
             p.add("Preview current Markdown buffer", "Neovim", "", "nvim follow unsaved split", .{ .nvim = .preview });
@@ -164,6 +168,7 @@ pub const Palette = struct {
             .rex => |name| name,
             .app => |i| local[i].action,
             .nvim => |command| @tagName(command),
+            .rip => "toggle-rip",
         };
         const hay = try filterdialog.searchText(gpa, &.{ title, name, category, words });
         errdefer gpa.free(hay);
@@ -226,6 +231,9 @@ pub const Palette = struct {
             switch (it.does) {
                 .rex => |name| if (p.server) |server| p.runRex(server, name),
                 .app => |i| p.app.as(gio.ActionGroup).activateAction(local[i].action["app.".len..].ptr, null),
+                .rip => if (p.focused()) |tv| {
+                    if (tv.rip) |r| r.toggle();
+                },
                 .nvim => |command| if (p.server) |server| {
                     if (p.editor()) |e| switch (command) {
                         .toggle => e.toggle(),
@@ -239,9 +247,13 @@ pub const Palette = struct {
     }
 
     fn editor(p: *Palette) ?*@import("../blocks/nvim/block.zig").Editor {
+        return (p.focused() orelse return null).editor;
+    }
+
+    fn focused(p: *Palette) ?*@import("../terminal/termview.zig").TermView {
         const tv = (@import("cursor_layer.zig").current orelse return null)() orelse return null;
         if (tv.server != p.server or !std.mem.eql(u8, p.session_id, tv.session_id) or !std.mem.eql(u8, p.block_id orelse return null, tv.block_id)) return null;
-        return tv.editor;
+        return tv;
     }
 
     fn runRex(p: *Palette, server: *Server, name: []const u8) void {

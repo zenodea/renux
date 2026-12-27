@@ -1,0 +1,26 @@
+.rip-view .rip-menu.rip-vocab { padding-bottom: 18px; }
+.rip-view .rip-vocab .rip-secondary { font-size: 0.93em; }
+.rip-view .rip-vocab-dot { min-width: 5px; min-height: 5px; border-radius: 5px; background-color: alpha(@accent_color, 0.75); }
+.rip-view .rip-vocab button.rip-term { min-height: 28px; padding: 1px 11px; border-radius: 9px; font-weight: normal; }
+.rip-view .rip-vocab button.rip-term:hover { background-color: alpha(@view_fg_color, 0.06); }
+.rip-view .rip-vocab button.rip-term.picked { background-color: alpha(@accent_bg_color, 0.18); font-weight: 600; }
+.rip-view .rip-vocab button.rip-term.picked:hover { background-color: alpha(@accent_bg_color, 0.24); }
+.rip-view .rip-vocab-about { padding: 13px 15px; border-radius: 11px; background-color: alpha(@view_fg_color, 0.04); }
+.rip-view .rip-vocab-name { font-size: 1.1em; font-weight: 600; }
+/* As large as the messages, though the rest of the card has the letters of a menu. */
+.rip-view .rip-vocab-text { font-size: 1.11em; line-height: 1.23; }
+.rip-view .rip-vocab-page { padding: 6px 12px 10px; }
+.rip-view .rip-vocab-nothing { padding: 6px 12px 12px; color: @renux_secondary; }
+.rip-view .rip-vocab-part { font-size: 0.93em; color: @renux_secondary; }
+.rip-view .rip-vocab label link { color: mix(@accent_color, @view_fg_color, 0.2); text-decoration-line: underline; text-decoration-color: alpha(@accent_color, 0.45); }
+.rip-view .rip-vocab label link:hover { text-decoration-color: @accent_color; }
+.rip-view .rip-vocab button.rip-vocab-pill { min-height: 26px; padding: 1px 13px; border-radius: 8px; font-weight: 600; background-color: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-vocab button.rip-vocab-pill:hover { color: @accent_fg_color; background-color: @accent_bg_color; }
+.rip-view .rip-vocab-coming { animation: rip-listening 950ms ease-in-out infinite alternate; }
+.rip-view .rip-turn-a { animation: rip-turn-a 130ms ease-out; }
+.rip-view .rip-turn-b { animation: rip-turn-b 130ms ease-out; }
+@keyframes rip-turn-a { from { opacity: 0; } }
+@keyframes rip-turn-b { from { opacity: 0; } }
+.rip-view .rip-vocab-head { min-height: 30px; }
+.rip-view .rip-vocab undershoot.bottom { background: linear-gradient(to top, mix(@view_bg_color, @view_fg_color, 0.055), alpha(mix(@view_bg_color, @view_fg_color, 0.055), 0) 22px); }
+.rip-view .rip-vocab-about undershoot.bottom { background: linear-gradient(to top, mix(@view_bg_color, @view_fg_color, 0.093), alpha(mix(@view_bg_color, @view_fg_color, 0.093), 0) 22px); }

@@ -24,8 +24,16 @@ class NativeSetup(unittest.TestCase):
         rex.call.return_value = {'creators': [creator]}
         advertised = runpy.run_path(HELPER)['Rex'].advertised
         self.assertTrue(advertised(rex))
-        creator['availability']['state'] = 'unavailable'
+        creator['flavors'].pop()
         self.assertFalse(advertised(rex))
+        with patch.dict(advertised.__globals__, selected=lambda: {'Markdown'}):
+            self.assertTrue(advertised(rex))
+        with patch.dict(advertised.__globals__, selected=lambda: {'Nvim', 'Yazi'}):
+            self.assertFalse(advertised(rex))
+            creator['flavors'][0]['flavor'] = 'dev.renux.nvim.editor'
+            self.assertTrue(advertised(rex))
+            creator['availability']['state'] = 'unavailable'
+            self.assertFalse(advertised(rex))
 
     def test_editor_save_at_publish_and_rollback_boundary(self):
         module = runpy.run_path(HELPER)

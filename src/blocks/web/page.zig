@@ -16,7 +16,6 @@ var module: ?*anyopaque = null;
 
 pub const Page = struct {
     pub const Access = enum { private, observe, control };
-    pub const View = enum { native, kitty, inspector };
 
     owner: ?*Browser = null,
     root: *gtk.Widget,
@@ -41,7 +40,8 @@ pub const Page = struct {
     elsewhere: bool = true,
     blank: bool = true,
     access: Access = .private,
-    view: View = .native,
+    kitty: bool = false,
+    inspecting: bool = false,
     viewport: Size = .{},
     resize: *const fn (*gtk.Widget, c_int, c_int) callconv(.c) void,
     inspector_pending: bool = false,
@@ -50,6 +50,9 @@ pub const Page = struct {
     guid: [:0]const u8 = "",
     ready: bool = false,
     received_bytes: i64 = 0,
+    /// A link that is on its way to a tab of its own, and the tab once it was sent there.
+    link: [:0]const u8 = "",
+    link_tab: ?i64 = null,
 
     pub fn create(id: []const u8, retry: bool) ?*Page {
         if (!@import("build_options").chromium) return null;
@@ -129,24 +132,45 @@ pub const Page = struct {
         if (p.guid.len != 0) gpa.free(p.guid);
         if (p.url.len != 0) gpa.free(p.url);
         if (p.title.len != 0) gpa.free(p.title);
+        if (p.link.len != 0) gpa.free(p.link);
         gpa.destroy(p);
     }
     pub fn native(p: *const Page) bool {
-        return p.view == .native and !p.inspector_pending and !p.dialog;
+        return !p.kitty and !p.inspecting and !p.inspector_pending and !p.dialog;
     }
-    pub fn toggle(p: *Page, view: View) void {
-        if (p.stopped or p.dialog or p.inspector_pending or (p.view != view and p.view != .native)) return;
+    pub fn toggle(p: *Page, view: enum { kitty, inspector }) void {
+        if (p.stopped or p.dialog) return;
         switch (view) {
             // The terminal stream belongs to the block, not the local view.
-            .kitty => p.view = if (p.view == .kitty) .native else .kitty,
+            .kitty => p.kitty = !p.kitty,
             .inspector => {
+                if (p.inspector_pending) return;
                 p.inspector_pending = true;
                 p.access = .private;
                 p.send(.{ .op = "inspector" });
             },
-            .native => unreachable,
         }
         if (p.owner) |b| b.sync();
+    }
+    /// Opens a link in a tab of its own, so that the page which is there stays.
+    pub fn visit(p: *Page, url: []const u8) void {
+        replace(&p.link, url);
+        p.link_tab = null;
+        // Chromium starts with a blank tab.
+        if (p.active != null and !p.blank) p.send(.{ .op = "newTab" });
+        p.follow();
+    }
+    /// Takes the link to the blank tab, as soon as there is one.
+    fn follow(p: *Page) void {
+        const tab = p.active orelse return;
+        if (p.link.len == 0) return;
+        if (p.link_tab == null and p.blank) {
+            p.link_tab = tab;
+            p.send(.{ .op = "navigate", .url = p.link, .tabId = tab });
+        } else if (p.link_tab != null and (p.link_tab != tab or !p.blank)) {
+            replace(&p.link, "");
+            p.link_tab = null;
+        }
     }
     pub fn send(p: *Page, command: anytype) void {
         if (p.closed or p.stopped or p.owner == null) return;
@@ -206,14 +230,14 @@ pub const Page = struct {
             if (p.owner) |b| b.findResult(json.str(msg, "text") orelse "", json.boolean(msg, "matched") orelse false);
             return;
         } else if (std.mem.eql(u8, event, "inspector")) {
-            p.view = if (json.boolean(msg, "active") orelse return) .inspector else .native;
+            p.inspecting = json.boolean(msg, "active") orelse return;
             p.inspector_pending = false;
             p.access = .private;
         } else if (std.mem.eql(u8, event, "agent")) {
             p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
             p.available = json.boolean(msg, "available") orelse true;
             p.elsewhere = json.boolean(msg, "elsewhere") orelse true;
-            if (!p.available or p.inspector_pending or p.view == .inspector or p.dialog) p.access = .private;
+            if (!p.available or p.inspector_pending or p.inspecting or p.dialog) p.access = .private;
         } else if (std.mem.eql(u8, event, "download")) {
             const state = json.str(msg, "state") orelse return;
             p.ready = std.mem.eql(u8, state, "ready");
@@ -240,6 +264,7 @@ pub const Page = struct {
             p.loading = json.boolean(msg, "loading") orelse false;
             p.back = json.boolean(msg, "back") orelse false;
             p.forward = json.boolean(msg, "forward") orelse false;
+            p.follow();
         } else return;
         if (p.owner) |b| b.sync();
     }
@@ -255,12 +280,19 @@ test "Kitty switches the local view immediately without changing the Agent grant
     var p: Page = .{ .root = undefined, .resize = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
     p.access = .control;
     p.toggle(.kitty);
-    try std.testing.expect(p.view == .kitty and p.access == .control);
+    try std.testing.expect(p.kitty and p.access == .control);
     p.toggle(.kitty);
     try std.testing.expect(p.native() and p.access == .control);
     p.toggle(.inspector);
     p.toggle(.kitty);
-    try std.testing.expect(p.inspector_pending and p.view != .kitty and p.access == .private);
+    try std.testing.expect(p.inspector_pending and p.kitty and p.access == .private);
+    p.inspector_pending = false;
+    p.inspecting = true;
+    p.toggle(.kitty);
+    try std.testing.expect(!p.kitty and p.inspecting and !p.native());
+    p.toggle(.kitty);
+    p.toggle(.inspector);
+    try std.testing.expect(p.kitty and p.inspector_pending);
 }
 
 test "a detached pane can finish a local dialog but cannot open one" {
@@ -272,6 +304,35 @@ test "a detached pane can finish a local dialog but cannot open one" {
     p.dialog = true;
     try std.testing.expect(Page.onDialog(&p, false));
     try std.testing.expect(!p.dialog and p.queued.items.len != 0);
+}
+
+test "a link goes to a blank tab once, and only when Chromium has one" {
+    var p: Page = .{ .root = undefined, .resize = undefined, .child = undefined, .input = undefined, .output = undefined, .cancel = undefined };
+    var owner: Browser = undefined;
+    p.owner = &owner;
+    defer p.queued.deinit(gpa);
+    defer p.writing.deinit(gpa);
+    try p.writing.append(gpa, '\n'); // Keep the commands buffered.
+    p.visit("https://example.org/a");
+    try std.testing.expectEqual(0, p.queued.items.len);
+    p.active = 7;
+    p.follow();
+    p.follow();
+    try std.testing.expectEqualStrings("{\"op\":\"navigate\",\"url\":\"https://example.org/a\",\"tabId\":7}\n", p.queued.items);
+    p.blank = false;
+    p.follow();
+    try std.testing.expectEqualStrings("", p.link);
+    p.queued.clearRetainingCapacity();
+    p.visit("https://example.org/b");
+    p.follow();
+    try std.testing.expectEqualStrings("{\"op\":\"newTab\"}\n", p.queued.items);
+    p.active = 8;
+    p.blank = true;
+    p.follow();
+    try std.testing.expect(std.mem.endsWith(u8, p.queued.items, "\"https://example.org/b\",\"tabId\":8}\n"));
+    p.blank = false;
+    p.follow();
+    try std.testing.expect(p.link.len == 0 and p.link_tab == null);
 }
 
 test "tab cycling uses Chromium order and wraps both ways" {

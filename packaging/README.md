@@ -7,13 +7,15 @@ submodule, the [Linux build dependencies](../README.md) including wlroots 0.20, 
 
 ```sh
 export RENUX_PREFIX="$(mktemp -d)"
-zig build -Doptimize=ReleaseFast -p "$RENUX_PREFIX"
+zig build -Dall -Doptimize=ReleaseFast -p "$RENUX_PREFIX"
 ```
 
 The packager copies only the expected files, never the entire prefix. Update the list in
 `scripts/package-linux.py` when changing Browser or plugin files. Both package types
 include `renux`, `renux-single`, Browser and the Rex plugin. They do not install or
-configure Rex, bundle a browser profile or modify user settings.
+configure Rex, bundle a browser profile or modify user settings. The [rip block](../docs/blocks/rip.md)
+shares the Markdown rendering helpers. The `rip` executable is installed separately on
+the Rex host; a version without live view support runs in the terminal.
 
 ## Extractable archive (Arch Linux)
 

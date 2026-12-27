@@ -80,6 +80,7 @@ class Toolbar:
         self.inspecting = False
         self.dialog = False
         self.inspector_change = asyncio.Event()
+        self.inspector_lock = asyncio.Lock()
         self.downloads = downloads.Downloads(home / 'Downloads', emit, self.send)
         self.writer = None
         self.reconnecting = False
@@ -131,7 +132,7 @@ class Toolbar:
                              elsewhere=self.actions.elsewhere))
 
     def start_sharing(self):
-        if self.actions.available and not self.inspecting and not self.dialog and self.mirroring is None:
+        if self.actions.available and not self.dialog and self.mirroring is None:
             self.mirroring = asyncio.create_task(self.share())
 
     async def share(self):
@@ -142,14 +143,17 @@ class Toolbar:
                 await self.send(dict(op='navigate', url=initial_url, tabId=self.active))
             await self.send(dict(op='sharing', stream=self.session))
 
-        async def navigate(command):
+        async def terminal_command(command):
+            if command['op'] == 'inspector':
+                await self.inspect()
+                return
             await self.surface.kitty_navigate()
             await self.send(dict(command, stream=self.session, tabId=self.active))
 
-        while not self.inspecting and not self.dialog:
+        while not self.dialog:
             self.session += 1
             try:
-                await mirror.run(self.block, self.surface, navigate, started, initial=self.starting)
+                await mirror.run(self.block, self.surface, terminal_command, started, initial=self.starting)
             except (OSError, RuntimeError, ValueError, asyncio.IncompleteReadError):
                 pass
             finally:
@@ -165,10 +169,15 @@ class Toolbar:
             self.mirroring = None
 
     async def inspect(self):
+        # The toolbar and terminal share one Chromium confirmation event.
+        async with self.inspector_lock:
+            if not self.dialog:
+                await self.toggle_inspector()
+
+    async def toggle_inspector(self):
         self.inspecting = True  # Remain private until the extension confirms closure.
         self.inspector_change.clear()
         await self.access('private')
-        await self.stop_sharing()
         try:
             await self.surface.inspector()
             # The extension page's port, not the keypress, confirms DevTools.
@@ -177,7 +186,7 @@ class Toolbar:
         except (OSError, RuntimeError):
             if self.inspecting:
                 await self.emit(dict(event='inspector', active=True))
-                await self.emit(dict(event='error', message='Cannot confirm DevTools state. Sharing is paused until DevTools closes.'))
+                await self.emit(dict(event='error', message='Cannot confirm DevTools state. Agent access stays private until DevTools closes.'))
 
     async def receive(self, server):
         loop = asyncio.get_running_loop()
@@ -237,10 +246,6 @@ class Toolbar:
             self.inspecting = msg['active']
             self.inspector_change.set()
             await self.access('private')
-            if self.inspecting:
-                await self.stop_sharing()
-            else:
-                self.start_sharing()
         if msg['event'] == 'state':
             if not msg.get('blank') or self.active not in (None, msg['active']):
                 self.starting = False

@@ -12,6 +12,8 @@ pub const Listener = struct {
     finished: *const fn (*anyopaque, ?[]const u8, []const u8) void,
     /// Told the file's whole path once Rex has found it, before any of it arrives.
     located: ?*const fn (*anyopaque, []const u8) void = null,
+    /// Rex's terminal downloads reject plugin-owned PTYs.
+    rip: bool = false,
 };
 var active: std.ArrayList(*Download) = .empty;
 
@@ -40,6 +42,7 @@ pub const Download = struct {
     socket: ?*ws.Socket = null,
     bytes: std.ArrayList(u8) = .empty,
     expected: u64 = 0,
+    generation: ?[]u8 = null,
     welcomed: bool = false,
     done: bool = false,
     timer: c_uint = 0,
@@ -82,6 +85,7 @@ pub const Download = struct {
         // Data and message are borrowed only for this callback.
         d.listener.finished(d.listener.ctx, if (success) d.bytes.items else null, detail);
         d.bytes.deinit(gpa);
+        if (d.generation) |gen| gpa.free(gen);
         gpa.free(d.sid);
         gpa.free(d.bid);
         gpa.free(d.path);
@@ -110,12 +114,46 @@ pub const Download = struct {
             .err => return d.finish(false, "Couldn't attach to the file's session"),
             .ok => {},
         }
+        if (d.listener.rip) return d.requestPreview();
         const id = glib.uuidStringRandom();
         defer glib.free(id);
         var buf: [48]u8 = undefined;
         const ref = std.fmt.bufPrint(&buf, "download:{s}", .{std.mem.span(id)}) catch unreachable;
         d.ctl.?.call("com.superlogical.terminal.download_begin", .{ .session_id = d.sid, .block_id = d.bid, .args = .{ .ref = ref, .path = json.Text{ .bytes = d.path } } }, control.Callback.of(Download, d, reserved));
     }
+    fn requestPreview(d: *Download) void {
+        d.ctl.?.call("block.method", .{ .session_id = d.sid, .block_id = d.bid, .method = "preview", .args = .{
+            .path = json.Text{ .bytes = d.path },
+            .offset = d.bytes.items.len,
+        } }, control.Callback.of(Download, d, previewPart));
+    }
+
+    fn previewPart(d: *Download, result: control.Result) void {
+        if (d.done) return;
+        if (result == .err) return d.finish(false, "Preview needs a linked, non-hidden project file up to 16 MiB");
+        const bad = "File changed or preview data was incomplete";
+        const size = json.int(result.ok, "total") orelse return d.finish(false, bad);
+        const gen = json.str(result.ok, "generation") orelse return d.finish(false, bad);
+        const data = json.str(result.ok, "data") orelse return d.finish(false, bad);
+        if (size < 0 or size > limit or gen.len == 0 or gen.len > 96) return d.finish(false, bad);
+        if (d.generation) |first| {
+            if (size != d.expected or !std.mem.eql(u8, first, gen)) return d.finish(false, bad);
+        } else {
+            const path = json.str(result.ok, "path") orelse return d.finish(false, bad);
+            if (!std.fs.path.isAbsolutePosix(path) or path.len > 4096 or std.mem.indexOfScalar(u8, path, 0) != null) return d.finish(false, bad);
+            d.generation = gpa.dupe(u8, gen) catch return d.finish(false, bad);
+            d.expected = @intCast(size);
+            if (d.listener.located) |tell| tell(d.listener.ctx, path);
+        }
+        const decoder = std.base64.standard.Decoder;
+        const n = decoder.calcSizeForSlice(data) catch return d.finish(false, bad);
+        if (n != @min(144 * 1024, d.expected - d.bytes.items.len)) return d.finish(false, bad);
+        const chunk = d.bytes.addManyAsSlice(gpa, n) catch return d.finish(false, "Not enough memory for this preview");
+        decoder.decode(chunk, data) catch return d.finish(false, bad);
+        if (d.expected == d.bytes.items.len) return d.finish(true, "");
+        d.requestPreview();
+    }
+
     fn reserved(d: *Download, result: control.Result) void {
         if (d.done) return;
         const payload = switch (result) {

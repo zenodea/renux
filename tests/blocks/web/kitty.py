@@ -64,12 +64,18 @@ async def permissions():
         await asyncio.wait_for(live.wait(), 1)
         surface.dialog_done.assert_awaited_once()
         assert toolbar.actions.mode == 'private'
-        # A missed inspector confirmation is not evidence DevTools closed.
-        await toolbar.inspect()
+        # A missing DevTools confirmation locks out the Agent, not the terminal.
         await toolbar.access('control')
-        toolbar.start_sharing()
-        assert toolbar.actions.mode == 'private' and toolbar.mirroring is None
+        session = toolbar.mirroring
+        await run.call_args.args[2](dict(op='inspector'))
+        surface.inspector.assert_awaited_once()
+        await toolbar.access('control')
+        assert toolbar.actions.mode == 'private' and toolbar.mirroring is session
+        for active in (True, False):
+            await toolbar.handle(dict(event='inspector', active=active))
+            assert toolbar.actions.mode == 'private' and toolbar.mirroring is session
         assert run.await_count == 2
+        await toolbar.stop_sharing()
         assert sum(c.args[0]['op'] == 'navigate' for c in toolbar.send.await_args_list) == 1
 
         # The PTY can appear after the user has navigated or restarted a crashed browser.
@@ -202,6 +208,9 @@ async def exercise(legacy):
         assert [call.args for call in surface.key.await_args_list] == [(30, True), (2, True)]
         assert [call.args for call in surface.point.await_args_list] == [(4, 8, 640, 368, 0), (636, 360, 640, 368, 100)]
         assert [call.args[0] for call in send.await_args_list] == [dict(op='navigate', url='https://example.org/'), dict(op='reload')]
+        await input_bytes(b'\x1b[24~')
+        await until(lambda: send.await_count == 3)
+        send.assert_awaited_with(dict(op='inspector'))
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await until(lambda: block.pending.endswith(terminal._LEAVE))
@@ -210,7 +219,7 @@ async def exercise(legacy):
         assert b'still private' not in block.pending
         for event in (['agentAccess', 'control'], ['key', 116], ['point', -1, 1, 80, 24, 0]):
             await mirror._dispatch(event, surface, send)
-        assert send.await_count == surface.key.await_count == surface.point.await_count == 2
+        assert send.await_count == 3 and surface.key.await_count == surface.point.await_count == 2
         task = asyncio.create_task(mirror.run(bid, surface, send, started))
         await until(lambda: started.await_count == 2)
         started.assert_awaited_with(None)

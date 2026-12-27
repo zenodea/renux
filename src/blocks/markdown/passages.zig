@@ -9,6 +9,7 @@ const gobject = @import("gobject");
 const pango = @import("pango");
 const caret = @import("caret.zig");
 const Place = @import("drafts.zig").Place;
+const Quoted = @import("math.zig").Quoted;
 const gpa = std.heap.c_allocator;
 
 pub const Mark = struct {
@@ -21,7 +22,7 @@ pub const Mark = struct {
 
 /// Borrowed until the selection or document changes. Copy before editing.
 /// `start` is the first selected byte of `label`.
-pub const Selection = struct { label: *gtk.Label, last: *gtk.Label, start: u32, quote: []const u8, context: []const u8 };
+pub const Selection = struct { label: *gtk.Label, last: *gtk.Label, start: u32, end: u32, quote: []const u8, context: []const u8 };
 
 const Fold = struct { expander: *gtk.Expander, parent: ?*const Fold };
 const Passage = struct {
@@ -32,8 +33,10 @@ const Passage = struct {
     offsets: ?[]const u32 = null,
     offset: usize = 0,
     attrs: ?*pango.AttrList = null,
+    /// The whole of a figure.
+    figure: ?*gtk.Widget = null,
 
-    fn byte(self: Passage, pos: usize) u32 {
+    pub fn byte(self: Passage, pos: usize) u32 {
         return if (self.offsets) |map| map[pos] else @intCast(pos);
     }
 
@@ -43,36 +46,109 @@ const Passage = struct {
     }
 };
 
+/// A formula, a diagram or a drawing in a terminal's view. It is read and commented on as one thing,
+/// by the text that the terminal has for it.
+pub const Figure = struct {
+    const key = "renux-figure";
+    const lights = [_][:0]const u8{ "lit1", "lit2", "lit3", "lit4", "lit5", "lit6" };
+    name: [:0]const u8,
+    text: []u8,
+    /// Its caption, or its source, which is out of sight while the picture shows.
+    label: *gtk.Label,
+    /// Where `text` begins in the caption.
+    from: ?u32,
+
+    pub fn set(root: *gtk.Widget, label: *gtk.Label, name: [:0]const u8, text: []const u8, from: ?u32) void {
+        if (text.len == 0 or !std.unicode.utf8ValidateSlice(text)) return;
+        const f = gpa.create(Figure) catch return;
+        f.* = .{ .name = name, .text = gpa.dupe(u8, text) catch return gpa.destroy(f), .label = label, .from = from };
+        root.as(gobject.Object).setDataFull(key, f, &free);
+        label.as(gobject.Object).setData(key, root);
+    }
+
+    fn free(data: ?*anyopaque) callconv(.c) void {
+        const f: *Figure = @ptrCast(@alignCast(data.?));
+        gpa.free(f.text);
+        gpa.destroy(f);
+    }
+
+    fn get(root: *gtk.Widget) ?*const Figure {
+        if (gobject.ext.cast(gtk.Label, root) != null) return null;
+        return @ptrCast(@alignCast(root.as(gobject.Object).getData(key)));
+    }
+
+    /// The figure that this label belongs to.
+    pub fn around(label: *gtk.Label) ?*gtk.Widget {
+        return @ptrCast(@alignCast(label.as(gobject.Object).getData(key)));
+    }
+
+    /// What to call it in place of a source that nobody sees.
+    pub fn unseen(label: *gtk.Label) ?[:0]const u8 {
+        const f = get(around(label) orelse return null) orelse return null;
+        return if (f.from == null) f.name else null;
+    }
+
+    /// The label of the figure at this place.
+    fn at(root: *gtk.Widget, x: f64, y: f64) ?*gtk.Label {
+        var w = root.pick(x, y, .{});
+        while (w) |here| : (w = here.getParent()) {
+            if (here == root) break;
+            if (get(here)) |f| return f.label;
+        }
+        return null;
+    }
+
+    fn light(root: *gtk.Widget, number: ?usize) void {
+        for (lights) |class| root.removeCssClass(class.ptr);
+        if (number) |n| root.addCssClass(lights[(n -| 1) % lights.len].ptr);
+    }
+};
+
 // Materialize reading order once per action, not once per annotation. GtkExpander
 // unparents its body when closed: paint it too, but don't select hidden content.
 pub const Page = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     items: std.ArrayList(Passage) = .empty,
     context: []const u8 = "",
-    mode: enum { reading, matching, all } = .reading,
+    /// `quoting` is `reading` with each formula as `math.Quoted` has it and with the figures.
+    /// `painted` is `all` with the figures.
+    mode: enum { reading, quoting, matching, all, painted } = .reading,
     joined: std.ArrayList(u8) = .empty,
 
     pub fn collect(page: *Page, w: *gtk.Widget, fold: ?*const Fold) !void {
+        if (w.getVisible() != 0) try page.enter(w, fold);
+    }
+
+    fn enter(page: *Page, w: *gtk.Widget, fold: ?*const Fold) anyerror!void {
         const a = page.arena.allocator();
-        if (w.getVisible() == 0 or excluded(w)) return;
+        if (excluded(w)) return;
+        const open_only = page.mode == .reading or page.mode == .quoting;
+        // Search also looks into what is closed, which may be hidden as well.
+        // A drag must not copy text from in there.
+        if (gobject.ext.cast(gtk.Revealer, w)) |panel| if (panel.getRevealChild() == 0) {
+            if (open_only) return;
+            return page.enter(panel.getChild() orelse return, fold);
+        };
+        if (page.mode == .quoting or page.mode == .matching or page.mode == .painted) if (Figure.get(w)) |f| {
+            if (open_only and fold != null) return;
+            const map = try a.alloc(u32, f.text.len + 1);
+            for (map, 0..) |*to, i| to.* = if (f.from) |from| from + @as(u32, @intCast(i)) else 0;
+            var offsets: ?[]const u32 = map;
+            const text = if (page.mode == .matching) try normalized(a, f.text, &offsets) else f.text;
+            return page.add(.{ .label = f.label, .text = text, .context = page.context, .fold = fold, .offsets = offsets, .figure = w });
+        };
         if (gobject.ext.cast(gtk.Label, w)) |label| {
             if (label.getSelectable() == 0) return;
             const raw = std.mem.span(label.getText());
             var offsets: ?[]const u32 = null;
-            const text = if (page.mode == .matching) try normalized(a, raw, &offsets) else raw;
+            const text = switch (page.mode) {
+                .reading, .all, .painted => raw,
+                .quoting => try Quoted.expand(a, label, raw, &offsets),
+                .matching => try normalized(a, try Quoted.expand(a, label, raw, &offsets), &offsets),
+            };
             if (w.hasCssClass("md-heading") != 0) page.context = text;
-            if (text.len == 0 or (page.mode == .reading and fold != null)) return;
-            if (page.mode == .matching and page.joined.items.len != 0) try page.joined.append(a, ' ');
-            try page.items.append(a, .{
-                .label = label,
-                .text = text,
-                .context = page.context,
-                .fold = fold,
-                .offsets = offsets,
-                .offset = page.joined.items.len,
-            });
-            if (page.mode == .matching) try page.joined.appendSlice(a, text);
-            return;
+            if (text.len == 0 or (open_only and fold != null)) return;
+            return page.add(.{ .label = label, .text = text, .context = page.context, .fold = fold, .offsets = offsets });
         }
         if (gobject.ext.cast(gtk.Expander, w)) |e| {
             const child = e.getChild() orelse return;
@@ -83,6 +159,14 @@ pub const Page = struct {
         }
         var next = w.getFirstChild();
         while (next) |child| : (next = child.getNextSibling()) try page.collect(child, fold);
+    }
+
+    fn add(page: *Page, passage: Passage) !void {
+        const a = page.arena.allocator();
+        if (page.mode == .matching and page.joined.items.len != 0) try page.joined.append(a, ' ');
+        try page.items.append(a, passage);
+        page.items.items[page.items.items.len - 1].offset = page.joined.items.len;
+        if (page.mode == .matching) try page.joined.appendSlice(a, passage.text);
     }
 
     const Hit = struct { passages: []Passage, first: usize, start: u32, end: u32 };
@@ -129,7 +213,7 @@ pub const Page = struct {
 
     // As in the host: the noted match while there are as many as before, else
     // the only one left. Never guess after a live edit.
-    fn find(page: *Page, mark: Mark) ?Hit {
+    pub fn find(page: *Page, mark: Mark) ?Hit {
         var it = page.matches(mark.quote, mark.context) orelse return null;
         var result: ?Hit = null;
         var n: usize = 0;
@@ -171,6 +255,7 @@ pub fn unfold(root: *gtk.Widget, label: *gtk.Label) void {
 
 /// Match visible text across hard breaks and runs of whitespace. Pango ranges
 /// still refer to byte offsets in the original UTF-8, not the compact string.
+/// If `text` has offsets of its own already, the new ones include them.
 fn normalized(a: std.mem.Allocator, text: []const u8, offsets: ?*?[]const u32) ![]const u8 {
     const view = try std.unicode.Utf8View.init(text);
     var it = view.iterator();
@@ -190,12 +275,15 @@ fn normalized(a: std.mem.Allocator, text: []const u8, offsets: ?*?[]const u32) !
             len += 1;
             space = null;
         }
-        if (map) |m| m[len] = @intCast(pos);
+        if (map) |m| @memset(m[len..][0..bytes.len], @intCast(pos));
         @memcpy(buf[len..][0..bytes.len], bytes);
         len += bytes.len;
     }
     if (map) |m| {
         m[len] = @intCast(space orelse text.len);
+        if (offsets.?.*) |before| for (m[0 .. len + 1]) |*at| {
+            at.* = before[at.*];
+        };
         offsets.?.* = m[0 .. len + 1];
     }
     return buf[0..len];
@@ -277,7 +365,10 @@ const Painted = struct {
         if (state.selection) |span| {
             const list = pango.AttrList.copy(under) orelse pango.AttrList.new();
             defer list.unref();
-            highlight(list, span, adw.StyleManager.getDefault().getAccentColor(), 0.42);
+            // As strong as GTK draws the selection of one label.
+            var accent: gdk.RGBA = undefined;
+            if (label.as(gtk.Widget).getStyleContext().lookupColor("accent_bg_color", &accent) == 0) adw.StyleManager.getDefault().getAccentColor().toRgba(&accent);
+            highlight(list, span, accent, 0.3);
             label.setAttributes(list);
         } else {
             label.setAttributes(under);
@@ -312,9 +403,7 @@ fn channel(value: f32) u16 {
     return @intFromFloat(@round(value * 65535));
 }
 
-fn highlight(list: *pango.AttrList, span: Span, accent: adw.AccentColor, alpha: f32) void {
-    var color: gdk.RGBA = undefined;
-    accent.toRgba(&color);
+fn highlight(list: *pango.AttrList, span: Span, color: gdk.RGBA, alpha: f32) void {
     for ([_]*pango.Attribute{
         pango.attrBackgroundNew(channel(color.f_red), channel(color.f_green), channel(color.f_blue)),
         pango.attrBackgroundAlphaNew(channel(alpha)),
@@ -328,7 +417,7 @@ fn highlight(list: *pango.AttrList, span: Span, accent: adw.AccentColor, alpha: 
 /// Overlay only background and alpha. Keep the renderer's line heights,
 /// syntax colors and inline/link markup; replace the list once per label.
 pub fn paint(root: *gtk.Widget, marks: []const Mark) void {
-    var page: Page = .{ .mode = if (marks.len == 0) .all else .matching };
+    var page: Page = .{ .mode = if (marks.len == 0) .painted else .matching };
     defer page.arena.deinit();
     page.collect(root, null) catch return;
     for (marks) |mark| {
@@ -342,7 +431,9 @@ pub fn paint(root: *gtk.Widget, marks: []const Mark) void {
             const start = if (i == 0) match.start else p.byte(0);
             const end = if (i + 1 == match.passages.len) match.end else p.byte(p.text.len);
             state.ranges.append(gpa, .{ .start = start, .end = end, .number = mark.number, .first = i == 0 }) catch continue;
-            highlight(p.attrs.?, .{ .start = start, .end = end }, palette[(mark.number -| 1) % palette.len], if (mark.sent) 0.18 else 0.28);
+            var color: gdk.RGBA = undefined;
+            palette[(mark.number -| 1) % palette.len].toRgba(&color);
+            highlight(p.attrs.?, .{ .start = start, .end = end }, color, if (mark.sent) 0.18 else 0.28);
         }
     }
     for (page.items.items) |p| {
@@ -350,6 +441,7 @@ pub fn paint(root: *gtk.Widget, marks: []const Mark) void {
         if (state.review) |review| review.unref() else if (p.attrs == null) continue;
         state.review = p.attrs;
         if (p.attrs == null) state.ranges.clearRetainingCapacity();
+        if (p.figure) |w| Figure.light(w, if (state.ranges.getLastOrNull()) |range| range.number else null);
         state.apply(p.label);
     }
 }
@@ -360,7 +452,7 @@ pub fn markers(root: *gtk.Widget, marks: []const Mark, out: []?*gtk.Widget) void
     @memset(out, null);
     const count = @min(out.len, marks.len);
     if (count == 0) return;
-    var page: Page = .{ .mode = .all };
+    var page: Page = .{ .mode = .painted };
     defer page.arena.deinit();
     page.collect(root, null) catch return;
     for (page.items.items) |p| {
@@ -372,6 +464,21 @@ pub fn markers(root: *gtk.Widget, marks: []const Mark, out: []?*gtk.Widget) void
             }
         }
     }
+}
+
+/// Where the painted passage with this number begins.
+pub fn anchor(root: *gtk.Widget, number: usize) ?struct { at: *gtk.Widget, byte: u32 } {
+    var page: Page = .{ .mode = .painted };
+    defer page.arena.deinit();
+    page.collect(root, null) catch return null;
+    for (page.items.items) |p| {
+        const state = Painted.get(p.label) orelse continue;
+        for (state.ranges.items) |range| if (range.first and range.number == number) {
+            const hidden = p.figure != null and p.label.as(gtk.Widget).getMapped() == 0;
+            return .{ .at = if (hidden) p.figure.? else p.label.as(gtk.Widget), .byte = range.start };
+        };
+    }
+    return null;
 }
 
 fn excluded(w: *gtk.Widget) bool {
@@ -387,6 +494,11 @@ pub fn pickedLabel(root: *gtk.Widget, x: f64, y: f64) ?*gtk.Label {
         if (w == root) break;
     }
     return if (label != null and label.?.getSelectable() != 0) label else null;
+}
+
+/// The same, also for a figure, which has no words to pick.
+pub fn pickedPassage(root: *gtk.Widget, x: f64, y: f64) ?*gtk.Label {
+    return pickedLabel(root, x, y) orelse Figure.at(root, x, y);
 }
 
 /// Coordinates are relative to the rendered content root. With an empty marks
@@ -543,6 +655,7 @@ pub fn selected(root: *gtk.Widget) ?Selection {
     if (listener) |s| if (s.range(root, items)) |range| {
         var first: ?Passage = null;
         var start: u32 = 0;
+        var end: u32 = 0;
         var last: *gtk.Label = undefined;
         s.quote.clearRetainingCapacity();
         for (items, 0..) |p, i| {
@@ -554,15 +667,42 @@ pub fn selected(root: *gtk.Widget) ?Selection {
                 start = part.start;
             }
             last = p.label;
+            end = part.end;
             s.quote.appendSlice(gpa, p.text[part.start..part.end]) catch return null;
         }
         const p = first orelse return null;
-        return .{ .label = p.label, .last = last, .start = start, .quote = s.quote.items, .context = p.context };
+        return .{ .label = p.label, .last = last, .start = start, .end = end, .quote = s.quote.items, .context = p.context };
     };
     const u = Unit.native(items) orelse return null;
     if (listener) |s| s.cursor.set(items, u);
     const p = items[u.i];
-    return .{ .label = p.label, .last = p.label, .start = u.span.start, .quote = p.text[u.span.start..u.span.end], .context = p.context };
+    return .{ .label = p.label, .last = p.label, .start = u.span.start, .end = u.span.end, .quote = p.text[u.span.start..u.span.end], .context = p.context };
+}
+
+/// The selection as a comment has to quote it, with every formula it touches whole and as in
+/// `math.Quoted`. The text belongs to `a`.
+pub fn quoted(a: std.mem.Allocator, root: *gtk.Widget, s: Selection) !Selection {
+    var page: Page = .{ .mode = .quoting };
+    defer page.arena.deinit();
+    try page.collect(root, null);
+    var result = s;
+    result.start = Quoted.begin(s.label, s.start);
+    var quote: std.ArrayList(u8) = .empty;
+    var inside = false;
+    for (page.items.items) |p| {
+        if (p.label == s.label) {
+            inside = true;
+            result.context = try a.dupe(u8, p.context);
+        } else if (inside) try quote.append(a, '\n');
+        if (inside) for (p.text, 0..) |b, i| {
+            const at = p.byte(i);
+            if (p.label == s.last and at >= s.end) break;
+            if (p.label != s.label or at >= result.start) try quote.append(a, b);
+        };
+        if (p.label == s.last) break;
+    }
+    result.quote = quote.items;
+    return result;
 }
 
 // Pango already knows each language's sentence boundaries. Count in characters
@@ -796,13 +936,13 @@ pub fn restore(root: *gtk.Widget) void {
     u.select(items[u.i].label);
 }
 
-const Point = struct {
+pub const Point = struct {
     x: f64,
     y: f64,
 
     // Store pointer positions in surface space: the document moves underneath
     // a stationary pointer during autoscroll.
-    fn relative(self: Point, w: *gtk.Widget) ?Point {
+    pub fn relative(self: Point, w: *gtk.Widget) ?Point {
         const native = w.getNative() orelse return null;
         var dx: f64 = 0;
         var dy: f64 = 0;
@@ -1226,4 +1366,50 @@ test "Markdown passages keep native selection, links, styles and folded matches"
     try std.testing.expect(folded.as(gobject.Object).getData(original) == null);
     try std.testing.expect(locate(root, mark) == folded.as(gtk.Widget));
     try std.testing.expect(expander.getExpanded() != 0);
+}
+
+test "Markdown GTK integration: comments quote formulas as the other side shows them" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    adw.init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const text = "A **map** \\(C_i\\) — and <  $\\pi_{pk}$.\n\n- $x$ \\\\(is) $5";
+    const page = @import("renderer.zig").renderWith(text, .{ .plain_quotes = true });
+    window.setChild(page);
+    const label = gobject.ext.cast(gtk.Label, page.getFirstChild().?).?;
+    const shown = std.mem.span(label.getText());
+    try std.testing.expectEqualStrings("A map Ci — and <  πpk.", shown);
+
+    var quoting: Page = .{ .mode = .quoting };
+    defer quoting.arena.deinit();
+    try quoting.collect(page, null);
+    try std.testing.expectEqual(2, quoting.items.items.len);
+    try std.testing.expectEqualStrings("A map (C_i) — and <  $\\pi_{pk}$.", quoting.items.items[0].text);
+    try std.testing.expectEqualStrings("$x$ \\(is) $5", quoting.items.items[1].text);
+    const formula: u32 = @intCast(std.mem.find(u8, shown, "Ci").?);
+    try std.testing.expectEqual(formula, Quoted.begin(label, formula + 1));
+    try std.testing.expectEqual(formula + 2, Quoted.begin(label, formula + 2));
+
+    paint(page, &.{.{ .quote = "(C_i) — and < $\\pi_{pk}$", .number = 1 }});
+    const range = (Painted.get(label) orelse return error.NotFound).ranges.items[0];
+    try std.testing.expectEqualStrings("Ci — and <  πpk", shown[range.start..range.end]);
+    try std.testing.expectEqual(formula, anchor(page, 1).?.byte);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const selection: Selection = .{ .label = label, .last = label, .start = formula + 1, .end = @intCast(shown.len - 2), .quote = "", .context = "" };
+    const quote = try quoted(arena.allocator(), page, selection);
+    try std.testing.expectEqualStrings("(C_i) — and <  $\\pi_{pk}$", quote.quote);
+    try std.testing.expectEqual(formula, quote.start);
+
+    // The Markdown host knows a few symbols, also in the heading that a comment is under.
+    const document = @import("renderer.zig").renderWith("# Area $x_i^2$\n\n" ++ text, .{});
+    window.setChild(document);
+    const body = gobject.ext.cast(gtk.Label, document.getFirstChild().?.getNextSibling().?).?;
+    const note = try quoted(arena.allocator(), document, .{ .label = body, .last = body, .start = selection.start, .end = selection.end, .quote = "", .context = "" });
+    try std.testing.expectEqualStrings("(C_i) — and <  π_{pk}", note.quote);
+    try std.testing.expectEqualStrings("Area x_i²", note.context);
+    try std.testing.expectEqual(Place{ .occurrence = 1, .occurrences = 1 }, placeOf(document, note));
+    paint(document, &.{.{ .quote = note.quote, .context = note.context, .number = 1 }});
+    try std.testing.expectEqual(formula, anchor(document, 1).?.byte);
 }

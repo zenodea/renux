@@ -1,0 +1,55 @@
+.rip-view .rip-head { margin: 6px 0 4px; font-size: 0.91em; color: @renux_secondary; }
+.rip-view .rip-head button.flat { min-height: 30px; min-width: 18px; border-radius: 9px; padding: 1px 4px; font-weight: 500; }
+.rip-view .rip-head button:hover { color: @view_fg_color; background: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-head button.active, .rip-view .rip-tools button.active { color: @accent_color; background-color: alpha(@accent_bg_color, 0.16); opacity: 1; }
+.rip-view .rip-head button.notify { color: @accent_color; }
+.rip-view .rip-composer button.flat.rip-mic { min-height: 30px; padding: 0 8px; }
+.rip-view button.rip-mic.listening { color: @error_color; background-color: alpha(@error_color, 0.12); }
+.rip-view .rip-tools button.pulsing image { animation: rip-listening 950ms ease-in-out infinite alternate; }
+@keyframes rip-listening { from { opacity: 0.55; } to { opacity: 1; } }
+.rip-view .rip-composer { margin: 6px 0 12px; }
+.rip-view .rip-shortcuts { margin-top: 6px; color: @renux_secondary; font-size: 0.88em; }
+.rip-view .rip-prompt { padding: 12px 10px 10px; border-radius: 14px; border: 1px solid @renux_stroke; background: alpha(@view_fg_color, 0.032); transition: border-color 100ms ease-out, background-color 100ms ease-out; }
+.pane-card.focused .rip-view .rip-prompt { border-color: alpha(@accent_color, 0.38); }
+.rip-view .rip-prompt:hover { border-color: alpha(@view_fg_color, 0.40); }
+.rip-view button.flat { transition: color 100ms ease-out, background-color 100ms ease-out, opacity 100ms ease-out; }
+.pane-card .rip-view .rip-prompt.normal { border-color: alpha(@warning_color, 0.52); }
+.pane-card .rip-view .rip-prompt.visual { border-color: alpha(@purple_2, 0.7); background-color: alpha(@purple_2, 0.05); }
+.rip-view .rip-activity { font-size: 0.92em; margin: 3px 5px; }
+.rip-view .rip-tools, .rip-view .rip-activity, .rip-view .rip-secondary { color: @renux_secondary; }
+.rip-view .rip-tools, .rip-view .rip-reading-bar, .rip-view .rip-menu { font-size: 0.9em; }
+.rip-view button.flat:focus-visible { outline: 2px solid @accent_color; outline-offset: -2px; }
+.rip-view .rip-composer button.flat { min-height: 28px; min-width: 18px; padding: 1px 6px; border-radius: 8px; font-weight: 500; }
+.rip-view .rip-composer button.rip-at { font-size: 1.15em; }
+.rip-view .rip-composer button.flat:hover { color: @view_fg_color; background: alpha(@view_fg_color, 0.08); }
+.rip-view .rip-composer button.flat:active { background: alpha(@view_fg_color, 0.15); }
+.rip-view .rip-prompt button.rip-action { min-width: 30px; min-height: 30px; padding: 0; border-radius: 8px; }
+.rip-view .rip-prompt button.rip-action:disabled { background: alpha(@view_fg_color, 0.06); color: @renux_secondary; }
+.rip-view .rip-prompt button.rip-action:not(:disabled) { color: @accent_fg_color; background: @accent_bg_color; }
+.rip-view .rip-prompt button.rip-action:hover { background: mix(@accent_bg_color, @view_fg_color, 0.12); }
+.rip-view .rip-prompt button.rip-action:active { background: mix(@accent_bg_color, @view_fg_color, 0.24); }
+.rip-view .rip-prompt button.rip-action.rip-stop:not(:disabled) { background: transparent; box-shadow: inset 0 0 0 1px @renux_stroke; color: @view_fg_color; }
+.rip-view .rip-prompt button.rip-action.rip-stop:hover { background: alpha(@error_color, 0.12); color: @error_color; }
+/* A card that comes out from under the prompt, whose shadow falls on it. */
+.rip-view .rip-menu { background: linear-gradient(to top, alpha(black, 0.5), alpha(black, 0.18) 7px, transparent 18px), mix(@view_bg_color, @view_fg_color, 0.055); border: 1px solid @renux_stroke; border-bottom: none; border-radius: 13px 13px 0 0; padding: 8px 8px 14px; }
+.rip-view .rip-activity { transition: opacity 100ms ease-out; }
+.rip-view .under-menu .rip-activity { opacity: 0; }
+.rip-view .under-menu .rip-tools button:disabled { filter: none; opacity: 1; }
+.rip-view .rip-menu undershoot, .rip-view .rip-menu overshoot { background: none; box-shadow: none; }
+.rip-view .rip-menu .heading { margin-left: 10px; }
+.rip-view .rip-menu.alone { background: mix(@view_bg_color, @view_fg_color, 0.055); padding-bottom: 8px; }
+.rip-view .rip-ask { margin: 6px 0 8px; }
+.rip-view .rip-ask .rip-command { padding: 9px 10px; border-radius: 8px; background: @view_bg_color; font-size: 1em; }
+.rip-view .rip-ask .rip-reason { margin: 0 10px; color: @renux_secondary; }
+.rip-view .rip-menu button .rip-secondary { font-weight: 400; }
+.rip-view .rip-menu .rip-name { margin: 0 0 0 10px; font-weight: 700; }
+.rip-view .rip-help { margin: 5px 8px 4px; color: @renux_secondary; }
+.rip-view .rip-menu button.rip-selected { background: alpha(@accent_bg_color, 0.18); }
+.rip-view .rip-menu button.rip-selected:hover { background: alpha(@accent_bg_color, 0.24); }
+.rip-view .rip-context, .rip-view .rip-context trough, .rip-view .rip-context progress { min-height: 5px; border-radius: 3px; }
+.rip-view .rip-context trough { min-width: 52px; background: alpha(@view_fg_color, 0.16); }
+.rip-view .rip-context progress { background: @accent_color; }
+.rip-view .nearly .rip-context progress { background: @warning_color; }
+.rip-view .full .rip-context progress { background: @error_color; }
+.rip-view .nearly label { color: @warning_color; }
+.rip-view .full label { color: @error_color; }

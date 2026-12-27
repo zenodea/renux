@@ -16,6 +16,7 @@ pub const Kind = enum {
     markdown,
     system,
     web,
+    rip,
 
     pub fn info(kind: Kind) *const Block {
         return &all[@backingInt(kind)];
@@ -38,7 +39,7 @@ pub const Kind = enum {
 
 /// The first four visible entries are the main tiles. Markdown opens from a
 /// document or preview request, not as an empty pane.
-pub const picker = [_]Kind{ .terminal, .yazi, .nvim, .web, .files, .viewer, .lazygit, .system };
+pub const picker = [_]Kind{ .terminal, .rip, .nvim, .web, .yazi, .files, .viewer, .lazygit, .system };
 
 pub const Icon = enum { terminal, folder, eye, monitor, program };
 
@@ -62,6 +63,7 @@ pub const all = [_]Block{
     .{ .kind = .markdown, .name = "Markdown", .flavor = markdown_flavor, .plugin_only = true },
     .{ .kind = .system, .name = "System", .icon = .monitor, .flavor = "dev.renux.system.monitor" },
     .{ .kind = .web, .name = "Browser", .flavor = web_flavor, .plugin_only = true },
+    .{ .kind = .rip, .name = "rip", .flavor = "dev.renux.rip.agent" },
 };
 
 comptime {

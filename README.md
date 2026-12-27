@@ -37,6 +37,8 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
   their paths. See [file transfers](docs/file-transfers.md).
 - **Peek at files.** Ctrl+click a file path to preview it, local or remote: code, pictures or
   PDFs. See [file previews](docs/file-preview.md).
+- **Open links beside your work.** Ctrl+click a web link to open it in a
+  [Browser pane](docs/blocks/browser.md#open-a-link) on the right.
 - **Download from a remote pane.** Copy a remote file or folder to your Downloads folder
   straight from its peek.
 - **Remote development links.** Ctrl+click a `localhost` link in a remote pane and Renux forwards
@@ -56,7 +58,7 @@ and please report them as [issues](https://github.com/zenodea/renux/issues).
 
 ## Installing
 
-You need a Rex server to connect to. **Browser is included in Renux on Linux.** To open one,
+You need a Rex server to connect to. **The Linux release packages include Browser.** To open one,
 connect to a local Rex server, open the sidebar menu and choose **New Block… → Browser**.
 Renux uses your installed Chromium. It won’t start the browser until you open a Browser pane.
 
@@ -92,7 +94,7 @@ Python with `msgpack`, and Chromium as a fallback if it isn't already on your PA
 
 ### Build from source on Linux
 
-1. Install Zig 0.17, `pkg-config` and the development files below. You'll also need
+1. Install Zig 0.17, `pkg-config` and the development files below. Only Browser needs
    [wlroots **0.20** and its renderer dependencies](docs/blocks/browser.md#build-and-check).
    Some distribution releases don't package that version yet. For local Browser panes install
    native `chromium` or `chromium-browser`, Python 3.11+ and a compatible Rex CLI and server.
@@ -111,6 +113,20 @@ Python with `msgpack`, and Chromium as a fallback if it isn't already on your PA
    cd renux
    zig build -Doptimize=ReleaseFast -p ~/.local
    ```
+
+   **Optional Rex blocks** — add any combination of `-Dnvim`, `-Dyazi`, `-Dlazygit`,
+   `-Dsystem`, `-Drip`, `-Dmarkdown` and `-Dchromium` (Browser, Linux only) to the build command above.
+
+   ```sh
+   zig build                         # No blocks (default)
+   zig build -Dnvim -Dyazi           # Just Nvim and Yazi
+   zig build -Dall                   # Everything
+   zig build -Dall -Dchromium=false  # Everything except Browser
+   ```
+
+   These examples install into `zig-out/`. Add `-p ~/.local` to install there instead.
+   When removing blocks, use a fresh install directory: Zig doesn't delete files from
+   previous builds or change existing Rex registrations.
 
 3. Start Renux from your applications menu, or run `renux`. With Rex installed on this
    computer, it connects to the Rex server here, and starts it if it isn't running. Otherwise
@@ -196,13 +212,13 @@ of a new window, or both. Use your usual split or new-window binding, then click
 or move with `h` `j` `k` `l` or the arrow keys. `Enter` opens the selection and `Esc`
 cancels without creating anything, even while a chosen split is still opening.
 
-The default local Linux picker puts Terminal, Yazi, Nvim and Browser first. **More blocks**
-contains File Browser, Viewer, Lazygit and System. Markdown opens from a preview or a
+The default local Linux picker puts Terminal, rip, Nvim and Browser first. **More blocks**
+contains Yazi, File Browser, Viewer, Lazygit and System. Markdown opens from a preview or a
 [Rex command](docs/blocks/markdown.md), not from the picker.
 
 The visibility switches only change the picker. Agents, Rex commands and explicit
 launches can still open hidden blocks. Hide everything to skip the picker and open a
-terminal. Yazi, Nvim and Lazygit run on the Rex host and must be installed there.
+terminal. Yazi, Nvim, rip and Lazygit run on the Rex host and must be installed there.
 If Chromium is missing, Browser is grayed out. Reopen the picker after installing it. Remote hosts can
 show the same running Browser through Kitty but cannot start a native Browser here.
 File Browser and Viewer use Rex's own blocks.
@@ -212,10 +228,18 @@ Renux’s navigation controls, address bar and Agent panel.
 Use `Ctrl+L` for the address bar, `Ctrl+T` for a new tab and `Ctrl+W` to close a tab.
 The **same running page** streams automatically to attached Rex terminals using
 Kitty graphics. `Ctrl+Shift+U` switches your local view without interrupting
-other clients. `F12` opens Chromium DevTools and pauses the stream.
+other clients. `F12` toggles Chromium DevTools in both views. Attached terminals
+can see DevTools and, with input access, use its console.
 Agent commands start Private and reset on tab switches or DevTools.
 Switching workspaces keeps the page open. Each pane uses a temporary profile,
 not your desktop profile. Closing the pane discards that session.
+
+**rip** opens the [coding agent](docs/blocks/rip.md) with a native conversation,
+expandable tool calls, figures and diffs. Click the prompt or press `i` to type.
+Press `]` in Normal mode to read and comment on passages, and use **Chat** to watch
+agents and open project messages and task decisions. Press
+`Ctrl+Shift+F12` to switch between the graphical view and rip's terminal. Both show
+the same agent, including its current response and unsent draft.
 
 **Nvim** opens a [native graphical editor](docs/blocks/nvim.md)
 when the Rex host runs the updated plugin with Python `msgpack`. It uses the host's
@@ -242,7 +266,7 @@ to resize text and `Ctrl+0` to reset it. See [reading shortcuts](docs/blocks/mar
 
 The [Rex block plugin](docs/blocks/README.md#native-blocks) is required for Browser, Markdown
 and for `rex block call` methods such as reading a live Neovim selection, following edits
-in a preview, or querying system metrics. Without the plugin, Nvim, Yazi, Lazygit and
+in a preview, or querying system metrics. Without the plugin, Nvim, Yazi, rip, Lazygit and
 System launch as ordinary terminal programs.
 
 The overview and the agent board are off until you switch them on in Settings, under
@@ -390,9 +414,8 @@ test script and the frame log.
 Every pull request that changes more than the docs is built and unit-tested with Nix. To run
 the same tests, use `nix build -L .#checks.x86_64-linux.tests`.
 
-Linux builds include [Browser](docs/blocks/browser.md) by default. Maintainers building a
-terminal-only viewer can pass `-Dchromium=false` to omit the renderer and hide Browser
-in the picker. This does not affect viewing an existing pane through Kitty.
+Add `-Dchromium` or `-Dall` to build the local [Browser](docs/blocks/browser.md) renderer
+on Linux. Viewing an existing pane through Kitty doesn't require it.
 
 `zig build test-upload` checks file uploads against a disposable local Rex server. It needs
 `rex` (API revision 11 or newer) and Python 3; it does not use your running sessions.
