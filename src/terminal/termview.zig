@@ -449,16 +449,8 @@ const Canvas = extern struct {
         v.forgetPendingDraw();
         // Translucent native views must reveal the pane, not the fallback TUI.
         // Keep the terminal mapped for keyboard input and instant switching.
-        if (v.rip) |r| if (r.covers()) {
+        if (v.view) |b| if (b.drawInstead(sn, self.as(gtk.Widget))) {
             v.shader_look.cursor_visible = false;
-            r.drawBlank(sn, self.as(gtk.Widget));
-            r.checkCursor();
-            return;
-        };
-        if (v.editor) |e| if (e.visible()) {
-            v.shader_look.cursor_visible = false;
-            // Focus, blink and cursor preference changes invalidate the canvas.
-            e.root.queueDraw();
             return;
         };
         snapshotTermImpl(v, sn);
@@ -530,7 +522,7 @@ pub const ShaderSource = extern struct {
         // The cursor is in the terminal's points; the header puts it lower in this picture.
         var at: graphene.Point = undefined;
         if (v.widget().computePoint(w, &.{ .f_x = 0, .f_y = 0 }, &at) != 0) v.shader_origin = .{ at.f_x, at.f_y };
-        v.lookAtRip();
+        if (v.view) |b| b.lookForShader(&v.shader_look, v.widget());
         v.shader_drawn = shader.updateInput(&v.shader_pane, w, node);
         if (!v.shader_drawn) sn.appendNode(node);
     }
@@ -914,10 +906,7 @@ fn blinkTick(_: ?*anyopaque) callconv(.c) c_int {
     blink_on = !blink_on;
     const v = blink_view.?;
     // A pane with its own view of the program draws its own cursor.
-    if (v.rip) |r| if (r.covers()) {
-        r.drawCursor();
-        return 1;
-    };
+    if (v.view) |b| if (b.blinked()) return 1;
     v.widget().queueDraw();
     return 1;
 }
@@ -1253,27 +1242,12 @@ pub const TermView = struct {
     }
 
     pub fn focusTarget(v: *TermView) *gtk.Widget {
-        if (BlockView.of(v)) |b| if (b.focusTarget()) |w| return w;
+        if (v.view) |b| if (b.focusTarget()) |w| return w;
         return v.widget();
     }
 
     pub fn widget(v: *TermView) *gtk.Widget {
         return v.canvas.as(gtk.Widget);
-    }
-
-    /// A shader over the pane is told of rip's cursor in the terminal's points, as of its own.
-    fn lookAtRip(v: *TermView) void {
-        const r = v.rip orelse return;
-        if (!r.covers()) return;
-        v.shader_look.cursor_visible = false;
-        if (!r.visible()) return;
-        var look = v.shader_look;
-        const area = r.cursor(&look) orelse return;
-        var at: graphene.Point = undefined;
-        if (area.computePoint(v.widget(), &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) return;
-        look.cursor[0] = at.f_x;
-        look.cursor[1] = at.f_y;
-        v.shader_look = look;
     }
 
     pub fn suspendCursor(v: *TermView, suspended: bool) void {
@@ -1319,28 +1293,7 @@ pub const TermView = struct {
     }
 
     fn queueOutput(v: *TermView) void {
-        if (v.browser) |b| if (b.visible()) {
-            if (v.term()) |t| t.readModes();
-            return;
-        };
-        if (v.rip) |r| {
-            r.hear();
-            r.wake();
-            if (r.visible()) {
-                if (v.term()) |t| t.readModes();
-                return;
-            }
-        }
-        // Keep keyboard/paste modes current without drawing the hidden TUI.
-        // Its output is also an early signal that a GUI redraw is ready.
-        if (v.editor) |e| if (e.visible()) {
-            if (v.term()) |t| {
-                t.readModes();
-                if (e.paint.placements != 0 or t.hasGraphics()) e.root.queueDraw();
-            }
-            e.wake();
-            return;
-        };
+        if (v.view) |b| if (b.programWrote()) return;
         const w = v.widget();
         if (v.active_pane or w.hasFocus() != 0 or glib.getMonotonicTime() >= typing_until) {
             flushPendingDraws();
@@ -1371,7 +1324,7 @@ pub const TermView = struct {
     /// The pane's title, as Rex shows it: a shell as "zsh ~/renux", anything else by the title it
     /// set, then by what runs and where.
     pub fn title(v: *TermView, out: []u8) []const u8 {
-        if (BlockView.of(v)) |b| if (b.title()) |t| return copy(out, t);
+        if (v.view) |b| if (b.title()) |t| return copy(out, t);
         const info = v.server.blockInfo(v.block_id);
         var folder_buf: [256]u8 = undefined;
         const folder: ?[]const u8 = if (info) |b| if (b.folder) |f| programs.shortFolder(&folder_buf, f) else null else null;
@@ -1445,7 +1398,7 @@ pub const TermView = struct {
 
     fn onDestroy(_: *gtk.Widget, v: *TermView) callconv(.c) void {
         v.disconnectInput();
-        if (BlockView.of(v)) |b| b.destroy();
+        if (v.view) |b| b.destroy();
         v.im.as(gtk.IMContext).setClientWidget(null);
         if (v.copy_mode) |s| s.term.destroy();
         upload_ui.unwatch(v);
@@ -1533,7 +1486,7 @@ pub const TermView = struct {
 
     /// Makes this pane's text bigger or smaller by `steps`, or back to normal with 0.
     pub fn zoomBy(v: *TermView, steps: f64) void {
-        if (BlockView.of(v)) |b| if (b.zoom(steps)) return;
+        if (v.view) |b| if (b.zoom(steps)) return;
         if (steps == 0) v.magnifier = .{};
         v.setZoom(if (steps == 0) 1 else v.zoom * std.math.pow(f64, 1.1, steps));
         v.rememberZoom(v.zoom);
@@ -1554,7 +1507,7 @@ pub const TermView = struct {
         // Rows were drawn with the old font, which may be freed by now.
         v.dropRows();
         v.measure();
-        if (v.editor) |e| e.paint.fontChanged();
+        if (v.view) |b| b.fontChanged();
         v.want_cols = 0;
         v.want_rows = 0;
         const w = v.widget();
@@ -1577,8 +1530,7 @@ pub const TermView = struct {
 
     fn fit(v: *TermView, width: f64, height: f64, immediate: bool) void {
         if (v.frozen or v.cell_w <= 0 or v.cell_h <= 0) return;
-        // Neovim uses the smallest attached UI. Keep its TUI the same size as the native grid.
-        const gui = if (v.editor) |e| (if (e.visible()) e.size(@intFromFloat(width), @intFromFloat(height)) else null) else null;
+        const gui = if (v.view) |b| b.grid(@intFromFloat(width), @intFromFloat(height)) else null;
         const fit_cols: f64 = if (gui) |s| @floatFromInt(s.cols) else @floor((width - 2 * pad_x) / v.cell_w);
         const fit_rows: f64 = if (gui) |s| @floatFromInt(s.rows) else @floor((height - 2 * pad_y) / v.cell_h);
         // A pane with no room yet, or squeezed to nothing on its way to the tray, isn't a size
@@ -1590,7 +1542,7 @@ pub const TermView = struct {
         if (!immediate and cols == v.want_cols and rows == v.want_rows) return;
         v.want_cols = cols;
         v.want_rows = rows;
-        if (gui != null) v.editor.?.wake();
+        if (gui != null) v.view.?.gridChanged();
         if (v.size_timer != 0) _ = glib.Source.remove(v.size_timer);
         if (immediate) {
             v.size_timer = 0;

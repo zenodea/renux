@@ -363,6 +363,20 @@ pub const Agent = struct {
         return if (r.reading.shown.reading) caret.shaderCursor(r.document(), look) else r.composer.shaderCursor(look);
     }
 
+    /// A shader over the pane is told of this cursor in the terminal's points, as of its own.
+    pub fn lookFor(r: *Agent, look: *terminal_cursor.Look, pane: *gtk.Widget) void {
+        if (!r.covers()) return;
+        look.cursor_visible = false;
+        if (!r.visible()) return;
+        var own = look.*;
+        const area = r.cursor(&own) orelse return;
+        var at: @import("graphene").Point = undefined;
+        if (area.computePoint(pane, &.{ .f_x = own.cursor[0], .f_y = own.cursor[1] }, &at) == 0) return;
+        own.cursor[0] = at.f_x;
+        own.cursor[1] = at.f_y;
+        look.* = own;
+    }
+
     pub fn drawCursor(r: *Agent) void {
         r.composer.drawCaret();
         caret.redraw(r.document());

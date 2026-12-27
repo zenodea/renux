@@ -2,6 +2,7 @@
 const std = @import("std");
 const gtk = @import("gtk");
 const TermView = @import("../terminal/termview.zig").TermView;
+const Look = @import("../terminal/shader.zig").Look;
 const catalog = @import("catalog.zig");
 
 pub const nvim = @import("nvim/block.zig");
@@ -101,6 +102,108 @@ pub const View = union(enum) {
             .markdown => |d| d.syncCaret(),
             .rip => |r| if (on) r.wake(),
             .web => {},
+        }
+    }
+
+    /// The terminal is about to draw itself. True when it must not, as it would show through
+    /// this view: what the view needs drawn at that moment, it draws.
+    pub fn drawInstead(view: View, sn: *gtk.Snapshot, pane: *gtk.Widget) bool {
+        switch (view) {
+            .rip => |r| {
+                if (!r.covers()) return false;
+                r.drawBlank(sn, pane);
+                r.checkCursor();
+            },
+            .nvim => |e| {
+                if (!e.visible()) return false;
+                // Focus, blink and cursor preference changes invalidate the canvas.
+                e.root.queueDraw();
+            },
+            .markdown, .web => return false,
+        }
+        return true;
+    }
+
+    /// The cursor's blink turned over. True when this drew its own cursor, so the terminal is
+    /// not drawn again for it.
+    pub fn blinked(view: View) bool {
+        switch (view) {
+            .rip => |r| {
+                if (!r.covers()) return false;
+                r.drawCursor();
+                return true;
+            },
+            .nvim, .markdown, .web => return false,
+        }
+    }
+
+    /// A shader over the pane draws the cursor with the pane's picture. A view that shows the
+    /// terminal's cursor in its own text puts it in `look`, in `pane`'s points.
+    pub fn lookForShader(view: View, look: *Look, pane: *gtk.Widget) void {
+        switch (view) {
+            .rip => |r| r.lookFor(look, pane),
+            .nvim, .markdown, .web => {},
+        }
+    }
+
+    /// The program wrote to the terminal. True when this view is shown in its place, so the
+    /// terminal is not drawn again for it.
+    pub fn programWrote(view: View) bool {
+        switch (view) {
+            .web => |b| {
+                if (!b.visible()) return false;
+                if (b.term.term()) |t| t.readModes();
+            },
+            .rip => |r| {
+                r.hear();
+                r.wake();
+                if (!r.visible()) return false;
+                if (r.term.term()) |t| t.readModes();
+            },
+            // Keep keyboard/paste modes current without drawing the hidden TUI.
+            // Its output is also an early signal that a GUI redraw is ready.
+            .nvim => |e| {
+                if (!e.visible()) return false;
+                if (e.term.term()) |t| {
+                    t.readModes();
+                    if (e.paint.placements != 0 or t.hasGraphics()) e.root.queueDraw();
+                }
+                e.wake();
+            },
+            .markdown => return false,
+        }
+        return true;
+    }
+
+    /// The terminal's font changed.
+    pub fn fontChanged(view: View) void {
+        switch (view) {
+            .nvim => |e| e.paint.fontChanged(),
+            .rip, .markdown, .web => {},
+        }
+    }
+
+    pub const Grid = struct { cols: usize, rows: usize };
+
+    /// The grid the program gets in a pane of this many pixels, when this view lays its cells
+    /// out and the terminal doesn't. Null leaves it to the terminal.
+    pub fn grid(view: View, width: c_int, height: c_int) ?Grid {
+        switch (view) {
+            // Neovim uses the smallest attached UI. Keep its TUI the same size as the native grid.
+            .nvim => |e| {
+                if (!e.visible()) return null;
+                const size = e.size(width, height);
+                return .{ .cols = size.cols, .rows = size.rows };
+            },
+            .rip, .markdown, .web => return null,
+        }
+    }
+
+    /// The pane is about to ask the program for a new grid, the one `grid` gave.
+    pub fn gridChanged(view: View) void {
+        switch (view) {
+            .nvim => |e| e.wake(),
+            .rip, .markdown, .web => {},
         }
     }
 
