@@ -32,11 +32,15 @@ fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callcon
     if (mods == 0 and dy != 0 and e.chrome.page_size != 0) {
         const root = e.model.grid(1) orelse return 1;
         const top = e.paint.pad_y + @as(f64, @floatFromInt(root.rows + e.chrome.top_rows -| e.chrome.page_size)) * e.paint.cell_h;
-        if (e.y >= top and e.pageMessages(if (dy > 0) 3 else -3)) return 1;
+        if (e.y >= top) {
+            const rows = listRows(e, dy, pixels);
+            // Paging by zero rows closes the pager.
+            if (rows == 0 or e.pageMessages(rows)) return 1;
+        }
     }
     const hit = e.paint.hit(e.x, e.y);
     if (hit.popup != null) {
-        e.paint.scrollMenu(steps(&e.wheel[1], if (pixels) trackpadSteps(dy, e.paint.cell_h, settings.current.scroll_speed) else 3 * dy));
+        e.paint.scrollMenu(listRows(e, dy, pixels));
         return 1;
     }
     e.coast_hit = .{ .button = "wheel", .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col };
@@ -52,6 +56,11 @@ fn trackpadSteps(pixels: f64, cell: f64, speed: f64) f64 {
     return pixels * speed / @max(1, cell);
 }
 
+// Rows to move a list Renux scrolls itself: three for a wheel notch, the distance for a trackpad.
+fn listRows(e: *Editor, dy: f64, pixels: bool) i32 {
+    return steps(&e.wheel[1], if (pixels) trackpadSteps(dy, e.paint.cell_h, settings.current.scroll_speed) else 3 * dy);
+}
+
 fn steps(rest: *f64, delta: f64) i32 {
     const amount = std.math.clamp(rest.* + delta, -48, 48);
     rest.* = amount - @trunc(amount);
@@ -64,6 +73,18 @@ test "trackpad speed retains subcell motion and fast flicks" {
     try std.testing.expectEqual(1, steps(&rest, trackpadSteps(6, 20, 2)));
     try std.testing.expectEqual(-20, steps(&rest, trackpadSteps(-200, 20, 2)));
     try std.testing.expectEqual(48, steps(&rest, trackpadSteps(9000, 20, 5)));
+}
+
+test "a trackpad swipe moves a list by its distance, a wheel notch by three rows" {
+    const saved = settings.current;
+    defer settings.current = saved;
+    settings.current.scroll_speed = 1;
+    var e: Editor = .{ .term = undefined, .root = undefined };
+    e.paint.cell_h = 20;
+    var rows: i32 = 0;
+    for (0..16) |_| rows += listRows(&e, 5, true);
+    try std.testing.expectEqual(4, rows);
+    try std.testing.expectEqual(-3, listRows(&e, -1, false));
 }
 
 fn sendWheel(e: *Editor, axis: usize, delta: f64) void {
