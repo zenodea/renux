@@ -88,8 +88,10 @@ const busy = "renux-block-setup";
 
 /// Return true if the choice needs a check or user action before creation.
 pub fn prepare(root: *gtk.Widget, s: *Server, kind: Kind, ready: Ready) bool {
-    if (root.as(gobject.Object).getData(busy) != null or (kind == .web and !haveChromium())) return true;
+    if (kind == .web and !haveChromium()) return true;
     if (hint(s, kind) == null) return false;
+    // One setup at a time. A tile that needs none, such as Terminal, is not held back by it.
+    if (root.as(gobject.Object).getData(busy) != null) return true;
     const setup = Setup.start(root, s, .{ .kind = kind, .ready = ready }) orelse return true;
     setup.check();
     return true;
