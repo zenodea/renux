@@ -91,8 +91,8 @@ static void configure(struct pane *p) {
     if (w < 1 || h < 1) {
         if (p->width)
             return;
-        w = 1280;
-        h = 900;
+        w = FRAME_WIDTH;
+        h = FRAME_HEIGHT;
     }
     // Moving a split can change pixel alignment even on an idle page.
     graphene_point_t origin = GRAPHENE_POINT_INIT(0, 0);

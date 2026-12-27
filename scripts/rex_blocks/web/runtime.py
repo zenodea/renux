@@ -9,6 +9,9 @@ import socket
 import stat
 import struct
 
+# The largest frame a terminal is sent. pane.h has the same size for the renderer.
+FRAME_WIDTH, FRAME_HEIGHT = 1280, 900
+
 
 def same_user(writer):
     sock = writer.get_extra_info('socket')

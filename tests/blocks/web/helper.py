@@ -3,6 +3,7 @@ import asyncio
 import fcntl
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -13,8 +14,9 @@ import uuid
 root = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'scripts/rex_blocks'), str(root / 'src/blocks/web')]
 import downloads
+import surface
 import tabs
-from web import runtime
+from web import actions, runtime
 
 
 def saving():
@@ -122,10 +124,24 @@ def failed_start():
                 end.close()
 
 
+def copies():
+    """What the C pane, the extension and the Python helpers each spell out must stay the same."""
+    header = (root / 'src/blocks/web/pane.h').read_text()
+    first, *later = re.search(r'enum surface_op \{([^}]+)\};', header)[1].split(',')
+    assert first.strip() == 'KITTY_FRAME = 1'
+    assert [op.name for op in surface.Op] == ['KITTY_FRAME', *(name.strip() for name in later)]
+    sizes = re.search(r'enum \{ FRAME_WIDTH = (\d+), FRAME_HEIGHT = (\d+), VISUAL_BYTES = (\d+) \};', header)
+    assert [*map(int, sizes.groups())] == [runtime.FRAME_WIDTH, runtime.FRAME_HEIGHT, surface.VISUAL_BYTES]
+    worker = (root / 'src/blocks/web/extension/worker.js').read_text()
+    observe = re.search(r'const observe = new Set\(\[([^\]]+)\]\);', worker)[1]
+    assert sorted(re.findall(r"'(\w+)'", observe)) == sorted(actions._OBSERVE)
+
+
 if __name__ == '__main__':
     saving()
     sweeping()
     chromium_environment()
     failed_start()
+    copies()
     asyncio.run(forwarding())
     asyncio.run(strangers())

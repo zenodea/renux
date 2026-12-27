@@ -23,8 +23,12 @@ void surface_suspend(struct surface_bridge *bridge);
 void surface_close(struct surface_bridge *bridge);
 GBytes *read_texture(struct wlr_surface *surface, size_t limit, int *width, int *height);
 
+// The helper repeats these operations and sizes in surface.py and web/runtime.py.
+// tests/blocks/web/helper.py compares the copies.
 enum surface_op { KITTY_FRAME = 1, VISUAL, POINT_CLICK, POINT_WHEEL, KITTY_CLICK, KITTY_WHEEL,
                   KITTY_KEY, INSPECTOR, KITTY_NAVIGATE, DIALOG_DONE };
+// The largest frame for a terminal, and the largest JPEG for an agent.
+enum { FRAME_WIDTH = 1280, FRAME_HEIGHT = 900, VISUAL_BYTES = 42500 };
 struct surface_request {
     uint32_t serial, op, x, y, width, height;
     int32_t delta;

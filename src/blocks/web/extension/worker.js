@@ -9,6 +9,7 @@ const stuck = Error('Page is not responding');
 let windowId;
 let revision = 0;
 let grant = null;
+// actions.py has the same list for the host. tests/blocks/web/helper.py compares them.
 const observe = new Set(['page', 'read', 'snapshot', 'links', 'forms', 'selection', 'viewport',
                          'console', 'network', 'performance']);
 const history = new Map();

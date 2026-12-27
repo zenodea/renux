@@ -301,7 +301,7 @@ static void encode(GTask *task, gpointer source, gpointer data, GCancellable *ca
                                : encode_png(frame, image, &bytes, &len);
         if (!ok)
             break;
-        if (!frame->token || len <= 42500) {
+        if (!frame->token || len <= VISUAL_BYTES) {
             fd = memfd_create("renux-frame", MFD_CLOEXEC);
             if (fd >= 0 && (write(fd, bytes, len) != (ssize_t)len || lseek(fd, 0, SEEK_SET) < 0)) {
                 close(fd);
@@ -395,8 +395,8 @@ static gboolean request(int fd, GIOCondition cond, gpointer data) {
             frame->serial = r.serial;
             frame->generation = bridge->generation;
             frame->token = r.op == VISUAL ? frame->generation : 0;
-            double scale = MIN(1.0, MIN((double)MIN(1280u, r.width) / frame->width,
-                                        (double)MIN(900u, r.height) / frame->height));
+            double scale = MIN(1.0, MIN((double)MIN(FRAME_WIDTH, r.width) / frame->width,
+                                        (double)MIN(FRAME_HEIGHT, r.height) / frame->height));
             frame->image_w = MAX(1, (int)round(frame->width * scale));
             frame->image_h = MAX(1, (int)round(frame->height * scale));
             // Pause reads until this response is sent. Never queue captures in GTK.

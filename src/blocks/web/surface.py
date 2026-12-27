@@ -1,14 +1,20 @@
 """One inherited packet socket to the private Wayland seat. No desktop capture or input."""
 import asyncio
 import base64
+import enum
 import os
 import secrets
 import socket
 import struct
 import time
 
+from web import runtime
 
 _PACKET = struct.Struct('=8I')
+# enum surface_op in pane.h, in its order, and the size limit beside it.
+Op = enum.IntEnum('Op', 'KITTY_FRAME VISUAL POINT_CLICK POINT_WHEEL KITTY_CLICK KITTY_WHEEL '
+                        'KITTY_KEY INSPECTOR KITTY_NAVIGATE DIALOG_DONE')
+VISUAL_BYTES = 42500
 
 
 class Surface:
@@ -41,14 +47,14 @@ class Surface:
                 serial, ok, width, height, token, _, _, _ = _PACKET.unpack(data)
                 if serial != self.serial:
                     continue  # Response to a cancelled frame, including its descriptor.
-                if op == 1 and ok == 2 and not fds:
+                if op == Op.KITTY_FRAME and ok == 2 and not fds:
                     return None  # Unchanged since the requested PNG serial.
                 if ok != 1:
                     raise RuntimeError('Surface changed or unavailable')
-                if op not in (1, 2):
+                if op not in (Op.KITTY_FRAME, Op.VISUAL):
                     return
-                limit = 6 * 1024 * 1024 if op == 1 else 42500
-                if len(fds) != 1 or not (0 < width <= 1280 and 0 < height <= 900):
+                limit = 6 * 1024 * 1024 if op == Op.KITTY_FRAME else VISUAL_BYTES
+                if len(fds) != 1 or not (0 < width <= runtime.FRAME_WIDTH and 0 < height <= runtime.FRAME_HEIGHT):
                     raise RuntimeError('Invalid frame')
                 size = os.fstat(fds[0]).st_size
                 if not 0 < size <= limit:
@@ -74,7 +80,8 @@ class Surface:
             previous, self.png = self.png, None
             document = self.document
             token = previous[0] if previous else 0
-            frame = await self._request(1, width=min(width, 1280), height=min(height, 900), token=token)
+            frame = await self._request(Op.KITTY_FRAME, width=min(width, runtime.FRAME_WIDTH),
+                                        height=min(height, runtime.FRAME_HEIGHT), token=token)
             if document is not self.document:
                 continue
             if frame is None and not token:
@@ -84,20 +91,20 @@ class Surface:
             return image
 
     async def point(self, x, y, w, h, dy=0):
-        await self._request(6 if dy else 5, x, y, w, h, dy)
+        await self._request(Op.KITTY_WHEEL if dy else Op.KITTY_CLICK, x, y, w, h, dy)
 
     async def key(self, evdev_code, shift=False):
-        await self._request(7, evdev_code, int(shift))
+        await self._request(Op.KITTY_KEY, evdev_code, int(shift))
 
     async def inspector(self):
-        await self._request(8)
+        await self._request(Op.INSPECTOR)
 
     async def kitty_navigate(self):
-        await self._request(9)
+        await self._request(Op.KITTY_NAVIGATE)
 
     async def dialog_done(self):
         # This ordered acknowledgement can't be retried or abandoned like a frame.
-        await self._request(10, timeout=None)
+        await self._request(Op.DIALOG_DONE, timeout=None)
 
     async def visual(self, method, args, check):
         # A revision represents both the displayed pixels and the web document.
@@ -108,7 +115,7 @@ class Surface:
         if document is not self.document or not context.get('documentId'):
             raise RuntimeError('Page changed')
         if method in ('visual', 'screenshot'):
-            image, w, h, token = await self._request(2, width=960, height=720)
+            image, w, h, token = await self._request(Op.VISUAL, width=960, height=720)
             if context != await check('surface', {}) or document is not self.document:
                 raise RuntimeError('Page changed during capture')
             result = dict(format='jpeg', data=base64.b64encode(image).decode('ascii'), width=w, height=h)
@@ -122,5 +129,6 @@ class Surface:
         x, y = args['x'], args['y']
         if not (0 <= x < w and 0 <= y < h):
             raise ValueError('Point outside image')
-        await self._request(3 if method == 'click_at' else 4, x, y, w, h, args.get('dy', 0), token)
+        await self._request(Op.POINT_CLICK if method == 'click_at' else Op.POINT_WHEEL,
+                            x, y, w, h, args.get('dy', 0), token)
         return {'ok': True}

@@ -22,7 +22,7 @@ for first, plain, shifted in (
 
 
 def _dimensions(w, h):
-    return type(w) is int and type(h) is int and 0 < w <= 1280 and 0 < h <= 900
+    return type(w) is int and type(h) is int and 0 < w <= runtime.FRAME_WIDTH and 0 < h <= runtime.FRAME_HEIGHT
 
 
 async def _dispatch(event, surface, send):

@@ -27,7 +27,7 @@ def _size():
     cols, rows = cols or 80, rows or 24
     width = width or cols * 8
     height = (height or rows * 16) * max(1, rows - 1) // rows
-    scale = max(1, width / 1280, height / 900)
+    scale = max(1, width / runtime.FRAME_WIDTH, height / runtime.FRAME_HEIGHT)
     return cols, max(1, rows - 1), max(1, int(width / scale)), max(1, int(height / scale))
 
 
