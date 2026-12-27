@@ -309,6 +309,10 @@ pub const Review = struct {
         if (!page.save() and before != page.state and !r.dead) r.saveWarning();
     }
     fn saveWarning(r: *Review) void {
+        if (r.page.?.state == .unreadable) return r.server.notifyMessage(if (r.editing != null)
+            "Saved drafts can't be read. Copy your edits, then press Esc to set them aside."
+        else
+            "Saved drafts can't be read. Open Notes to set them aside and start again.");
         if (r.page.?.state == .conflict) return r.server.notifyMessage(if (r.editing != null)
             "Drafts changed in another window. Copy your edits, then press Esc to reload."
         else
@@ -707,7 +711,7 @@ pub const Review = struct {
     }
     fn toggle(b: *gtk.Button, r: *Review) callconv(.c) void {
         if (r.editing != null) return r.show(null);
-        if (r.page.?.state == .conflict) return r.reloadDrafts();
+        if (r.page.?.state == .conflict or r.page.?.state == .unreadable) return r.reloadDrafts();
         if (r.panel.getVisible() != 0 and (b != r.menu or r.active == null)) {
             r.panel.setVisible(0);
             r.doc.syncCaret();
@@ -831,7 +835,9 @@ pub const Review = struct {
     fn reloadDrafts(r: *Review) void {
         if (r.pending != null) return r.server.notifyMessage("Comments are updating. Try again.");
         const page = r.page.?;
+        const unreadable = page.state == .unreadable;
         if (!page.reload()) return r.server.notifyMessage("Can't reload drafts. Copy your edits and try again.");
+        if (unreadable) r.server.notifyMessage("The drafts that couldn't be read were set aside. Notes starts empty.");
         if (r.editing != null) r.closeEditor();
         r.active = null;
         if (page.editor) |editor| {
@@ -842,7 +848,7 @@ pub const Review = struct {
     }
     fn cancel(r: *Review) void {
         if (r.pending == .reply and !r.stale) return;
-        if (r.page.?.state == .conflict) return r.reloadDrafts();
+        if (r.page.?.state == .conflict or r.page.?.state == .unreadable) return r.reloadDrafts();
         r.closeEditor();
         if (!r.page.?.save()) r.server.notifyMessage(if (r.page.?.state == .conflict)
             "Drafts changed in another window. Open Notes to reload."

@@ -86,6 +86,14 @@ const Saved = struct {
 
 const Stamp = [32]u8;
 
+fn setAside(file: [:0]const u8) bool {
+    const kept = std.fmt.allocPrintSentinel(gpa, "{s}.unreadable", .{file}, 0) catch return false;
+    defer gpa.free(kept);
+    if (std.c.rename(file.ptr, kept.ptr) != 0) return false;
+    log.warn("review drafts that can't be read are kept as {s}", .{kept});
+    return true;
+}
+
 fn fingerprint(bytes: []const u8) Stamp {
     var hash: Stamp = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
@@ -113,13 +121,14 @@ pub const Page = struct {
     editor: ?Editor = null,
     /// The editor open in a view right now, which has taken `editor`.
     open: ?*@import("review.zig").Review = null,
-    state: enum { saved, failed, conflict } = .saved,
+    /// `unreadable`: the file is there, but not in a form this version understands.
+    state: enum { saved, failed, conflict, unreadable } = .saved,
     stamp: ?Stamp = null,
     adopt_from: ?[:0]u8 = null,
 
     /// Writes what has not been shared, or removes the file when nothing is left. False if that failed.
     pub fn save(p: *Page) bool {
-        if (p.state == .conflict) return false;
+        if (p.state == .conflict or p.state == .unreadable) return false;
         p.state = .failed;
         if (!p.sync(.save)) return false;
         p.state = .saved;
@@ -138,7 +147,7 @@ pub const Page = struct {
     /// Check before sending private text, not just when cleaning up after the host accepts it.
     pub fn readyToShare(p: *Page) bool {
         return switch (p.state) {
-            .conflict => false,
+            .conflict, .unreadable => false,
             .failed => p.save(),
             .saved => p.sync(.check),
         };
@@ -223,11 +232,20 @@ pub const Page = struct {
         p.notes.clearRetainingCapacity();
     }
 
+    /// Reads the page from disk again. A file that was already found unreadable is kept under
+    /// another name, and the page starts empty.
     pub fn reload(p: *Page) bool {
         const f = p.file() orelse return false;
         defer gpa.free(f);
         var stamp: ?Stamp = null;
-        const saved = Saved.read(f, &stamp) catch return false;
+        const saved = Saved.read(f, &stamp) catch |err| unreadable: {
+            if (err == error.ReadFailed) return false;
+            if (p.state != .unreadable or !setAside(f)) {
+                p.state = .unreadable;
+                return false;
+            }
+            break :unreadable null;
+        };
         p.clear();
         p.stamp = stamp;
         p.state = .saved;
@@ -309,7 +327,7 @@ pub const Store = struct {
             e.value_ptr.* = p;
             p.* = .{ .store = s, .path = e.key_ptr.* };
             if (!p.reload()) {
-                p.state = .failed;
+                if (p.state == .saved) p.state = .failed;
             } else if (path.len != 0 and p.stamp == null) p.adopt(blocks);
             return p;
         }
@@ -414,6 +432,40 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
     try std.testing.expect(!first.save() and first.state == .conflict);
     try std.testing.expect(first.reload());
     try std.testing.expectEqual(0, first.notes.items.len);
+}
+
+test "Markdown drafts that can't be read are set aside, not called another window's" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    const Blocks = struct {
+        pub fn mayBeOpen(_: @This(), _: []const u8) bool {
+            return true;
+        }
+    };
+    const s = Store.create("unix:///test", "block", root);
+    defer s.release();
+    try std.testing.expectEqual(0, glib.mkdirWithParents(s.folder.ptr, 0o700));
+    const f = (Page{ .store = s, .path = "/a.md" }).file().?;
+    defer gpa.free(f);
+    try std.testing.expect(glib.fileSetContents(f.ptr, "{\"notes\": 1", -1, null) != 0);
+
+    const p = s.page("/a.md", Blocks{});
+    try std.testing.expect(p.state == .unreadable);
+    // Nothing is written over it, and nothing is shared from it.
+    try p.notes.append(gpa, try .init("q", "", "new", .{}));
+    try std.testing.expect(!p.save() and !p.readyToShare() and p.state == .unreadable);
+
+    try std.testing.expect(p.reload());
+    try std.testing.expect(p.state == .saved and p.notes.items.len == 0);
+    const kept = try std.fmt.allocPrintSentinel(gpa, "{s}.unreadable", .{f}, 0);
+    defer gpa.free(kept);
+    const bytes = (try contents(kept)).?;
+    defer glib.free(bytes.ptr);
+    try std.testing.expectEqualStrings("{\"notes\": 1", bytes);
+    try p.notes.append(gpa, try .init("q", "", "new", .{}));
+    try std.testing.expect(p.save());
 }
 
 test "Markdown drafts survive a restart, and move on when their block has closed" {
