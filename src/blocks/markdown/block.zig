@@ -330,7 +330,7 @@ pub const Document = struct {
         if (d.retired or result != .ok) return;
         const revision = json.str(result.ok, "revision") orelse return;
         const text = json.str(result.ok, "markdown") orelse return;
-        if (revision.len > d.revision.len or text.len > 128 * 1024) return;
+        if (revision.len > d.revision.len or text.len > @import("renderer.zig").max_bytes) return;
         const same_revision = std.mem.eql(u8, d.revision[0..d.len], revision);
         @memcpy(d.revision[0..revision.len], revision);
         d.len = revision.len;
@@ -349,7 +349,7 @@ pub const Document = struct {
         d.theme = theme_generation;
         d.dark = dark;
         var images: usize = assets.max_images;
-        var highlights: usize = 32;
+        var highlights: usize = @import("syntax.zig").max_fences;
         var source: @import("hooks.zig").SourceJump = .{ .line = 0 };
         if (d.term.server.blockInfo(d.term.block_id)) |info| {
             source.line = info.markdown_line orelse 0;

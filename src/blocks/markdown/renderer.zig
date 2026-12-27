@@ -16,6 +16,10 @@ const Figure = @import("passages.zig").Figure;
 
 /// Object data on a label: the names of the HTML anchors just before or in it.
 pub const anchor_key = "renux-anchor";
+/// The transport caps documents at this. Text from elsewhere is cut to it.
+pub const max_bytes = 128 * 1024;
+/// The most blocks that get widgets. A text with more is shown as source.
+pub const max_blocks = 2048;
 /// Every cell is a widget. A wider table is shown as source.
 pub const max_columns = 32;
 
@@ -33,10 +37,10 @@ pub fn render(text: []const u8) *gtk.Widget {
 pub fn renderWith(text: []const u8, hooks: Hooks) *gtk.Widget {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const bounded = text[0..@min(text.len, 128 * 1024)];
+    const bounded = text[0..@min(text.len, max_bytes)];
     const clean = @import("sections.zig").withoutComments(arena.allocator(), bounded) catch bounded;
     const page = renderPart(clean, hooks, compactLists(clean), "");
-    if (text.len > bounded.len) warn(page, "Markdown size limit reached. Showing only the first 128 KiB.");
+    if (text.len > bounded.len) warn(page, std.fmt.comptimePrint("Markdown size limit reached. Showing only the first {d} KiB.", .{max_bytes / 1024}));
     return page;
 }
 
@@ -61,14 +65,14 @@ pub fn renderPart(text: []const u8, hooks: Hooks, long_document: bool, definitio
     root.addCssClass("renux-markdown");
     if (text.len == 0) return root;
 
-    // The transport caps documents at 128 KiB. Keep the same bound here and
-    // replace embedded NULs and invalid UTF-8 before handing text to GTK.
+    // Keep the transport's bound here too, and replace embedded NULs and
+    // invalid UTF-8 before handing text to GTK.
     // Definitions go first: after an unclosed fence they would show as code.
     const joined = glib.String.new(null);
     defer _ = joined.free(1);
     if (definitions.len != 0) _ = joined.appendLen(@ptrCast(definitions.ptr), @intCast(definitions.len)).append("\n\n");
     const lead = joined.f_len;
-    _ = joined.appendLen(@ptrCast(text.ptr), @intCast(@min(text.len, 128 * 1024)));
+    _ = joined.appendLen(@ptrCast(text.ptr), @intCast(@min(text.len, max_bytes)));
     const valid = glib.utf8MakeValid(joined.f_str.?, @intCast(joined.f_len));
     defer glib.free(valid);
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -183,8 +187,8 @@ const Renderer = struct {
     source_byte: ?usize = null,
     local_links: bool = false,
     media_text: *glib.String,
-    media_left: usize = 32,
-    syntax_left: usize = 32,
+    media_left: usize = media_files.max_images,
+    syntax_left: usize = syntax.max_fences,
     capturing: bool = false,
     source: math.Text,
     /// The formulas in the next label, and how much of its markup was already measured.
@@ -211,10 +215,10 @@ const Renderer = struct {
     spans: usize = 0,
     compact_lists: bool,
     items_left: usize = max_items,
-    blocks_left: usize = 2048,
+    blocks_left: usize = max_blocks,
     spans_left: usize = 16384,
     label_spans: usize = 0,
-    href_bytes_left: usize = 128 * 1024,
+    href_bytes_left: usize = max_bytes,
     hard_breaks: usize = 0,
     code: bool = false,
     image_depth: usize = 0,
@@ -538,7 +542,7 @@ const Renderer = struct {
 
     fn media(r: *Renderer, kind: []const u8, source: []const u8, alt: []const u8, width: ?u16) bool {
         const show = r.hooks.media orelse return false;
-        if (source.len == 0 or source.len > 16384 or !take(&r.media_left, r.hooks.media_left)) return false;
+        if (source.len == 0 or source.len > media_files.max_source or !take(&r.media_left, r.hooks.media_left)) return false;
         const widget = show(r.hooks.ctx, kind, source, alt);
         if (r.paragraph) |alignment| widget.setHalign(alignment);
         if (width) |px| media_files.limitWidth(widget, px);
@@ -554,7 +558,7 @@ const Renderer = struct {
     }
 
     fn embed(r: *Renderer, kind: []const u8, source: []const u8, alt: []const u8, width: ?u16) bool {
-        if (source.len == 0 or source.len > 16384 or alt.len > 16384) return false;
+        if (source.len == 0 or @max(source.len, alt.len) > media_files.max_source) return false;
         r.flushTrimmed();
         return r.media(kind, source, alt, width);
     }
@@ -619,7 +623,7 @@ const Renderer = struct {
         r.spans_left -= 1;
         r.label_spans += 1;
         r.trim_leading = false;
-        var address: [max_address]u8 = undefined;
+        var address: [media_files.max_address]u8 = undefined;
         var remote: ?[]const u8 = null;
         if (kind == md.MD_SPAN_IMG) {
             const src = attribute(detailAs(md.MD_SPAN_IMG_DETAIL, info).src, &address);
@@ -679,7 +683,7 @@ const Renderer = struct {
         if (r.spans == 0 and r.capturing) {
             r.capturing = false;
             const text = r.media_text.f_str.?[0..r.media_text.f_len];
-            var address: [max_address]u8 = undefined;
+            var address: [media_files.max_address]u8 = undefined;
             const src = attribute(detailAs(md.MD_SPAN_IMG_DETAIL, info).src, &address);
             if (src.len == 0 or !r.embed("image", src, text, null)) escape(r.buf, text);
         }
@@ -1137,9 +1141,6 @@ fn entityText(entity: []const u8, buf: *[4]u8) []const u8 {
     return if (entities.get(name)) |symbol| std.mem.span(symbol) else entity;
 }
 
-/// No address longer than this is followed or loaded.
-const max_address = 4096;
-
 /// What an address, a title or a language says: md4c leaves the entities in them as written.
 /// One that is too long for `buf` stays as it is.
 fn attribute(attr: md.MD_ATTRIBUTE, buf: []u8) []const u8 {
@@ -1194,7 +1195,7 @@ fn imageWidth(value: []const u8) ?u16 {
 
 // Read only these attributes. Never forward HTML, style or events to GTK.
 fn htmlImage(tag: []const u8) ?struct { src: []const u8, alt: []const u8, width: ?u16 } {
-    if (tag.len < 6 or tag.len > 16384 or !std.ascii.startsWithIgnoreCase(tag, "<img") or !std.ascii.isWhitespace(tag[4])) return null;
+    if (tag.len < 6 or tag.len > media_files.max_source or !std.ascii.startsWithIgnoreCase(tag, "<img") or !std.ascii.isWhitespace(tag[4])) return null;
     const img = htmlAttributes(tag[4..]) orelse return null;
     return .{ .src = img.src orelse return null, .alt = img.alt, .width = img.width };
 }

@@ -8,13 +8,11 @@ const md = @import("md4c");
 const Hooks = @import("hooks.zig").Hooks;
 const markdown = @import("renderer.zig");
 const Allocator = std.mem.Allocator;
-const max_bytes = 128 * 1024;
 const max_depth = 12;
 const whitespace = " \t\r\n";
 
 pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widget {
-    if (input.len > max_bytes or !std.unicode.utf8ValidateSlice(input) or std.mem.findScalar(u8, input, 0) != null)
-        return markdown.renderWith(input, hooks);
+    if (!std.unicode.utf8ValidateSlice(input) or std.mem.findScalar(u8, input, 0) != null) return markdown.renderWith(input, hooks);
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const text = withoutComments(arena.allocator(), input) catch input;
@@ -293,7 +291,7 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
             var preview: [180]u8 = undefined;
             const tip = previewText(&preview, note.body);
             try chunk.print(a, "[\\[{d}\\]](#{s} \"{s}\")", .{ note.number, note.anchor, tip });
-            if (chunk.items.len > max_bytes) return error.TooLarge;
+            if (chunk.items.len > markdown.max_bytes) return error.TooLarge;
             cursor = end;
             i = end - 1;
         } else {
@@ -332,7 +330,7 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
     if (depth != 0) return error.IncompleteSection;
     try chunk.appendSlice(a, body[cursor..]);
     try plan.parts.append(a, .{ .start = part_start, .text = chunk.items, .after = .done });
-    for (plan.parts.items) |part| if (part.text.len > max_bytes) return error.TooLarge;
+    for (plan.parts.items) |part| if (part.text.len > markdown.max_bytes) return error.TooLarge;
     for (notes.values()) |*note| if (note.number == 0) try plan.notes.append(a, note);
     return plan;
 }
@@ -518,7 +516,7 @@ pub const Source = struct { prose: bool = false, shown: bool = false, contained:
 pub const Prose = struct {
     source: []const u8,
     mask: []Source,
-    blocks_left: usize = 2048,
+    blocks_left: usize = markdown.max_blocks,
     items_left: usize = markdown.max_items,
     containers: usize = 0,
     /// Inside a table that the renderer shows as source.

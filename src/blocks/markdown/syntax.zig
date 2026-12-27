@@ -19,6 +19,9 @@ const Colored = struct { language: usize, len: usize, hash: u64, ranges: []const
 var recent: [64]?Colored = @splat(null);
 var next_recent: usize = 0;
 
+/// How many code blocks of one document get colors.
+pub const max_fences = 32;
+
 /// `own`: colors that go before the app's.
 pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8, own: ?*const Colors) void {
     highlightPart(label, source, 0, lang, own);

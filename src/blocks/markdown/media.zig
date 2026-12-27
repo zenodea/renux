@@ -26,6 +26,10 @@ var running: usize = 0;
 var scheduled = false;
 
 pub const max_images = 32;
+/// The longest address of a picture, and the longest source of a formula or a diagram, that the
+/// host takes.
+pub const max_address = 4096;
+pub const max_source = 16384;
 /// Room for a formula of one line, before its picture arrives as well.
 pub const formula_height = 44;
 const cache_key = "renux-md-asset";
@@ -98,8 +102,7 @@ pub fn widget(tv: *TermView, cache: *const Cache, kind: []const u8, text: []cons
         return root;
     };
     if (k != .image) fallback.as(gtk.Widget).addCssClass("monospace");
-    const max_source: usize = if (k == .image) 4096 else 16384;
-    if (source.len > max_source) return unavailable(box);
+    if (source.len > @as(usize, if (k == .image) max_address else max_source)) return unavailable(box);
     const previous = cache.find(k, source);
     if (previous) |a| if (k != .image) {
         display(box, k, a.texture, source, a.generation);
