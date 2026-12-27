@@ -140,13 +140,6 @@ pub const Grid = struct {
         return &g.cells[row * g.cols + col];
     }
 
-    pub fn put(g: *Grid, row: u32, col: u32, text: []const u8, hl: u32) void {
-        if (row >= g.rows or col >= g.cols) return;
-        const c = &g.cells[row * g.cols + col];
-        c.set(text);
-        c.hl = hl;
-    }
-
     fn before(_: void, a: Grid, b: Grid) bool {
         if (a.zindex != b.zindex) return a.zindex < b.zindex;
         return a.compindex < b.compindex;
@@ -910,7 +903,7 @@ test "cursor modes, popup and command line layer" {
     );
     try testing.expect(m.busy and m.cursor.shape == .vertical and m.cursor.percentage == 20 and m.cursor.hl == 5 and m.cursor.col == 3);
     const cmd = try m.overlay(cmdline_id, 40, 1, 5, 0);
-    cmd.put(0, 0, ":", 0);
+    cmd.cells[0].set(":");
     try testing.expectEqualStrings(":", m.grid(m.popup.grid).?.cell(0, 0).text());
     try testing.expect(m.pmenu == 6 and m.pmenu_sel == 7 and m.popup.selected == -1);
     try testing.expectEqualStrings("item", m.popup.items.items[0].word);

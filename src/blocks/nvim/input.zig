@@ -461,11 +461,8 @@ test "mouse-off selection stays in one grid and copies wide text in reading orde
     var model = grid.Model.init(std.testing.allocator);
     defer model.deinit();
     const g = try model.overlay(grid.cmdline_id, 5, 2, 0, 0);
-    g.put(0, 0, "界", 0);
-    g.put(0, 1, "", 0);
-    g.put(0, 2, "a", 0);
-    g.put(1, 0, "b", 0);
-    g.put(1, 1, "c", 0);
+    for ([_][]const u8{ "界", "", "a" }, g.cells[0..3]) |glyph, *cell| cell.set(glyph);
+    for ([_][]const u8{ "b", "c" }, g.cells[g.cols..][0..2]) |glyph, *cell| cell.set(glyph);
     var s = Selection.start(&model, .{ .grid = g.id, .row = 1, .col = 0 }).?;
     s.extend(.{ .grid = 1 });
     try std.testing.expect(s.span(g, 1) == null);
