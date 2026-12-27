@@ -55,8 +55,6 @@ pub const Editor = struct {
     client: [16]u8 = undefined,
     terminal_only: bool = false,
     enable: bool = false,
-    legacy_size: bool = false,
-    hinted_enable: ?bool = null,
     copy_generation: u64 = 0,
     seq: i64 = 0,
     pending: bool = false,
@@ -255,24 +253,23 @@ pub const Editor = struct {
         e.pending = true;
         e.requested = true;
         const mode: []const u8 = if (e.enable) "graphical" else "auto";
+        e.enable = false;
         const cols = @max(2, fit.cols);
         const rows = @max(2, fit.rows);
-        // Only the host knows before UI attach whether Nvim draws its own command line.
-        e.hinted_enable = if (!e.visible() and !e.legacy_size and fit.composed_rows > rows) e.enable else null;
-        e.enable = false;
-        if (e.hinted_enable == null) {
-            e.sendPoll(c, .{ .client = &e.client, .seq = e.seq, .cols = cols, .rows = rows, .events = events, .mode = mode });
-        } else {
-            e.sendPoll(c, .{ .client = &e.client, .seq = e.seq, .cols = cols, .rows = rows, .composed_rows = fit.composed_rows, .events = events, .mode = mode });
-        }
-    }
-
-    fn sendPoll(e: *Editor, c: *control.Control, args: anytype) void {
         c.callTimeout("block.method", .{
             .session_id = e.term.session_id,
             .block_id = e.term.block_id,
             .method = "gui",
-            .args = args,
+            .args = .{
+                .client = &e.client,
+                .seq = e.seq,
+                .cols = cols,
+                .rows = rows,
+                // Only the host knows before UI attach whether Nvim draws its own command line.
+                .composed_rows = if (!e.visible() and fit.composed_rows > rows) fit.composed_rows else rows,
+                .events = events,
+                .mode = mode,
+            },
         }, 2500, control.Callback.of(Editor, e, received));
     }
 
@@ -338,14 +335,6 @@ pub const Editor = struct {
         }
         if (e.stale) {
             e.stale = false;
-            return e.schedule(1);
-        }
-        // Older hosts reject unknown arguments. Retry the same mode without the size hint.
-        if (result == .err and e.hinted_enable != null and
-            (std.mem.eql(u8, result.err.code, "bad_request") or std.mem.eql(u8, result.err.code, "invalid_input")))
-        {
-            e.legacy_size = true;
-            e.enable = e.enable or e.hinted_enable.?;
             return e.schedule(1);
         }
         if (result == .err) {
