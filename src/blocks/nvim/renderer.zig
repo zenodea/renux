@@ -12,6 +12,7 @@ const gobject = @import("gobject");
 const cairo = @import("cairo");
 const pango = @import("pango");
 const pangocairo = @import("pangocairo");
+const cursor = @import("cursor.zig");
 const grid = @import("grid.zig");
 const guifont = @import("guifont.zig");
 const json = @import("../../util/json.zig");
@@ -33,11 +34,11 @@ pub const Hit = struct {
     chrome: bool = false,
 };
 
-fn px(n: anytype) f64 {
+pub fn px(n: anytype) f64 {
     return @floatFromInt(n);
 }
 
-fn rect(cr: *cairo.Context, color: u32, alpha: f64, x: f64, y: f64, w: f64, h: f64) void {
+pub fn rect(cr: *cairo.Context, color: u32, alpha: f64, x: f64, y: f64, w: f64, h: f64) void {
     const c = draw.channels(color);
     cr.setSourceRgba(c[0], c[1], c[2], alpha);
     cr.rectangle(x, y, w, h);
@@ -46,7 +47,7 @@ fn rect(cr: *cairo.Context, color: u32, alpha: f64, x: f64, y: f64, w: f64, h: f
 
 // File trees reserve a real space after a single-cell Nerd Font icon. Borrow
 // the ink area, not the grid column: hit testing and following text stay put.
-fn iconCells(cells: []const grid.Cell, i: usize) ?f64 {
+pub fn iconCells(cells: []const grid.Cell, i: usize) ?f64 {
     const glyph = cells[i].text();
     if (glyph.len < 3 or glyph.len > 4 or (std.unicode.utf8ByteSequenceLength(glyph[0]) catch return null) != glyph.len) return null;
     const cp = std.unicode.utf8Decode(glyph) catch return null;
@@ -60,7 +61,7 @@ fn iconCells(cells: []const grid.Cell, i: usize) ?f64 {
     return if (std.mem.eql(u8, next, " ")) 1.5 else 1;
 }
 
-fn boxCodepoint(text: []const u8) ?u32 {
+pub fn boxCodepoint(text: []const u8) ?u32 {
     if (text.len < 3 or text.len > 4) return null;
     if ((std.unicode.utf8ByteSequenceLength(text[0]) catch return null) != text.len) return null;
     const cp = std.unicode.utf8Decode(text) catch return null;
@@ -69,7 +70,7 @@ fn boxCodepoint(text: []const u8) ?u32 {
 
 // Font glyphs stop at the font's ascent/descent, leaving gaps when line height
 // or tracking increases. Use the terminal's full-cell geometry instead.
-fn drawBox(cr: *cairo.Context, cp: u32, color: u32, x: f64, y: f64, w: f64, h: f64) void {
+pub fn drawBox(cr: *cairo.Context, cp: u32, color: u32, x: f64, y: f64, w: f64, h: f64) void {
     const left = @round(x);
     const right = @round(x + w);
     if (boxdraw.isBlock(cp)) {
@@ -191,7 +192,7 @@ const Row = struct {
     }
 };
 
-const Bounds = struct {
+pub const Bounds = struct {
     x: f64,
     y: f64,
     w: f64,
@@ -253,7 +254,7 @@ const Slide = struct {
     }
 };
 
-const Layer = struct {
+pub const Layer = struct {
     const Trail = [64]Row;
     slide: ?Slide = null,
     id: u32,
@@ -328,7 +329,7 @@ const Layer = struct {
         return col >= px(l.left) and col < px(l.right) and row >= px(l.top) and row < px(l.bot);
     }
 
-    fn cursorY(l: *const Layer, c: grid.Cursor, h: f64) ?f64 {
+    pub fn cursorY(l: *const Layer, c: grid.Cursor, h: f64) ?f64 {
         const y = px(c.row) * h;
         if (!l.inBand(px(c.row), px(c.col))) return y;
         const shifted = y + @round(l.dy);
@@ -438,7 +439,7 @@ pub const Paint = struct {
     icon_font: ?*pango.FontDescription = null,
     tick: c_uint = 0,
     last_us: i64 = 0,
-    blink: ?struct { cursor: grid.Cursor, mode: u32, on: bool = true, timer: c_uint = 0 } = null,
+    blink: ?cursor.Blink = null,
 
     pub fn init(p: *Paint, area: *Canvas, model: *grid.Model, tv: *termview.TermView) void {
         p.term = tv;
@@ -458,7 +459,7 @@ pub const Paint = struct {
             if (p.tick != 0) a.as(gtk.Widget).removeTickCallback(p.tick);
             a.painter = null;
         }
-        p.stopBlink();
+        cursor.stopBlink(p);
         if (p.layout) |l| l.as(gobject.Object).unref();
         if (p.icon_font) |desc| desc.free();
         if (p.font) |*f| f.deinit();
@@ -789,7 +790,7 @@ pub const Paint = struct {
 
     fn paint(p: *Paint, sn: *gtk.Snapshot, widget_w: c_int, widget_h: c_int) void {
         p.look.cursor_visible = false;
-        defer if (!p.look.cursor_visible) p.stopBlink();
+        defer if (!p.look.cursor_visible) cursor.stopBlink(p);
         defer if (termview.on_drawn) |drawn| drawn(p.term);
         // Default cells are clear, so what shows behind the text is the pane's own background.
         defer termview.fadeInactive(p.term, sn, termview.theme_bg, px(widget_w), px(widget_h));
@@ -852,7 +853,7 @@ pub const Paint = struct {
             const y = layer.cursorY(c, p.cell_h) orelse return true;
             const cr = sn.appendCairo(&boundsRect(0, y, b.w, p.cell_h));
             defer cr.destroy();
-            p.cursor(cr, g, b, layer);
+            cursor.show(p, cr, g, b, layer);
         }
         return true;
     }
@@ -922,7 +923,7 @@ pub const Paint = struct {
                     rect(cr, if (bg != 0) bg else p.model.defaults.fg, 0.35, px(left) * p.cell_w, px(row) * p.cell_h, px(right - left) * p.cell_w, p.cell_h);
                 }
             };
-            if (p.model.cursor.grid == g.id and !p.model.busy) p.cursor(cr, g, b, layer);
+            if (p.model.cursor.grid == g.id and !p.model.busy) cursor.show(p, cr, g, b, layer);
         }
         p.dirty = false;
     }
@@ -1110,7 +1111,7 @@ pub const Paint = struct {
         }
     }
 
-    fn iconAt(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, text: []const u8, x: f64, y: f64, cols: f64) void {
+    pub fn iconAt(p: *Paint, cr: *cairo.Context, hl: grid.Highlight, text: []const u8, x: f64, y: f64, cols: f64) void {
         const layout = p.layout.?;
         layout.setFontDescription(p.icon_font orelse p.font.?.regular);
         layout.setText(@ptrCast(text.ptr), @intCast(text.len));
@@ -1128,7 +1129,7 @@ pub const Paint = struct {
         pangocairo.showLayout(cr, layout);
     }
 
-    fn textAt(p: *Paint, cr: anytype, hl: grid.Highlight, text: []const u8, x: f64, y: f64, width: f64) void {
+    pub fn textAt(p: *Paint, cr: anytype, hl: grid.Highlight, text: []const u8, x: f64, y: f64, width: f64) void {
         const layout = p.layout.?;
         const f = p.font.?;
         layout.setFontDescription(if (hl.bold) (if (hl.italic) f.bold_italic else f.bold) else if (hl.italic) f.italic else f.regular);
@@ -1151,134 +1152,6 @@ pub const Paint = struct {
         draw.setColor(cr, hl.fg);
         cr.moveTo(0, 0);
         pangocairo.showLayout(cr, layout);
-    }
-
-    fn stopBlink(p: *Paint) void {
-        if (p.blink) |b| if (b.timer != 0) {
-            _ = glib.Source.remove(b.timer);
-        };
-        p.blink = null;
-    }
-
-    fn blinkTick(data: ?*anyopaque) callconv(.c) c_int {
-        const p: *Paint = @ptrCast(@alignCast(data.?));
-        p.blink.?.timer = 0;
-        p.blink.?.on = !p.blink.?.on;
-        p.area.?.as(gtk.Widget).queueDraw();
-        return 0; // Only another paint of the focused cursor can rearm this.
-    }
-
-    fn blinkVisible(p: *Paint, timing: grid.Cursor.Blink) bool {
-        const c = p.model.cursor;
-        if (p.blink) |b| {
-            if (b.mode != p.model.mode or !std.meta.eql(b.cursor, c)) p.stopBlink();
-        }
-        const delay = if (p.blink) |b| (if (b.on) timing.on else timing.off) else timing.wait;
-        if (p.blink == null) p.blink = .{ .mode = p.model.mode, .cursor = c };
-        const b = &p.blink.?;
-        if (b.timer == 0) b.timer = glib.timeoutAdd(@max(50, delay), &blinkTick, p);
-        return b.on;
-    }
-
-    fn cursorShape(p: *Paint, focused: bool, x: f64, y: f64, w: f64, h: f64) termview.PaneCursor {
-        const c = p.model.cursor;
-        const prefs = &settings.current;
-        const style: c_int = switch (c.shape) {
-            .vertical => 0,
-            .block => 1,
-            .horizontal => 2,
-        };
-        const program = focused and prefs.cursor_style == .program;
-        // Don't also arm the shared terminal blink timer for a timed Nvim mode.
-        var shape: termview.PaneCursor = if (program and prefs.cursor_blink and c.blink != null)
-            .{ .box = .{ x, y, w, h }, .style = style, .visible = p.blinkVisible(c.blink.?) }
-        else shared: {
-            p.stopBlink();
-            break :shared termview.PaneCursor.resolve(p.term, style, x, y, w, h);
-        };
-        if (program and c.shape != .block) {
-            const extent = if (c.shape == .vertical) w else h;
-            const thickness = if (c.percentage == 0) prefs.cursor_width else @max(1, @round(extent * px(c.percentage) / 100));
-            shape.box = if (c.shape == .vertical) .{ x, y, thickness, h } else .{ x, y + h - thickness, w, thickness };
-        }
-        return shape;
-    }
-
-    fn cursor(p: *Paint, cr: *cairo.Context, g: *const grid.Grid, bounds_px: Bounds, layer: *const Layer) void {
-        const c = p.model.cursor;
-        if (p.term.cursor_suspended or c.row >= g.rows or c.col >= g.cols) return;
-        const cell = g.cell(c.row, c.col);
-        var hl = p.model.highlight(cell.hl);
-        const colors = p.model.cursorColors(termview.cursor_accent);
-        const color = colors.bg;
-        const wide = c.col + 1 < g.cols and g.cell(c.row, c.col + 1).text().len == 0;
-        const x = @round(px(c.col) * p.cell_w);
-        const y = layer.cursorY(c, p.cell_h) orelse return;
-        const w = @round(if (wide) 2 * p.cell_w else p.cell_w);
-        const h = p.cell_h;
-        const focused = p.term.active_pane and p.term.widget().hasFocus() != 0;
-        const shape = p.cursorShape(focused, x, y, w, h);
-        const box = shape.box;
-        const pos = [2]f64{ bounds_px.x + box[0], bounds_px.y + box[1] };
-        const drawn = if (p.transition) |m| m.map(pos, false) else pos;
-        if (p.transition) |m| if (!m.visible(pos, drawn)) return;
-        const left = p.pad_x + drawn[0];
-        const top = p.pad_y + drawn[1];
-        p.look = .{
-            .cursor_visible = focused,
-            .cursor_color = color,
-            .cursor_style = shape.shaderStyle(),
-            .cursor = .{ @floatCast(left), @floatCast(top), @floatCast(box[2]), @floatCast(box[3]) },
-            .fg = p.model.defaults.fg,
-            .bg = p.model.defaults.bg,
-        };
-        if (p.look.cursor_visible) {
-            // The IM context belongs to the covered terminal, not to the drawing area.
-            var location: gdk.Rectangle = .{
-                .f_x = @intFromFloat(left + x - box[0]),
-                .f_y = @intFromFloat(top + y - box[1]),
-                .f_width = @intFromFloat(w),
-                .f_height = @intFromFloat(h),
-            };
-            p.term.im.as(gtk.IMContext).setCursorLocation(&location);
-            if (p.term.preedit) |text| {
-                p.look.cursor_visible = false;
-                const layout = p.layout.?;
-                layout.setFontDescription(p.font.?.regular);
-                layout.setText(text.ptr, @intCast(text.len));
-                var advance_px: c_int = 0;
-                layout.getPixelSize(&advance_px, null);
-                const right = @round(px(g.cols) * p.cell_w);
-                const width = @min(right, px(advance_px));
-                const start = @min(x, right - width);
-                const normal = p.model.defaults;
-                rect(cr, normal.bg, 1, start, y, width, h);
-                p.textAt(cr, normal, text, start, y, width);
-                rect(cr, normal.fg, 1, start, y + h - 1, width, 1);
-                return;
-            }
-        }
-        if (!shape.visible) return;
-        if (shape.style == 3) {
-            draw.setColor(cr, color);
-            cr.setLineWidth(1);
-            cr.rectangle(x + 0.5, y + 0.5, w - 1, h - 1);
-            cr.stroke();
-            return;
-        }
-        rect(cr, color, 1, box[0], box[1], box[2], box[3]);
-        if (shape.style == 1 and cell.text().len > 0) {
-            hl.fg = if (settings.current.cursor_text_color != 0) settings.current.cursor_text_color else colors.fg;
-            if (boxCodepoint(cell.text())) |cp| {
-                drawBox(cr, cp, hl.fg, x, y, w, h);
-            } else if (iconCells(g.cells[c.row * g.cols ..][0..g.cols], c.col)) |cols| {
-                cr.save();
-                cr.rectangle(x, y, w, h);
-                cr.clip();
-                p.iconAt(cr, hl, cell.text(), x, y, cols);
-                cr.restore();
-            } else p.textAt(cr, hl, cell.text(), x, y, w);
-        }
     }
 
     fn menu(p: *const Paint, width: f64, height: f64) ?Menu {
@@ -1439,34 +1312,6 @@ test "Neovim motion is frame-rate independent and settles without overshoot" {
         try std.testing.expect(d >= previous and d <= 0);
     }
     try std.testing.expect(d == 0 and v == 0);
-}
-
-test "timed guicursor sizes feed the shader and motion restarts blinkwait" {
-    const saved = settings.current;
-    defer settings.current = saved;
-    settings.current.cursor_style = .program;
-    settings.current.cursor_blink = true;
-    var model = grid.Model.init(std.testing.allocator);
-    defer model.deinit();
-    model.cursor = .{ .shape = .vertical, .percentage = 30, .blink = .{ .wait = 700, .on = 250, .off = 400 } };
-    var p: Paint = .{ .model = &model };
-    defer p.stopBlink();
-    const bar = p.cursorShape(true, 20, 40, 10, 20);
-    try std.testing.expectEqual([4]f64{ 20, 40, 3, 20 }, bar.box);
-    try std.testing.expectEqual(2, bar.shaderStyle());
-    const timer = p.blink.?.timer;
-    p.blink.?.on = false;
-    try std.testing.expect(!p.cursorShape(true, 20, 40, 10, 20).visible);
-    try std.testing.expectEqual(timer, p.blink.?.timer);
-    model.cursor.col += 1;
-    try std.testing.expect(p.cursorShape(true, 30, 40, 10, 20).visible);
-    try std.testing.expect(timer != p.blink.?.timer);
-    model.cursor.shape = .horizontal;
-    const line = p.cursorShape(true, 30, 40, 10, 20);
-    try std.testing.expectEqual([4]f64{ 30, 54, 10, 6 }, line.box);
-    try std.testing.expectEqual(3, line.shaderStyle());
-    model.cursor.percentage = 1;
-    try std.testing.expectEqual(1, p.cursorShape(true, 30, 40, 10, 20).box[3]);
 }
 
 test "far jumps replace queued scrolling; a zero length never leaves a stale offset" {
