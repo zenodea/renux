@@ -266,13 +266,18 @@ pub const PopupItem = struct {
     info: []const u8,
 };
 
+/// Whether a codepoint is drawn in the cell before it: a combining mark, a skin tone, or
+/// whatever follows a zero-width joiner.
+pub fn joinsCell(cp: u21, after_joiner: bool) bool {
+    return after_joiner or glib.unicharIszerowidth(cp) != 0 or (cp >= 0x1f3fb and cp <= 0x1f3ff);
+}
+
 fn displayColumns(s: []const u8) usize {
     var columns: usize = 0;
     var it = (std.unicode.Utf8View.init(s) catch return s.len).iterator();
     var join = false;
     while (it.nextCodepoint()) |cp| {
-        if (!join and glib.unicharIszerowidth(cp) == 0 and !(cp >= 0x1f3fb and cp <= 0x1f3ff))
-            columns += if (glib.unicharIswide(cp) != 0) @as(usize, 2) else 1;
+        if (!joinsCell(cp, join)) columns += if (glib.unicharIswide(cp) != 0) @as(usize, 2) else 1;
         join = cp == 0x200d;
     }
     return columns;

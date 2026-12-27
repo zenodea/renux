@@ -31,7 +31,7 @@ fn text(alloc: Allocator, line: *Line, bytes: []const u8, hl: u32) !void {
     while (it.nextCodepointSlice()) |part| {
         if (line.items.len >= max_cells) break;
         const cp = std.unicode.utf8Decode(part) catch return invalid;
-        if (join or (cp >= 128 and glib.unicharIszerowidth(cp) != 0) or (cp >= 0x1f3fb and cp <= 0x1f3ff)) {
+        if (grid.joinsCell(cp, join)) {
             join = cp == 0x200d;
             var i = line.items.len;
             if (i > 0 and line.items[i - 1].len == 0) i -= 1;
