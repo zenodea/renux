@@ -365,8 +365,6 @@ const renamed = [_][2][:0]const u8{
     .{ "pad_x", "padding-x" },
     .{ "pad_y", "padding-y" },
     .{ "recent_paths_shown", "recent-paths" },
-    // The file browser's key is from before there was a web browser, which is `picker-web`.
-    .{ "picker_files", "picker-browser" },
 };
 
 const ranges = [_]struct { []const u8, f64, f64 }{

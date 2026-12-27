@@ -22,7 +22,6 @@
           python = pkgs.python3.withPackages (p: [ p.msgpack ]);
         in rec {
           default = renux;
-          renux-browser = renux; # Compatibility with the old opt-in package name.
           renux = pkgs.stdenv.mkDerivation {
             pname = "renux";
             inherit version;

@@ -90,7 +90,7 @@ Add `renux` to the arguments of `outputs`. Append this module to your host's `ni
 
 Rebuild your system as usual. The package includes the `renux` command, a desktop entry,
 Python with `msgpack`, and Chromium as a fallback if it isn't already on your PATH.
-`nix build` builds the same package. The old `renux-browser` name is an alias.
+`nix build` builds the same package.
 
 ### Build from source on Linux
 
