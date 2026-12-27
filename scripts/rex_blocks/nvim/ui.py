@@ -114,6 +114,13 @@ _MENU_TEXT = 96 * 1024
 _MENU_LIMIT = 160 * 1024
 # Losing one of these leaves a message or a list out of date, never the grid.
 _DROPPABLE = ('msg_', 'cmdline_', 'tabline_', 'wildmenu_')
+# Ids of a view's requests to Neovim. View.receive tells the replies apart by them.
+_ID_ATTACH = 1  # nvim_ui_attach
+_ID_REFRESH = 2  # a later status, for the title and the preferences
+_ID_STATUS = 3  # the first status, which decides how to attach
+_ID_DETACH = 4  # nvim_ui_detach, after the probe for the user's own widgets
+_ID_CHANNEL = 5  # nvim_get_chan_info
+_ID_WINDOWS = 6  # the window layout of a composed view
 
 
 def _number(n, maximum):
@@ -198,7 +205,7 @@ class View:
         self.placeholders = False
         self.image_rows = {}
         self.default_font = None
-        self.send([0, 3, 'nvim_exec_lua', [_STATUS, []]])
+        self.send([0, _ID_STATUS, 'nvim_exec_lua', [_STATUS, []]])
 
     def send(self, message):
         self.writer.write(msgpack.packb(message, use_bin_type=True))
@@ -260,13 +267,13 @@ class View:
             while data := await reader.read(65536):
                 unpacker.feed(data)
                 for msg in unpacker:
-                    if msg[:2] in ([1, 2], [1, 3]):
+                    if msg[:2] in ([1, _ID_REFRESH], [1, _ID_STATUS]):
                         if msg[3] == 'starting':
                             if loop.time() >= retry_after:
                                 self.starting = True
                                 return
                             await asyncio.sleep(.02)
-                            self.send([0, 3, 'nvim_exec_lua', [_STATUS, []]])
+                            self.send([0, _ID_STATUS, 'nvim_exec_lua', [_STATUS, []]])
                             continue
                         self.next_status = loop.time() + .5
                         if isinstance(msg[3], list) and len(msg[3]) == 5:
@@ -277,15 +284,15 @@ class View:
                             if isinstance(title, str) and title.isprintable():
                                 # Renux ignores a title over 224 bytes.
                                 self.title = title.encode()[:224].decode(errors='ignore')
-                        if msg[1] == 3:
+                        if msg[1] == _ID_STATUS:
                             self.composed = self.composed or self.configured
                             self.probe = self.probe and not self.composed
                             # Attaching even briefly at the wrong height also resizes the visible TUI.
                             if self.composed or self.probe:
-                                self.send([0, 1, 'nvim_ui_attach', [*composed_size, _GRID]])
+                                self.send([0, _ID_ATTACH, 'nvim_ui_attach', [*composed_size, _GRID]])
                             else:
-                                self.send([0, 1, 'nvim_ui_attach', [*self.size, _OPTIONS]])
-                    elif msg[:2] == [1, 1]:
+                                self.send([0, _ID_ATTACH, 'nvim_ui_attach', [*self.size, _OPTIONS]])
+                    elif msg[:2] == [1, _ID_ATTACH]:
                         if msg[2] is not None:
                             raise ValueError(f'nvim_ui_attach failed: {msg[2]}')
                         # Only before override does option_set reveal widgets owned by vim.ui_attach().
@@ -296,22 +303,22 @@ class View:
                             else:
                                 # Renegotiating override in place can deliver grid_line
                                 # before grid_resize on reconnect. Start a fresh frame.
-                                self.send([0, 4, 'nvim_ui_detach', []])
+                                self.send([0, _ID_DETACH, 'nvim_ui_detach', []])
                                 continue
                         if self.composed:
                             self.size = composed_size
-                            self.send([0, 5, 'nvim_get_chan_info', [0]])
+                            self.send([0, _ID_CHANNEL, 'nvim_get_chan_info', [0]])
                         else:
                             self.attached.set()
-                    elif msg[:2] in ([1, 5], [1, 6]) and msg[2] is not None:
+                    elif msg[:2] in ([1, _ID_CHANNEL], [1, _ID_WINDOWS]) and msg[2] is not None:
                         # Missing layout notifications must not disable the editor.
                         self.attached.set()
-                    elif msg[:2] == [1, 5]:
+                    elif msg[:2] == [1, _ID_CHANNEL]:
                         chan = msg[3]['id']
                         if not _number(chan, 2147483647) or not chan:
                             raise ValueError('Neovim sent an invalid channel')
-                        self.send([0, 6, 'nvim_exec_lua', [_WINDOWS, [chan]]])
-                    elif msg[:2] in ([1, 6], [2, 'renux_windows']):
+                        self.send([0, _ID_WINDOWS, 'nvim_exec_lua', [_WINDOWS, [chan]]])
+                    elif msg[:2] in ([1, _ID_WINDOWS], [2, 'renux_windows']):
                         windows = msg[3] if msg[0] == 1 else msg[2][0]
                         if not isinstance(windows, list) or len(windows) > 256 or not all(
                                 isinstance(w, list) and len(w) == 5 and all(_number(n, 2147483647) for n in w)
@@ -324,14 +331,14 @@ class View:
                             self.attached.set()
                         else:
                             self.windows = windows
-                    elif msg[:2] == [1, 4]:
+                    elif msg[:2] == [1, _ID_DETACH]:
                         # The probe can emit a final partial flush before detach.
                         if msg[2] is not None:
                             raise ValueError(f'nvim_ui_detach failed: {msg[2]}')
                         self.queue.clear()
                         self.pending = 0
                         self.placeholders = False
-                        self.send([0, 1, 'nvim_ui_attach', [*self.size, _OPTIONS]])
+                        self.send([0, _ID_ATTACH, 'nvim_ui_attach', [*self.size, _OPTIONS]])
                     elif msg[:2] == [2, 'redraw']:
                         for event in msg[2]:
                             if not isinstance(event, list) or not event or not isinstance(event[0], str):
@@ -519,7 +526,7 @@ async def poll(editor, args):
                     params[3] = 0  # Screen coordinates, including floats and popup menus.
             view.send([2, method, params])
         if loop.time() >= view.next_status:
-            view.send([0, 2, 'nvim_exec_lua', [_STATUS, []]])
+            view.send([0, _ID_REFRESH, 'nvim_exec_lua', [_STATUS, []]])
             view.next_status = float('inf')
         if view.timer:
             view.timer.cancel()
