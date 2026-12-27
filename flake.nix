@@ -39,7 +39,8 @@
             preFixup = ''
               # Rex can reuse the same interpreter through the system or profile symlink after upgrades.
               ln -s ${python}/bin/python3 "$out/share/renux/rex_blocks/python3"
-              gappsWrapperArgs+=(--prefix PATH : "${python}/bin" --suffix PATH : "${pkgs.chromium}/bin")
+              # Both are fallbacks: a Rex server that Renux starts hands this PATH to every shell.
+              gappsWrapperArgs+=(--suffix PATH : "${python}/bin" --suffix PATH : "${pkgs.chromium}/bin")
             '';
             # Ghostty's package set also provides gobject; build.zig.zon must keep Ghostty's URL and hash.
             zigBuildFlags = [
