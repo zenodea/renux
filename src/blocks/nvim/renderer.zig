@@ -885,6 +885,8 @@ pub const Paint = struct {
 
     // Let GTK reuse glyphs instead of rasterizing and uploading the entire
     // pane on every scroll tick. Keep the compositor for overlapping grids.
+    // Only a composed view has a single grid: with multigrid there are always
+    // a window grid and the command line besides grid 1.
     fn snapshotGrid(p: *Paint, sn: *gtk.Snapshot, width: f64, height: f64) bool {
         if (p.transition != null or p.selection != null or p.model.grids.items.len != 1 or p.placements != 0 or p.menu(width, height) != null) return false;
         if (p.term.term()) |t| if (t.hasGraphics()) return false;
