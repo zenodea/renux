@@ -40,18 +40,23 @@ def claim(home):
 
 
 def sweep(folder):
-    # A killed helper cannot remove its profile and cookies. A live one still holds its lock.
-    for home in folder.glob('renux-tabs-*'):
-        with suppress(OSError):
-            info = home.lstat()
-            if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
-                continue
-            fd = os.open(home / 'renux.lock', os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                shutil.rmtree(home, ignore_errors=True)
-            finally:
-                os.close(fd)
+    # A killed helper cannot remove its profile and cookies, nor a killed Renux its pane's display.
+    # A live one still holds its lock. The last name exists only once that lock is held:
+    # a display binds its socket after locking, so one that is still starting is left alone.
+    for pattern, lock, locked in (('renux-tabs-*', 'renux.lock', 'renux.lock'),
+                                  ('renux-pane-*', 'wayland.lock', 'wayland')):
+        for home in folder.glob(pattern):
+            with suppress(OSError):
+                info = home.lstat()
+                if info.st_uid != os.getuid() or not stat.S_ISDIR(info.st_mode):
+                    continue
+                (home / locked).lstat()
+                fd = os.open(home / lock, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    shutil.rmtree(home, ignore_errors=True)
+                finally:
+                    os.close(fd)
 
 
 def register(home):

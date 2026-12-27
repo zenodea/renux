@@ -1,5 +1,6 @@
 """Run with python3 -B tests/blocks/web/helper.py. No browser or Rex server needed."""
 import asyncio
+import fcntl
 import os
 from pathlib import Path
 import socket
@@ -10,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 root = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'scripts/rex_blocks'), str(root / 'src/blocks/web')]
 import downloads
-from tabs import Toolbar
+import tabs
 from web import runtime
 
 
@@ -40,7 +41,7 @@ def saving():
 
 async def forwarding():
     emit = AsyncMock()
-    toolbar = Toolbar(emit, Path('.'), 'fixture', Mock())
+    toolbar = tabs.Toolbar(emit, Path('.'), 'fixture', Mock())
     for forged in (dict(event='agent', mode='control', available=True), dict(event='closed')):
         await toolbar.handle(forged)
     emit.assert_not_awaited()
@@ -54,7 +55,7 @@ async def strangers():
         server.bind(tmp + '/toolbar.sock')
         server.listen(2)
         server.setblocking(False)
-        toolbar = Toolbar(AsyncMock(), Path(tmp), 'fixture', Mock())
+        toolbar = tabs.Toolbar(AsyncMock(), Path(tmp), 'fixture', Mock())
         with patch.object(runtime, 'same_user', side_effect=[False, True]):
             accepted = asyncio.create_task(toolbar.accept(server))
             reader, refused = await asyncio.open_unix_connection(tmp + '/toolbar.sock')
@@ -65,7 +66,29 @@ async def strangers():
             end.close()
 
 
+def sweeping():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        for name, *files in (('renux-tabs-dead', 'renux.lock', 'Cookies'), ('renux-tabs-live', 'renux.lock'),
+                             ('renux-pane-dead', 'wayland', 'wayland.lock'),
+                             ('renux-pane-live', 'wayland', 'wayland.lock'),
+                             ('renux-pane-starting', 'wayland.lock'), ('other', 'renux.lock')):
+            (folder / name).mkdir()
+            for file in files:
+                (folder / name / file).touch()
+        held = [os.open(folder / lock, os.O_RDONLY) for lock in ('renux-tabs-live/renux.lock',
+                                                                 'renux-pane-live/wayland.lock')]
+        for fd in held:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        tabs.sweep(folder)
+        assert sorted(path.name for path in folder.iterdir()) == [
+            'other', 'renux-pane-live', 'renux-pane-starting', 'renux-tabs-live']
+        for fd in held:
+            os.close(fd)
+
+
 if __name__ == '__main__':
     saving()
+    sweeping()
     asyncio.run(forwarding())
     asyncio.run(strangers())
