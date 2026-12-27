@@ -13,6 +13,7 @@ const markdown = @import("sections.zig");
 const Review = @import("review.zig").Review;
 const Search = @import("search.zig").Search;
 const passages = @import("passages.zig");
+const selection = @import("selection.zig");
 const scrolling = @import("../shared/scroll.zig");
 const zooming = @import("../shared/zoom.zig");
 const caret = @import("caret.zig");
@@ -492,8 +493,8 @@ pub const Document = struct {
     }
 
     fn extendSelection(d: *Document, content: *gtk.Widget) void {
-        if (!passages.isVisual(content)) return;
-        passages.extendToCaret(content);
+        if (!selection.isVisual(content)) return;
+        selection.extendToCaret(content);
         d.review.selectionChanged();
     }
 
@@ -525,7 +526,7 @@ pub const Document = struct {
         if (flash.active(&d.jump_labels)) {
             if (keys.isModifier(k)) return false;
             if (flash.key(&d.jump_labels, k, mods)) |target| {
-                if (!passages.isVisual(content)) passages.clear(content);
+                if (!selection.isVisual(content)) selection.clear(content);
                 if (caret.point(content, target.label, target.byte)) |box| {
                     d.extendSelection(content);
                     d.syncCaret();
@@ -593,7 +594,7 @@ pub const Document = struct {
             if (k == 'z' or k == 't' or k == 'b') {
                 var x: f64 = 0;
                 var y: f64 = 0;
-                if (passages.selected(content)) |s| {
+                if (selection.selected(content)) |s| {
                     if (s.label.as(gtk.Widget).translateCoordinates(d.clamp.as(gtk.Widget), 0, 0, &x, &y) == 0) return true;
                 } else if (caret.current(content)) |box| {
                     if (content.translateCoordinates(d.clamp.as(gtk.Widget), 0, box.y, &x, &y) == 0) return true;

@@ -11,6 +11,7 @@ const pango = @import("pango");
 const cairo = @import("cairo");
 const pangocairo = @import("pangocairo");
 const passages = @import("passages.zig");
+const selection = @import("selection.zig");
 const settings = @import("../../settings/settings.zig");
 const termview = @import("../../terminal/termview.zig");
 const draw = @import("../../util/draw.zig");
@@ -410,7 +411,7 @@ pub fn halfPage(root: *gtk.Widget, up: bool, page_height: f64, count: u16) ?Box 
 
 fn motion(root: *gtk.Widget, key: c_uint, count: u16, distance: ?f64) ?Box {
     const s = State.get(root) orelse return null;
-    if (!passages.isVisual(root) and passages.selected(root) != null) passages.clear(root);
+    if (!selection.isVisual(root) and selection.selected(root) != null) selection.clear(root);
     // Absolute jumps also work from a viewport with no selectable text.
     const from = if (key == 'g' or key == 'G') null else current(root);
     var goal: ?f64 = null;
@@ -444,7 +445,7 @@ pub fn show(root: *gtk.Widget, enabled: bool) void {
     const s = State.get(root) orelse return;
     // Do not query selections from the overlay allocation callback. Resolving
     // a folded selection can itself clear attributes and queue a new layout.
-    s.enabled = enabled and (passages.isVisual(root) or passages.selected(root) == null);
+    s.enabled = enabled and (selection.isVisual(root) or selection.selected(root) == null);
     invalidate(root);
 }
 
@@ -547,7 +548,7 @@ pub fn shaderCursor(root: *gtk.Widget, look: *@import("../../terminal/shader.zig
     look.cursor_style = switch (settings.current.cursor_style) {
         .bar => 2,
         .underline => 3,
-        .program, .block => if (passages.isVisual(root) or passages.highlighted(box.label)) 1 else 0,
+        .program, .block => if (selection.isVisual(root) or passages.highlighted(box.label)) 1 else 0,
     };
     return cursor;
 }
@@ -570,7 +571,7 @@ fn paint(area: *gtk.DrawingArea, cr: *cairo.Context, w: c_int, h: c_int, _: ?*an
         .underline => cr.rectangle(0, height - prefs.cursor_width, width, prefs.cursor_width),
         .program, .block => {
             // Leave active selection and review backgrounds visible.
-            if (passages.isVisual(root) or passages.highlighted(box.label)) {
+            if (selection.isVisual(root) or passages.highlighted(box.label)) {
                 draw.setColor(cr, draw.rgb(fg));
                 cr.setLineWidth(1.5);
                 cr.rectangle(0.75, 0.75, @max(1, width - 1.5), @max(1, height - 1.5));
@@ -727,10 +728,10 @@ test "Markdown reading cursor follows wrapped lines, graphemes and live content"
     try std.testing.expectEqual(1, halfPage(root, false, height, 1).?.line);
     try std.testing.expectEqual(lines - 1, move(root, 'j', 999).?.line);
     _ = move(root, 'l', 999);
-    try std.testing.expect(passages.atCaret(root) != null);
-    try std.testing.expectEqualStrings("The final sentence.", passages.selected(root).?.quote);
+    try std.testing.expect(selection.atCaret(root) != null);
+    try std.testing.expectEqualStrings("The final sentence.", selection.selected(root).?.quote);
     _ = move(root, 'k', 1);
-    try std.testing.expect(passages.selected(root) == null);
+    try std.testing.expect(selection.selected(root) == null);
     // Constrain the viewport independently of the display's scale, font
     // settings and the size the window manager chose for the toplevel.
     const adj = scroll.getVadjustment();
@@ -771,7 +772,7 @@ test "Markdown Vim motions use visible graphemes and cross label boundaries" {
     window.setChild(scroll.as(gtk.Widget));
     window.setDefaultSize(640, 180);
     attach(root, scroll);
-    passages.watch(root, null, &struct {
+    selection.watch(root, null, &struct {
         fn changed(_: ?*anyopaque) void {}
     }.changed);
     window.present();
@@ -806,11 +807,11 @@ test "Markdown Vim motions use visible graphemes and cross label boundaries" {
     try std.testing.expect(move(root, 'G', 1).?.label == first);
     try std.testing.expectEqual(0, move(root, 'b', 999).?.byte);
     _ = move(root, '^', 1);
-    passages.visual(root);
+    selection.visual(root);
     show(root, true);
     try std.testing.expect(State.get(root).?.enabled);
     _ = move(root, 'w', 1);
-    try std.testing.expect(passages.isVisual(root) and passages.selected(root) != null);
+    try std.testing.expect(selection.isVisual(root) and selection.selected(root) != null);
     show(root, false);
     try std.testing.expect(!State.get(root).?.enabled);
 }

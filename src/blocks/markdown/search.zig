@@ -6,6 +6,7 @@ const glib = @import("glib");
 const icons = @import("../../icons/icons.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const passages = @import("passages.zig");
+const selection = @import("selection.zig");
 const caret = @import("caret.zig");
 const gpa = std.heap.c_allocator;
 
@@ -97,7 +98,7 @@ pub const Search = struct {
         _ = s.entry.as(gtk.Widget).grabFocus();
         // Transfer PRIMARY to the entry before clearing a native label selection.
         s.entry.as(gtk.Editable).selectRegion(0, -1);
-        if (s.root) |root| passages.clear(root);
+        if (s.root) |root| selection.clear(root);
     }
 
     pub fn close(s: *Search) bool {
@@ -106,7 +107,7 @@ pub const Search = struct {
         s.reveal.setRevealChild(0);
         s.entry.as(gtk.Editable).setText("");
         s.count.setText("");
-        if (s.root) |root| passages.clear(root);
+        if (s.root) |root| selection.clear(root);
         return true;
     }
 
@@ -136,14 +137,14 @@ pub const Search = struct {
             const focus = (s.bar.getRoot() orelse return).getFocus() orelse return;
             if (focus != s.tv.widget() and (focus.isAncestor(s.bar) == 0 or s.entry.as(gtk.Editable).getSelectionBounds(null, null) != 0)) return;
         }
-        const hit = results.hit orelse return passages.clear(root);
+        const hit = results.hit orelse return selection.clear(root);
         // A closed section's body is outside the widget tree until it opens.
         const folded = hit.label.as(gtk.Widget).isAncestor(root) == 0;
         if (folded) {
-            if (!scroll) return passages.clear(root);
+            if (!scroll) return selection.clear(root);
             unfold(root, hit.label);
         }
-        passages.prepareMatch(root);
+        selection.prepareMatch(root);
         hit.select();
         const doc = switch (s.tv.view orelse return) {
             .rip => |r| {

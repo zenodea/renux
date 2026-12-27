@@ -6,6 +6,7 @@ const glib = @import("glib");
 const gobject = @import("gobject");
 const Document = @import("block.zig").Document;
 const passages = @import("passages.zig");
+const selection = @import("selection.zig");
 const control = @import("../../rex/control.zig");
 const Server = @import("../../rex/server.zig").Server;
 const json = @import("../../util/json.zig");
@@ -377,7 +378,7 @@ pub const Review = struct {
             r.insert(r.anchor());
             if (r.editing) |e| r.showQuote(e);
         }
-        passages.watch(r.root(), r, changed);
+        selection.watch(r.root(), r, changed);
         const click = gtk.GestureClick.new();
         click.as(gtk.EventController).setPropagationPhase(.capture);
         _ = gtk.GestureClick.signals.released.connect(click, *Review, &passageClicked, r, .{});
@@ -569,7 +570,7 @@ pub const Review = struct {
         r.show(r.index(b) orelse return);
     }
     fn passageClicked(_: *gtk.GestureClick, n: c_int, x: f64, y: f64, r: *Review) callconv(.c) void {
-        if (n != 1 or passages.selected(r.root()) != null) return;
+        if (n != 1 or selection.selected(r.root()) != null) return;
         if (passages.hit(r.root(), &.{}, x, y)) |number| r.show(number - 1);
     }
     fn anchor(r: *Review) ?*gtk.Widget {
@@ -745,7 +746,7 @@ pub const Review = struct {
         const target = r.mark(i) orelse return;
         r.active = i;
         if (passages.locate(r.root(), target)) |w| {
-            passages.clear(r.root());
+            selection.clear(r.root());
             r.doc.ensure_visible = true;
             r.doc.scrollTo(w);
             if (r.editing == null) r.panel.setVisible(0);
@@ -759,14 +760,14 @@ pub const Review = struct {
     }
     pub fn selectionChanged(r: *Review) void {
         r.doc.syncCaret();
-        r.mode.setVisible(@intFromBool(passages.isVisual(r.root())));
-        r.tools.setVisible(@intFromBool(r.editing == null and passages.selected(r.root()) != null));
+        r.mode.setVisible(@intFromBool(selection.isVisual(r.root())));
+        r.tools.setVisible(@intFromBool(r.editing == null and selection.selected(r.root()) != null));
     }
     fn copySelection(_: *gtk.Button, r: *Review) callconv(.c) void {
-        const selection = passages.selected(r.root()) orelse return;
-        r.copy(selection.quote);
-        if (passages.isVisual(r.root())) {
-            passages.finishYank(r.root());
+        const picked = selection.selected(r.root()) orelse return;
+        r.copy(picked.quote);
+        if (selection.isVisual(r.root())) {
+            selection.finishYank(r.root());
             if (@import("caret.zig").current(r.root())) |box| r.doc.revealLine(box);
         }
         r.tools.setVisible(0);
@@ -779,7 +780,7 @@ pub const Review = struct {
     fn comment(_: *gtk.Button, r: *Review) callconv(.c) void {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        const s = passages.quoted(arena.allocator(), r.root(), passages.selected(r.root()) orelse return) catch return;
+        const s = selection.quoted(arena.allocator(), r.root(), selection.selected(r.root()) orelse return) catch return;
         if (s.quote.len > 2048 or s.context.len > 1024) return r.server.notifyMessage("Select a shorter quote");
         r.compose(.{ .note = Draft.init(s.quote, s.context, "", passages.placeOf(r.root(), s)) catch return });
     }
@@ -810,8 +811,8 @@ pub const Review = struct {
         r.doc.beginEdit();
         r.composing = false;
         r.input.setEditable(1);
-        const selection = passages.selected(r.root());
-        r.insert(if (selection != null and e.reply == null and e.draft_id == null) selection.?.last.as(gtk.Widget) else r.anchor());
+        const picked = selection.selected(r.root());
+        r.insert(if (picked != null and e.reply == null and e.draft_id == null) picked.?.last.as(gtk.Widget) else r.anchor());
         r.history.as(gtk.Widget).setVisible(0);
         r.input.as(gtk.Widget).setTooltipText(if (e.reply != null) "Enter sends a shared reply · Shift+Enter inserts a line · Esc cancels" else "Enter saves locally · Shift+Enter inserts a line · Esc cancels");
         r.showQuote(e);
@@ -847,7 +848,7 @@ pub const Review = struct {
         r.editor.setCanTarget(0);
         r.reveal.setRevealChild(0);
         if (r.editor.getVisible() != 0 and r.reveal.getChildRevealed() == 0) r.finishClose();
-        passages.restore(r.root());
+        selection.restore(r.root());
     }
     fn reloadDrafts(r: *Review) void {
         if (r.request != null) return r.server.notifyMessage("Comments are updating. Try again.");
@@ -918,7 +919,7 @@ pub const Review = struct {
         if (old) |previous| previous.free();
         r.active = existing orelse drafts.items.len - 1;
         r.closeEditor();
-        if (passages.isVisual(r.root())) passages.clear(r.root());
+        if (selection.isVisual(r.root())) selection.clear(r.root());
         r.refresh();
     }
     fn preeditChanged(_: *gtk.TextView, text: [*:0]const u8, r: *Review) callconv(.c) void {
@@ -972,12 +973,12 @@ pub const Review = struct {
         if (mods & ~@as(u4, keys.shift) != 0) return false;
         switch (k) {
             'v', 'V' => {
-                if (k == 'V') passages.visualLine(r.root()) else passages.visual(r.root());
+                if (k == 'V') selection.visualLine(r.root()) else selection.visual(r.root());
                 selectionChanged(r);
             },
             '[', ']', '{', '}' => {
                 const backwards = k == '[' or k == '{';
-                if (passages.motion(r.root(), backwards, k == '{' or k == '}', @max(1, prefix))) |target| {
+                if (selection.motion(r.root(), backwards, k == '{' or k == '}', @max(1, prefix))) |target| {
                     if (@import("caret.zig").current(r.root())) |box| {
                         r.doc.revealLine(box);
                     } else r.doc.scrollTo(target);
@@ -985,7 +986,7 @@ pub const Review = struct {
                 }
             },
             'c', 'y' => {
-                if (passages.selected(r.root()) == null and passages.atCaret(r.root()) != null) selectionChanged(r);
+                if (selection.selected(r.root()) == null and selection.atCaret(r.root()) != null) selectionChanged(r);
                 if (k == 'c') comment(r.menu, r) else copySelection(r.menu, r);
             },
             'n', 'N' => {
@@ -1014,7 +1015,7 @@ pub const Review = struct {
                 }
                 r.panel.setVisible(0);
                 r.tools.setVisible(0);
-                passages.clear(r.root());
+                selection.clear(r.root());
             },
             else => return false,
         }
