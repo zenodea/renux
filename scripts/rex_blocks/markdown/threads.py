@@ -52,7 +52,9 @@ _FIELDS = dict(_NOTE, id=_ID, resolved=_BOOL, replies={'type': 'array', 'maxItem
 _STORED = {'type': 'array', 'maxItems': 128,
            'items': {'type': 'object', 'properties': dict(_FIELDS, **_PLACE, created=_CREATED),
                      'required': list(_FIELDS)}}
-_RETRY = 10  # Seconds in which the same reply again is a repeated request, not a new reply.
+# Seconds in which the same reply again is a repeated request, not a new reply. Longer than the
+# 15 seconds the app waits for an answer, so sending again after a timeout cannot store it twice.
+_RETRY = 30
 _LIMIT = 220 * 1024  # Leave room for detached flags and the response envelope.
 
 

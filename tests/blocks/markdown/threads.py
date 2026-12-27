@@ -50,7 +50,8 @@ class CommentTests(unittest.TestCase):
         self.api = threads.Threads(self.other, self.project)
         self.assertEqual(self.call(), result)
         now = int(time.time())
-        for later, count in ((0, 1), (1, 1), (60, 2)):
+        # 16 seconds: the app gave up after 15 and the person sent the reply again.
+        for later, count in ((0, 1), (1, 1), (16, 1), (60, 2)):
             with patch('time.time', return_value=now + later):
                 reply = self.call('reply', id=cid, text='Added.')
             self.assertEqual([r['text'] for r in reply['comments'][0]['replies']], ['Added.'] * count)
