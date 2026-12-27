@@ -9,6 +9,7 @@ const graphene = @import("graphene");
 const pango = @import("pango");
 const json = @import("../../util/json.zig");
 const passages = @import("../markdown/passages.zig");
+const selection = @import("../markdown/selection.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const Rgb = @import("../../theme/theme.zig").Rgb;
 const Agent = @import("block.zig").Agent;
@@ -205,14 +206,14 @@ fn at(content: *Widget, label: *gtk.Label, x: f64, y: f64) ?usize {
 }
 
 /// Where the button went down, on the one pointer that there is.
-var down: ?passages.Point = null;
+var down: ?selection.Point = null;
 
 fn clicked(controller: *gtk.EventControllerLegacy, event: *gdk.Event, tv: *TermView) callconv(.c) c_int {
     const kind = event.getEventType();
     if (kind != .button_press and kind != .button_release) return 0;
     const from = down;
     down = null;
-    var to: passages.Point = undefined;
+    var to: selection.Point = undefined;
     if (@as(*gdk.ButtonEvent, @ptrCast(event)).getButton() != 1 or event.getPosition(&to.x, &to.y) == 0) return 0;
     if (kind == .button_press) {
         if (!event.getModifierState().shift_mask) down = to;

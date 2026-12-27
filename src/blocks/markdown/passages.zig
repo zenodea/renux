@@ -14,13 +14,6 @@ const Place = @import("drafts.zig").Place;
 const Quoted = @import("math.zig").Quoted;
 const gpa = std.heap.c_allocator;
 
-// The agent block still asks for these here.
-pub const selected = selection.selected;
-pub const quoted = selection.quoted;
-pub const clear = selection.clear;
-pub const watch = selection.watch;
-pub const Point = selection.Point;
-
 pub const Mark = struct {
     quote: []const u8,
     context: []const u8 = "",

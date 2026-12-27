@@ -9,6 +9,7 @@ const json = @import("../../util/json.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const Agent = @import("block.zig").Agent;
 const passages = @import("../markdown/passages.zig");
+const selection = @import("../markdown/selection.zig");
 const caret = @import("../markdown/caret.zig");
 const fold = @import("fold.zig");
 const beside = @import("margin.zig");
@@ -94,9 +95,9 @@ pub const Reading = struct {
         add.setChild(comment_label.as(gtk.Widget));
         compact.addSetters(caption.as(gobject.Object), "visible", @as(c_int, 0), @as(?*anyopaque, null));
         _ = button(tv, nav, "note-done", "window-close-symbolic", null, "Return to prompt", 0);
-        const selection = button(tv, null, "selection", null, "Comment", "Comment on selected message text", 0);
-        selection.as(gtk.Widget).addCssClass("rip-float");
-        selection.as(gtk.Widget).setVisible(0);
+        const on_selection = button(tv, null, "selection", null, "Comment", "Comment on selected message text", 0);
+        on_selection.as(gtk.Widget).addCssClass("rip-float");
+        on_selection.as(gtk.Widget).setVisible(0);
         return .{
             .tv = tv,
             .root = root,
@@ -106,7 +107,7 @@ pub const Reading = struct {
             .quote = quote,
             .select = select,
             .words = words.as(gtk.Widget),
-            .on_selection = selection.as(gtk.Widget),
+            .on_selection = on_selection.as(gtk.Widget),
             .chips = chips,
         };
     }
@@ -144,7 +145,7 @@ pub const Reading = struct {
         }
         if (self.on_selection.getVisible() != 0) {
             const holder_ = self.holder();
-            if (writing) passages.clear(holder_);
+            if (writing) selection.clear(holder_);
             self.selectionChanged(holder_);
         }
         caret.select(Agent.of(self.tv).?.document(), selecting);
@@ -241,13 +242,13 @@ pub const Reading = struct {
 
     pub fn selectionChanged(self: *Reading, document: *gtk.Widget) void {
         const r = Agent.of(self.tv) orelse return;
-        const selected = passages.selected(document);
+        const selected = selection.selected(document);
         if (self.selected_in != document) {
             if (selected == null) return;
             // One selection at a time, as if both columns were one page.
             const other = self.selected_in;
             self.selected_in = document;
-            if (other) |page| passages.clear(page);
+            if (other) |page| selection.clear(page);
         } else if (selected == null) self.selected_in = null;
         // Not over the list of pages, which rip knows nothing about.
         const can = if (r.composer.pages.isOpen()) false else if (document == r.list.as(gtk.Widget)) self.selectable and r.document() == document else if (r.team.messagesIn(document)) |s| if (s.box != null) self.free else self.selectable else false;
@@ -495,7 +496,7 @@ pub fn button(tv: *TermView, parent: ?*gtk.Box, comptime action: []const u8, ico
             const r = Agent.of(term) orelse return;
             if (comptime eq(u8, action, "selection")) {
                 const page = r.reading.holder();
-                return comment(term, page, passages.selected(page) orelse return r.reading.selectionChanged(page));
+                return comment(term, page, selection.selected(page) orelse return r.reading.selectionChanged(page));
             }
             r.composer.dispatch(action, @intFromPtr(sender.as(gobject.Object).getData("rip-note")));
         }
@@ -569,15 +570,15 @@ pub fn comment(tv: *TermView, page: *gtk.Widget, selected: passages.Selection) v
     const r = Agent.of(tv) orelse return;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const selection = passages.quoted(arena.allocator(), page, selected) catch return;
+    const picked = selection.quoted(arena.allocator(), page, selected) catch return;
     var rows = Rows.of(r, page);
     var first: ?usize = null;
     var last: ?usize = null;
     var single: ?*gtk.Widget = null;
     while (rows.next()) |row| {
         const widget = row.widget;
-        if (selection.label.as(gtk.Widget).isAncestor(widget) != 0) first = row.item;
-        if (selection.last.as(gtk.Widget).isAncestor(widget) != 0) {
+        if (picked.label.as(gtk.Widget).isAncestor(widget) != 0) first = row.item;
+        if (picked.last.as(gtk.Widget).isAncestor(widget) != 0) {
             last = row.item;
             if (first == last) single = widget;
             break;
@@ -588,13 +589,13 @@ pub fn comment(tv: *TermView, page: *gtk.Widget, selected: passages.Selection) v
     // differ between GTK and rip; both sides skip ASCII whitespace when checking it.
     var checksum: usize = 0;
     var length: usize = 0;
-    for (selection.quote) |b| {
+    for (picked.quote) |b| {
         if (std.ascii.isWhitespace(b)) continue;
         checksum = checksum *% 257 +% b;
         length += 1;
     }
     if (length == 0) return;
-    const place = if (single) |widget| compactPlace(widget, selection, length, checksum) orelse return tv.server.notifyMessage("Read to this passage with [ and ], then press c to comment") else null;
+    const place = if (single) |widget| compactPlace(widget, picked, length, checksum) orelse return tv.server.notifyMessage("Read to this passage with [ and ], then press c to comment") else null;
     var buf: [120]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "note-quote-{d}-{d}-{d}-{d}-{d}", .{ first.?, last.?, length, if (place) |p| p.at else 1, if (place) |p| p.count else 1 }) catch return;
     if (rows.team) if (r.team.messagesIn(page)) |source| if (source.box) |box| {

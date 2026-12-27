@@ -17,6 +17,7 @@ const SoftEnd = @import("../shared/soft.zig").SoftEnd;
 const zooming = @import("../shared/zoom.zig");
 const Search = @import("../markdown/search.zig").Search;
 const passages = @import("../markdown/passages.zig");
+const selection = @import("../markdown/selection.zig");
 const caret = @import("../markdown/caret.zig");
 const terminal_cursor = @import("cursor.zig");
 const assets = @import("../markdown/media.zig");
@@ -200,7 +201,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     caret.attach(content, scroll);
     caret.belongs(content, tv);
     search.load(content);
-    passages.watch(content, r, &Agent.selectionChanged);
+    selection.watch(content, r, &Agent.selectionChanged);
     terms.watch(content, tv);
     _ = gtk.Button.signals.clicked.connect(older, *Agent, &Agent.showEarlier, r, .{});
     _ = gtk.Button.signals.clicked.connect(latest, *Agent, &Agent.showLatest, r, .{});
@@ -448,7 +449,7 @@ pub const Agent = struct {
         if (hit.isAncestor(r.search.bar) != 0) return;
         // A click elsewhere is a way out of a selection, as in other apps. With Shift it extends one.
         const shift = click.as(gtk.EventController).getCurrentEventState().shift_mask;
-        if (click.as(gtk.GestureSingle).getCurrentButton() == 1 and !shift and r.reading.on_selection.getVisible() != 0 and r.elsewhere(hit)) passages.clear(r.reading.holder());
+        if (click.as(gtk.GestureSingle).getCurrentButton() == 1 and !shift and r.reading.on_selection.getVisible() != 0 and r.elsewhere(hit)) selection.clear(r.reading.holder());
         _ = tv.widget().grabFocus();
         switch (click.as(gtk.GestureSingle).getCurrentButton()) {
             1 => r.composer.pressed = r.composer.control,
@@ -509,11 +510,11 @@ pub const Agent = struct {
     }
 
     pub fn copy(r: *Agent) bool {
-        const selection = passages.selected(r.reading.holder()) orelse return false;
-        const z = gpa.dupeSentinel(u8, selection.quote, 0) catch return false;
+        const picked = selection.selected(r.reading.holder()) orelse return false;
+        const z = gpa.dupeSentinel(u8, picked.quote, 0) catch return false;
         defer gpa.free(z);
         r.root.getClipboard().setText(z.ptr);
-        passages.clear(r.reading.holder());
+        selection.clear(r.reading.holder());
         return true;
     }
 

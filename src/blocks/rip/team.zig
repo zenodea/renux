@@ -12,6 +12,7 @@ const adw = @import("adw");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const json = @import("../../util/json.zig");
 const passages = @import("../markdown/passages.zig");
+const selection = @import("../markdown/selection.zig");
 const media_limit = @import("../markdown/media.zig").max_images;
 const scrolling = @import("../shared/scroll.zig");
 const SoftEnd = @import("../shared/soft.zig").SoftEnd;
@@ -86,7 +87,7 @@ const Column = struct {
         const list = parts.stack(content, 4);
         const after = parts.stack(content, 3);
         content.as(gobject.Object).setData("rip-column", tv);
-        passages.watch(content.as(Widget), content, &Team.selectionChanged);
+        selection.watch(content.as(Widget), content, &Team.selectionChanged);
         @import("terms.zig").watch(content.as(Widget), tv);
         @import("../markdown/caret.zig").attach(content.as(Widget), scroll);
         @import("../markdown/caret.zig").belongs(content.as(Widget), tv);
