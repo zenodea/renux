@@ -1,5 +1,9 @@
 const std = @import("std");
 
+// Where the Browser's helper is installed. The packaging scripts and the Browser's GUI test read
+// this line. A new number leaves the old folder to a Renux that is still running.
+const browser_dir = "lib/renux/browser-v9";
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -31,6 +35,7 @@ pub fn build(b: *std.Build) void {
     if (chromium and target.result.os.tag != .linux) std.process.fatal("-Dchromium=true only works on Linux; leave it out to build for {t}", .{target.result.os.tag});
     const options = b.addOptions();
     options.addOption(bool, "chromium", chromium);
+    options.addOption([]const u8, "browser_dir", browser_dir);
     options.addOption(bool, "markdown", markdown);
     options.addOption(bool, "rip", rip);
     options.addOption([]const u8, "blocks", std.mem.trimEnd(u8, blocks, " "));
@@ -122,7 +127,7 @@ pub fn build(b: *std.Build) void {
             }
             const so = b.addLibrary(.{ .name = "pane", .linkage = .dynamic, .root_module = pane });
             so.step.dependOn(&check.step);
-            const dir = "lib/renux/browser-v9/";
+            const dir = browser_dir ++ "/";
             b.getInstallStep().dependOn(&b.addInstallFile(so.getEmittedBin(), dir ++ "pane.so").step);
             inline for (.{
                 "tabs.py",                    "native.py",            "downloads.py",          "mirror.py",                "surface.py",

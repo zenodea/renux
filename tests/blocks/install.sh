@@ -5,7 +5,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 plugin=share/renux/rex_blocks
 zig build -p "$root/base"
-[[ ! -e $root/base/$plugin && ! -e $root/base/lib/renux/browser-v9 ]]
+[[ ! -e $root/base/$plugin && ! -e $root/base/lib/renux ]]
 
 zig build -Dnvim -Dyazi -p "$root/pair"
 [[ ! -e $root/pair/$plugin/markdown && ! -e $root/pair/$plugin/browser.py ]]

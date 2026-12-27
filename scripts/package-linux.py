@@ -3,13 +3,16 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 
 
 REPO = Path(__file__).resolve().parents[1]
-BROWSER = Path('lib/renux/browser-v9')
+# build.zig names the Browser's folder.
+BROWSER = Path(re.search(r'^const browser_dir = "(lib/renux/browser-v\d+)";$',
+                         (REPO / 'build.zig').read_text(), re.MULTILINE)[1])
 PLUGIN = Path('share/renux/rex_blocks')
 PANE = BROWSER / 'pane.so'
 BINARIES = ('bin/renux', 'bin/renux-single', PANE)

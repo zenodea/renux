@@ -9,7 +9,9 @@ cd "$tmp"
 tar -xzf release.tar.gz
 mv renux 'relocated prefix'
 root="$tmp/relocated prefix"
-browser=lib/renux/browser-v9
+# build.zig names the Browser's folder.
+browser=$(sed -n 's|^const browser_dir = "\(lib/renux/browser-v[0-9]*\)";$|\1|p' "$(dirname "$package")/../build.zig")
+[[ -n $browser ]] || { echo 'build.zig no longer names the Browser folder' >&2; exit 1; }
 plugin=share/renux/rex_blocks
 [[ -x $root/bin/renux && -x $root/bin/renux-single && -x $root/$browser/native.py ]]
 [[ -s $root/$plugin/plugin.py && -s $root/$plugin/setup_native.py ]]

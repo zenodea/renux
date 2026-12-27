@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import json
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -39,6 +40,9 @@ if soaking:
 
 renux = str(Path(sys.argv[2]).absolute())
 plugin = Path(__file__).resolve().parents[3] / 'scripts/rex_blocks/plugin.py'
+# build.zig names the folder the helper is installed in.
+helper_path = re.search(r'^const browser_dir = "lib/renux(/browser-v\d+)";$',
+                        (plugin.parents[2] / 'build.zig').read_text(), re.MULTILINE)[1].encode() + b'/tabs.py'
 x = display.Display()
 requests = []
 download = b'test' * 16384
@@ -206,7 +210,7 @@ def helper():
     for pid in children(app.pid):
         try:
             args = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/browser-v9/tabs.py') for arg in args):
+            if any(arg.endswith(helper_path) for arg in args):
                 return pid
         except FileNotFoundError:
             continue
