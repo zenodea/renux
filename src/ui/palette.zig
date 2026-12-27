@@ -70,9 +70,8 @@ const Does = union(enum) {
     rex: []const u8,
     /// One of `local`.
     app: usize,
-    /// For the graphical editor in the focused pane.
-    nvim: enum { toggle, preview },
-    rip,
+    /// One of the commands of the focused pane's native view, by its place among them.
+    view: struct { index: usize, name: []const u8, gone: []const u8 },
 };
 
 const Item = struct {
@@ -133,13 +132,9 @@ pub const Palette = struct {
         _ = gtk.SearchEntry.signals.stop_search.connect(p.entry, *Palette, &stop, p, .{});
         _ = adw.Dialog.signals.closed.connect(p.dialog, *Palette, &closed, p, .{});
 
-        if (p.focused()) |tv| if (tv.rip != null) {
-            p.add("Toggle rip graphical view", "rip", "Ctrl+Shift+F12", "agent terminal gui fallback", .rip);
+        if (p.focused()) |tv| if (tv.view) |b| for (b.commands(), 0..) |c, i| {
+            p.add(c.title, c.category, c.keys, c.words, .{ .view = .{ .index = i, .name = c.name, .gone = c.gone } });
         };
-        if (p.editor() != null) {
-            p.add("Toggle Nvim graphical view", "Neovim", "", "terminal gui fallback", .{ .nvim = .toggle });
-            p.add("Preview current Markdown buffer", "Neovim", "", "nvim follow unsaved split", .{ .nvim = .preview });
-        }
 
         // An action without a title is a call a program makes, such as reading a terminal's
         // screen, not a command for a person to run; those stay out of the list.
@@ -167,8 +162,7 @@ pub const Palette = struct {
         const name = switch (does) {
             .rex => |name| name,
             .app => |i| local[i].action,
-            .nvim => |command| @tagName(command),
-            .rip => "toggle-rip",
+            .view => |command| command.name,
         };
         const hay = try filterdialog.searchText(gpa, &.{ title, name, category, words });
         errdefer gpa.free(hay);
@@ -231,23 +225,14 @@ pub const Palette = struct {
             switch (it.does) {
                 .rex => |name| if (p.server) |server| p.runRex(server, name),
                 .app => |i| p.app.as(gio.ActionGroup).activateAction(local[i].action["app.".len..].ptr, null),
-                .rip => if (p.focused()) |tv| {
-                    if (tv.rip) |r| r.toggle();
-                },
-                .nvim => |command| if (p.server) |server| {
-                    if (p.editor()) |e| switch (command) {
-                        .toggle => e.toggle(),
-                        .preview => server.previewNvim(e.term.session_id, e.term.block_id),
-                    } else server.notifyMessage("Focus the Nvim pane first");
+                .view => |command| if (p.server) |server| {
+                    const view = if (p.focused()) |tv| tv.view else null;
+                    if (view) |b| b.run(command.index) else if (command.gone.len > 0) server.notifyMessage(command.gone);
                 },
             }
             _ = p.dialog.close();
             return;
         };
-    }
-
-    fn editor(p: *Palette) ?*@import("../blocks/nvim/block.zig").Editor {
-        return (p.focused() orelse return null).editor;
     }
 
     fn focused(p: *Palette) ?*@import("../terminal/termview.zig").TermView {

@@ -24,7 +24,7 @@ pub const Session = struct {
 };
 
 pub fn enter(v: *tv.TermView) bool {
-    if (@import("../blocks/blocks.zig").View.of(v)) |b| if (b.visible()) {
+    if (v.view) |b| if (b.visible()) {
         v.server.notifyMessage(b.copyHint());
         return true;
     };

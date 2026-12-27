@@ -53,10 +53,6 @@ pub const View = union(enum) {
     markdown: *markdown.Document,
     web: *web.Browser,
 
-    pub fn of(tv: *const TermView) ?View {
-        return tv.view;
-    }
-
     /// Whether the pane shows this now, and not the terminal under it.
     pub fn visible(view: View) bool {
         return switch (view) {
@@ -496,6 +492,41 @@ pub const View = union(enum) {
     /// the pane, and a new one would first have to ask rip for the whole conversation.
     pub fn keptAway(view: View) bool {
         return view == .rip;
+    }
+
+    /// A command that a view adds to the palette while its pane has the keyboard.
+    pub const Command = struct {
+        title: []const u8,
+        category: []const u8,
+        keys: []const u8 = "",
+        /// Its short name and more words, to find it by.
+        name: []const u8,
+        words: []const u8,
+        /// What to say if the pane lost the keyboard before the command ran, when anything.
+        gone: []const u8 = "",
+    };
+
+    pub fn commands(view: View) []const Command {
+        return switch (view) {
+            .rip => &.{.{ .title = "Toggle rip graphical view", .category = "rip", .keys = "Ctrl+Shift+F12", .name = "toggle-rip", .words = "agent terminal gui fallback" }},
+            .nvim => &.{
+                .{ .title = "Toggle Nvim graphical view", .category = "Neovim", .name = "toggle", .words = "terminal gui fallback", .gone = "Focus the Nvim pane first" },
+                .{ .title = "Preview current Markdown buffer", .category = "Neovim", .name = "preview", .words = "nvim follow unsaved split", .gone = "Focus the Nvim pane first" },
+            },
+            .markdown, .web => &.{},
+        };
+    }
+
+    /// Runs one of `commands`, by its place among them.
+    pub fn run(view: View, command: usize) void {
+        switch (view) {
+            .rip => |r| r.toggle(),
+            .nvim => |e| switch (command) {
+                0 => e.toggle(),
+                else => e.term.server.previewNvim(e.term.session_id, e.term.block_id),
+            },
+            .markdown, .web => {},
+        }
     }
 
     /// The pane is leaving the screen: stop, but stay drawn while its card fades out.
