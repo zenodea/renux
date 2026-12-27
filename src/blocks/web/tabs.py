@@ -145,6 +145,10 @@ class Toolbar:
         await self.emit(dict(event='agent', mode=self.actions.mode, available=self.actions.available,
                              elsewhere=self.actions.elsewhere))
 
+    async def context_changed(self):
+        """End the grant. Every change of tab, DevTools, file chooser or extension connection comes here."""
+        await self.access('private')
+
     def start_sharing(self):
         if self.actions.available and not self.dialog and self.mirroring is None:
             self.mirroring = asyncio.create_task(self.share())
@@ -191,7 +195,7 @@ class Toolbar:
     async def toggle_inspector(self):
         self.inspecting = True  # Remain private until the extension confirms closure.
         self.inspector_change.clear()
-        await self.access('private')
+        await self.context_changed()
         try:
             await self.surface.inspector()
             # The extension page's port, not the keypress, confirms DevTools.
@@ -230,7 +234,7 @@ class Toolbar:
             self.connected.clear()
             self.active = None
             await self.stop_sharing()
-            await self.access('private')
+            await self.context_changed()
             reader, self.writer = await self.accept(server)
 
     async def listen(self, reader):
@@ -265,14 +269,14 @@ class Toolbar:
             self.starting = False
             self.inspecting = msg['active']
             self.inspector_change.set()
-            await self.access('private')
+            await self.context_changed()
         if msg['event'] == 'state':
             if not msg.get('blank') or self.active not in (None, msg['active']):
                 self.starting = False
             if self.active != msg['active']:
                 self.active = msg['active']
                 await self.actions.ready.wait()
-                await self.access('private')
+                await self.context_changed()
                 self.start_sharing()
             self.reconnecting = False
             self.connected.set()
@@ -288,7 +292,7 @@ class Toolbar:
             self.starting = False
             if op == 'dialog':
                 self.dialog = command['active']
-                await self.access('private')
+                await self.context_changed()
                 if self.dialog:
                     await self.stop_sharing()
                 else:
@@ -315,7 +319,7 @@ class Toolbar:
                 await self.inspect()
             else:
                 if op in ('newTab', 'selectTab', 'closeTab') and self.actions.mode != 'private':
-                    await self.access('private')
+                    await self.context_changed()
                 await self.send(command)
 
 

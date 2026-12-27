@@ -22,11 +22,14 @@ function access(command) {
     resetDiagnostics().catch(() => {}); // Navigation can retire the target document.
 }
 
+// End the grant. Every change of tab, DevTools or host connection comes here.
+const contextChanged = () => access(null);
+
 chrome.runtime.onConnect.addListener(client => {
     if (client.name !== 'inspector' || client.sender?.url !== chrome.runtime.getURL('devtools_page.html')) return;
     inspectors.add(client);
     if (inspectors.size === 1) {
-        access(null);
+        contextChanged();
         send({event: 'inspector', active: true});
     }
     client.onDisconnect.addListener(() => {
@@ -125,12 +128,12 @@ chrome.webNavigation.onCommitted.addListener(committed);
 chrome.webNavigation.onHistoryStateUpdated.addListener(committed);
 chrome.webNavigation.onReferenceFragmentUpdated.addListener(committed);
 chrome.tabs.onRemoved.addListener(id => {
-    if (grant?.tabId === id) access(null);
+    if (grant?.tabId === id) contextChanged();
     history.delete(id);
     publish();
 });
 chrome.tabs.onActivated.addListener(({tabId}) => {
-    if (grant && grant.tabId !== tabId) access(null);
+    if (grant && grant.tabId !== tabId) contextChanged();
 });
 for (const event of [chrome.tabs.onUpdated, chrome.tabs.onActivated, chrome.tabs.onAttached,
                      chrome.tabs.onCreated, chrome.tabs.onMoved, chrome.windows.onCreated]) {
@@ -291,7 +294,7 @@ function connect() {
     port.onMessage.addListener(receive);
     port.onDisconnect.addListener(() => {
         port = stream = null;
-        access(null);
+        contextChanged();
         setTimeout(connect, 1000);
     });
     if (inspectors.size || missed) send({event: 'inspector', active: inspectors.size > 0});

@@ -104,10 +104,14 @@ pub const Page = struct {
     fn blocked(p: *Page) callconv(.c) void {
         if (p.owner) |b| b.term.server.notifyMessage("Can't show this window here. Try locally with Agent set to Private, or open in desktop Chromium with Ctrl+Shift+Enter.");
     }
+    /// Shows Private at once, before the helper confirms. Every change of file chooser or DevTools comes here.
+    fn contextChanged(p: *Page) void {
+        p.access = .private;
+    }
     fn onDialog(p: *Page, active: bool) callconv(.c) bool {
         if (p.closed or p.stopped or (active and (p.owner == null or !p.native() or p.access != .private))) return false;
         p.dialog = active;
-        p.access = .private;
+        p.contextChanged();
         // A layout change can detach the UI between Escape and the Wayland destroy.
         p.queue(.{ .op = "dialog", .active = active });
         if (p.owner) |b| b.sync();
@@ -146,7 +150,7 @@ pub const Page = struct {
             .inspector => {
                 if (p.inspector_pending) return;
                 p.inspector_pending = true;
-                p.access = .private;
+                p.contextChanged();
                 p.send(.{ .op = "inspector" });
             },
         }
@@ -232,7 +236,7 @@ pub const Page = struct {
         } else if (std.mem.eql(u8, event, "inspector")) {
             p.inspecting = json.boolean(msg, "active") orelse return;
             p.inspector_pending = false;
-            p.access = .private;
+            p.contextChanged();
         } else if (std.mem.eql(u8, event, "agent")) {
             p.access = std.meta.stringToEnum(@TypeOf(p.access), json.str(msg, "mode") orelse "") orelse .private;
             p.available = json.boolean(msg, "available") orelse true;
