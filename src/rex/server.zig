@@ -691,13 +691,7 @@ pub const Server = struct {
     pub fn markdownDrafts(s: *Server, block_id: []const u8) *@import("../blocks/markdown/drafts.zig").Store {
         const Store = @import("../blocks/markdown/drafts.zig").Store;
         const b = s.infoFor(block_id) orelse @panic("out of memory");
-        if (b.kept == null) b.kept = .{ .ptr = Store.create(s.url, block_id), .release = &struct {
-            fn release(ptr: *anyopaque, closed: bool) void {
-                const drafts: *Store = @ptrCast(@alignCast(ptr));
-                if (closed) drafts.closed = true;
-                drafts.release();
-            }
-        }.release };
+        if (b.kept == null) b.kept = Store.create(s.url, block_id, std.mem.span(glib.getUserStateDir())).kept();
         const drafts: *Store = @ptrCast(@alignCast(b.kept.?.ptr));
         drafts.refs += 1;
         return drafts;

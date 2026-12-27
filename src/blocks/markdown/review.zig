@@ -1008,8 +1008,6 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
     defer gpa.free(dir);
-    private.test_dir = dir;
-    defer private.test_dir = null;
     const server = try gpa.create(Server);
     server.* = .{ .url = try gpa.dupe(u8, "unix:///test"), .client_label = &.{} };
     defer server.destroy();
@@ -1019,6 +1017,27 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     window.setChild(box.as(gtk.Widget));
     const tv = try @import("../../terminal/termview.zig").TermView.create(server, "session", "block");
     box.append(tv.widget());
+    // A file in place of the state folder forces writes and removals to fail, even as root.
+    const Disk = struct {
+        state: [:0]u8,
+        kept: [:0]u8,
+        fn block(d: @This()) !void {
+            try std.testing.expectEqual(0, std.c.rename(d.state.ptr, d.kept.ptr));
+            try std.testing.expect(glib.fileSetContents(d.state.ptr, "", 0, null) != 0);
+        }
+        fn restore(d: @This()) !void {
+            try std.testing.expectEqual(0, glib.unlink(d.state.ptr));
+            try std.testing.expectEqual(0, std.c.rename(d.kept.ptr, d.state.ptr));
+        }
+    };
+    const disk: Disk = .{
+        .state = try std.fmt.allocPrintSentinel(gpa, "{s}/state", .{dir}, 0),
+        .kept = try std.fmt.allocPrintSentinel(gpa, "{s}/kept", .{dir}, 0),
+    };
+    defer gpa.free(disk.state);
+    defer gpa.free(disk.kept);
+    try std.testing.expectEqual(0, glib.mkdirWithParents(disk.state.ptr, 0o700));
+    try server.blocks.put(gpa, try gpa.dupe(u8, tv.block_id), .{ .kept = private.Store.create(server.url, tv.block_id, disk.state).kept() });
     var doc: Document = .{ .term = tv, .root = box.as(gtk.Widget), .path = undefined, .scroll = gtk.ScrolledWindow.new(), .clamp = adw.Clamp.new() };
     doc.clamp.setChild(gtk.Box.new(.vertical, 0).as(gtk.Widget));
     const r = Review.create(&doc, box, box);
@@ -1052,20 +1071,16 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.received(.{ .ok = null });
     try std.testing.expect(r.editing == null);
 
-    // A file in place of the state directory forces writes and removals to fail, even as root.
-    const blocked = try std.fmt.allocPrintSentinel(gpa, "{s}/blocked", .{dir}, 0);
-    defer gpa.free(blocked);
-    try std.testing.expect(glib.fileSetContents(blocked.ptr, "", 0, null) != 0);
-    private.test_dir = blocked;
+    try disk.block();
     r.compose(.{ .note = try Draft.init("quote", "", "first", .{}) });
     r.saveNote();
     try std.testing.expect(r.editing != null and r.local().items.len == 0);
     try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "retry"));
-    private.test_dir = dir;
+    try disk.restore();
     r.saveNote();
     try std.testing.expect(r.editing == null and r.local().items.len == 1);
     r.show(0);
-    private.test_dir = blocked;
+    try disk.block();
     r.buffer.setText("replacement", -1);
     r.saveNote();
     try std.testing.expect(r.editing != null);
@@ -1074,23 +1089,23 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.saveNote();
     try std.testing.expect(r.editing != null);
     try std.testing.expectEqualStrings("first", r.local().items[0].text);
-    private.test_dir = dir;
+    try disk.restore();
     r.cancel();
 
     // The host accepted the note. A failed cleanup must not invite another Share.
     r.pending = .publish;
     r.sent.clearRetainingCapacity();
     try r.sent.append(gpa, r.local().items[0].id);
-    private.test_dir = blocked;
+    try disk.block();
     r.received(.{ .ok = null });
     try std.testing.expect(r.local().items.len == 0 and r.page.?.state == .failed);
     try std.testing.expect(std.mem.containsAtLeast(u8, server.message.items, 1, "reappear"));
-    private.test_dir = dir;
+    try disk.restore();
     r.load("/b.md", "");
     r.load("/a.md", "");
     try std.testing.expect(r.page.?.state == .saved);
 
-    const other = private.Store.create(server.url, tv.block_id);
+    const other = private.Store.create(server.url, tv.block_id, disk.state);
     defer other.release();
     const page = other.page("/a.md", Blocks{ .server = server });
     try page.notes.append(gpa, try .init("quote", "", "other window", .{}));

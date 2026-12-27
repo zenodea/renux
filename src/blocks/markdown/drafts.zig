@@ -6,9 +6,6 @@ const glib = @import("glib");
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.markdown);
 
-/// Tests keep the files here instead of in the person's own state folder.
-pub var test_dir: ?[]const u8 = null;
-
 var next_id: u64 = 0;
 
 /// Which match of a quote under its heading was meant, and how many there were then.
@@ -108,12 +105,6 @@ fn contents(file: [:0]const u8) !?[]u8 {
     return error.ReadFailed;
 }
 
-fn folder() ?[:0]u8 {
-    if (@import("builtin").is_test and test_dir == null) return null;
-    const root = test_dir orelse std.mem.span(glib.getUserStateDir());
-    return std.fmt.allocPrintSentinel(gpa, "{s}/renux/markdown-drafts", .{root}, 0) catch null;
-}
-
 /// The feedback on one file, or on a block's inline document (whose path is empty).
 pub const Page = struct {
     store: *const Store,
@@ -154,9 +145,8 @@ pub const Page = struct {
     }
 
     fn sync(p: *Page, mode: enum { check, save }) bool {
-        const dir = folder() orelse return false;
-        defer gpa.free(dir);
-        const f = p.file(dir) orelse return false;
+        const dir = p.store.folder;
+        const f = p.file() orelse return false;
         defer gpa.free(f);
         // Lock the directory, not the file: the atomic write replaces its inode. Never wait in GTK.
         if (glib.mkdirWithParents(dir.ptr, 0o700) != 0) return false;
@@ -214,14 +204,14 @@ pub const Page = struct {
         return null;
     }
 
-    fn file(p: *const Page, dir: []const u8) ?[:0]u8 {
+    fn file(p: *const Page) ?[:0]u8 {
         var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
         for ([_][]const u8{ p.store.server, p.store.block, p.path }) |part| {
             hash.update(part);
             hash.update("\x00");
         }
         const name = std.fmt.bytesToHex(hash.finalResult(), .lower);
-        return std.fmt.allocPrintSentinel(gpa, "{s}/{s}.json", .{ dir, &name }, 0) catch null;
+        return std.fmt.allocPrintSentinel(gpa, "{s}/{s}.json", .{ p.store.folder, &name }, 0) catch null;
     }
 
     fn clear(p: *Page) void {
@@ -234,9 +224,7 @@ pub const Page = struct {
     }
 
     pub fn reload(p: *Page) bool {
-        const dir = folder() orelse return false;
-        defer gpa.free(dir);
-        const f = p.file(dir) orelse return false;
+        const f = p.file() orelse return false;
         defer gpa.free(f);
         var stamp: ?Stamp = null;
         const saved = Saved.read(f, &stamp) catch return false;
@@ -266,7 +254,8 @@ pub const Page = struct {
 
     // The block that held this file's drafts can close, or its Rex server can restart, while
     // nobody is looking. The next reader of the same file takes them over.
-    fn adopt(p: *Page, dir: [:0]const u8, blocks: anytype) void {
+    fn adopt(p: *Page, blocks: anytype) void {
+        const dir = p.store.folder;
         const listing = glib.Dir.open(dir.ptr, 0, null) orelse return;
         defer listing.close();
         while (g_dir_read_name(listing)) |name| {
@@ -294,15 +283,19 @@ pub const Store = struct {
     refs: usize = 1,
     server: []const u8,
     block: []const u8,
+    /// Where the pages are kept.
+    folder: [:0]u8,
     /// The Rex block is gone, not only its view.
     closed: bool = false,
     pages: std.StringHashMapUnmanaged(*Page) = .empty,
 
-    pub fn create(server: []const u8, block: []const u8) *Store {
+    /// `state`: the person's state folder.
+    pub fn create(server: []const u8, block: []const u8, state: []const u8) *Store {
         const s = gpa.create(Store) catch @panic("out of memory");
         s.* = .{
             .server = gpa.dupe(u8, server) catch @panic("out of memory"),
             .block = gpa.dupe(u8, block) catch @panic("out of memory"),
+            .folder = std.fmt.allocPrintSentinel(gpa, "{s}/renux/markdown-drafts", .{state}, 0) catch @panic("out of memory"),
         };
         return s;
     }
@@ -317,14 +310,21 @@ pub const Store = struct {
             p.* = .{ .store = s, .path = e.key_ptr.* };
             if (!p.reload()) {
                 p.state = .failed;
-            } else if (path.len != 0 and p.stamp == null) {
-                const dir = folder() orelse return p;
-                defer gpa.free(dir);
-                p.adopt(dir, blocks);
-            }
+            } else if (path.len != 0 and p.stamp == null) p.adopt(blocks);
             return p;
         }
         return e.value_ptr.*;
+    }
+
+    /// For the server's model, which holds the store for as long as its block lives.
+    pub fn kept(s: *Store) @import("../../rex/server.zig").BlockInfo.Kept {
+        return .{ .ptr = s, .release = &struct {
+            fn release(ptr: *anyopaque, closed: bool) void {
+                const drafts: *Store = @ptrCast(@alignCast(ptr));
+                if (closed) drafts.closed = true;
+                drafts.release();
+            }
+        }.release };
     }
 
     pub fn release(s: *Store) void {
@@ -344,6 +344,7 @@ pub const Store = struct {
         s.pages.deinit(gpa);
         gpa.free(s.server);
         gpa.free(s.block);
+        gpa.free(s.folder);
         gpa.destroy(s);
     }
 };
@@ -353,8 +354,6 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
     defer gpa.free(root);
-    test_dir = root;
-    defer test_dir = null;
     const Blocks = struct {
         open: bool,
         pub fn mayBeOpen(b: @This(), _: []const u8) bool {
@@ -362,9 +361,9 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
         }
     };
     const blocks: Blocks = .{ .open = true };
-    const a = Store.create("unix:///test", "block");
+    const a = Store.create("unix:///test", "block", root);
     defer a.release();
-    const b = Store.create("unix:///test", "block");
+    const b = Store.create("unix:///test", "block", root);
     defer b.release();
     const first = a.page("/same.md", blocks);
     const second = b.page("/same.md", blocks);
@@ -380,10 +379,9 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
     try second.notes.append(gpa, try .init("q", "", "beta", .{}));
 
     // Neither contention nor a failed write should advance our snapshot.
-    const adopter = Store.create("unix:///test", "new-block");
+    const adopter = Store.create("unix:///test", "new-block", root);
     defer adopter.release();
-    const dir = folder().?;
-    defer gpa.free(dir);
+    const dir = a.folder;
     {
         const fd = std.c.open(dir.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
         try std.testing.expect(fd >= 0);
@@ -421,8 +419,7 @@ test "Markdown stale windows cannot overwrite, remove or resurrect another write
 test "Markdown drafts survive a restart, and move on when their block has closed" {
     const root = glib.Dir.makeTmp("renux-drafts-XXXXXX", null) orelse return error.SkipZigTest;
     defer glib.free(root);
-    test_dir = std.mem.span(root);
-    defer test_dir = null;
+    const state = std.mem.span(root);
     const Blocks = struct {
         open: []const u8,
         fn mayBeOpen(b: @This(), id: []const u8) bool {
@@ -431,7 +428,7 @@ test "Markdown drafts survive a restart, and move on when their block has closed
     };
     const blocks: Blocks = .{ .open = "one" };
     {
-        const s = Store.create("unix:///rex", "one");
+        const s = Store.create("unix:///rex", "one", state);
         defer s.release();
         const p = s.page("/a.md", blocks);
         try p.notes.append(gpa, try .init("the API", "Usage", "First", .{ .occurrence = 2, .occurrences = 3 }));
@@ -441,12 +438,12 @@ test "Markdown drafts survive a restart, and move on when their block has closed
     }
     {
         // Another block on the file starts empty while the first one is open.
-        const s = Store.create("unix:///rex", "two");
+        const s = Store.create("unix:///rex", "two", state);
         defer s.release();
         try std.testing.expectEqual(0, s.page("/a.md", blocks).notes.items.len);
     }
     for ([_][]const u8{ "one", "three", "three" }) |block| {
-        const s = Store.create("unix:///rex", block);
+        const s = Store.create("unix:///rex", block, state);
         defer s.release();
         const p = s.page("/a.md", Blocks{ .open = "" });
         try std.testing.expectEqual(2, p.notes.items.len);
@@ -454,18 +451,14 @@ test "Markdown drafts survive a restart, and move on when their block has closed
         try std.testing.expectEqualStrings("Half a no", p.editor.?.note.text);
         try std.testing.expectEqual(p.notes.items[1].id, p.editor.?.draft_id.?);
     }
-    {
-        const s = Store.create("unix:///rex", "three");
-        defer s.release();
-        const p = s.page("/a.md", blocks);
-        for (p.notes.items) |note| note.free();
-        p.notes.clearRetainingCapacity();
-        p.editor.?.free();
-        p.editor = null;
-        // With everything shared or discarded, no file is left behind.
-        try std.testing.expect(p.save());
-    }
-    const dir = folder().?;
-    defer gpa.free(dir);
-    try std.testing.expectEqual(0, glib.rmdir(dir.ptr));
+    const s = Store.create("unix:///rex", "three", state);
+    defer s.release();
+    const p = s.page("/a.md", blocks);
+    for (p.notes.items) |note| note.free();
+    p.notes.clearRetainingCapacity();
+    p.editor.?.free();
+    p.editor = null;
+    // With everything shared or discarded, no file is left behind.
+    try std.testing.expect(p.save());
+    try std.testing.expectEqual(0, glib.rmdir(s.folder.ptr));
 }
