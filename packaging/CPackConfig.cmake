@@ -10,9 +10,12 @@ set(CPACK_INSTALL_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/stage.cmake")
 
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "$ENV{DEBMAINTAINER}")
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "chromium, python3 (>= 3.11), glib-networking")
+# Graphical Nvim panes need it. The other blocks work without.
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "python3-msgpack")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 
 set(CPACK_RPM_PACKAGE_LICENSE "Apache-2.0 AND MIT")
 set(CPACK_RPM_PACKAGE_REQUIRES "chromium, python3 >= 3.11, glib-networking")
+set(CPACK_RPM_PACKAGE_SUGGESTS "python3-msgpack")
 set(CPACK_RPM_FILE_NAME RPM-DEFAULT)

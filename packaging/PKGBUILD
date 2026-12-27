@@ -9,6 +9,7 @@ license=(Apache-2.0 MIT)
 depends=(glibc gtk4 libadwaita librsvg poppler-glib md4c tree-sitter libepoxy fontconfig
          cairo pango glib2 glib-networking wayland wlroots0.20 libxkbcommon libxkbcommon-x11
          libx11 libdrm pixman libjpeg-turbo libpng chromium 'python>=3.11')
+optdepends=('python-msgpack: graphical Nvim panes')
 makedepends=(patchelf)
 options=(!debug !strip)
 
