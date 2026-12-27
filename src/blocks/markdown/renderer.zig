@@ -338,9 +338,9 @@ const Renderer = struct {
             md.MD_BLOCK_H => r.addHeading(detailAs(md.MD_BLOCK_H_DETAIL, info).level),
             md.MD_BLOCK_CODE => {
                 r.code = false;
-                const lang = detailAs(md.MD_BLOCK_CODE_DETAIL, info).lang;
                 if (r.buf.f_len > 0 and r.buf.f_str.?[r.buf.f_len - 1] == '\n') _ = r.buf.truncate(r.buf.f_len - 1);
-                const language = if (lang.size == 0) "" else lang.text[0..lang.size];
+                var name: [64]u8 = undefined;
+                const language = attribute(detailAs(md.MD_BLOCK_CODE_DETAIL, info).lang, &name);
                 const code = r.buf.f_str.?[0..r.buf.f_len];
                 if (std.ascii.eqlIgnoreCase(language, "mermaid") and r.media("mermaid", code, "", null)) {
                     r.readable("Diagram", code);
@@ -619,10 +619,11 @@ const Renderer = struct {
         r.spans_left -= 1;
         r.label_spans += 1;
         r.trim_leading = false;
+        var address: [max_address]u8 = undefined;
         var remote: ?[]const u8 = null;
         if (kind == md.MD_SPAN_IMG) {
-            const src = detailAs(md.MD_SPAN_IMG_DETAIL, info).src;
-            if (src.size != 0 and media_files.projectPath(src.text[0..src.size]) == null) remote = src.text[0..src.size] else r.unwrapBadge();
+            const src = attribute(detailAs(md.MD_SPAN_IMG_DETAIL, info).src, &address);
+            if (src.len != 0 and media_files.projectPath(src) == null) remote = src else r.unwrapBadge();
         }
         if (remote == null and r.canEmbed() and kind == md.MD_SPAN_IMG) {
             r.capturing = true;
@@ -644,8 +645,9 @@ const Renderer = struct {
             md.MD_SPAN_A => blk: {
                 const link = detailAs(md.MD_SPAN_A_DETAIL, info);
                 if (link.href.size == 0) break :blk .{ "", "" };
-                const href = link.href.text[0..link.href.size];
-                const title = if (link.title.size > 0 and link.title.size <= 1024) link.title.text[0..link.title.size] else "";
+                var words: [1024]u8 = undefined;
+                const href = attribute(link.href, &address);
+                const title = if (link.title.size <= words.len) attribute(link.title, &words) else "";
                 if (!(r.openLink(href, title) catch return 1)) break :blk .{ "", "" };
                 break :blk .{ "", "</a>" };
             },
@@ -677,8 +679,9 @@ const Renderer = struct {
         if (r.spans == 0 and r.capturing) {
             r.capturing = false;
             const text = r.media_text.f_str.?[0..r.media_text.f_len];
-            const src = detailAs(md.MD_SPAN_IMG_DETAIL, info).src;
-            if (src.size == 0 or !r.embed("image", src.text[0..src.size], text, null)) escape(r.buf, text);
+            var address: [max_address]u8 = undefined;
+            const src = attribute(detailAs(md.MD_SPAN_IMG_DETAIL, info).src, &address);
+            if (src.len == 0 or !r.embed("image", src, text, null)) escape(r.buf, text);
         }
         return 0;
     }
@@ -945,27 +948,8 @@ const Renderer = struct {
                 escape(r.buf, bytes);
             },
             md.MD_TEXT_ENTITY => {
-                // md4c reports entity names verbatim. Only pass the five XML
-                // entities through to GMarkup; decode the usual HTML ones, and
-                // leave unknown ones literal.
-                inline for (.{ "&lt;", "&gt;", "&amp;", "&quot;", "&apos;" }) |entity| {
-                    if (std.mem.eql(u8, bytes, entity)) {
-                        _ = r.buf.append(entity);
-                        return 0;
-                    }
-                }
-                if (std.mem.startsWith(u8, bytes, "&#")) {
-                    const hex = bytes[2] == 'x' or bytes[2] == 'X';
-                    const value = std.fmt.parseInt(u21, bytes[if (hex) @as(usize, 3) else 2 .. bytes.len - 1], if (hex) 16 else 10) catch 0xfffd;
-                    var encoded: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(if (value < 32) 0xfffd else value, &encoded) catch {
-                        _ = r.buf.append("�");
-                        return 0;
-                    };
-                    escape(r.buf, encoded[0..n]);
-                } else if (entities.get(bytes[1 .. bytes.len - 1])) |symbol| {
-                    _ = r.buf.append(symbol);
-                } else escape(r.buf, bytes);
+                var symbol: [4]u8 = undefined;
+                escape(r.buf, entityText(bytes, &symbol));
             },
             md.MD_TEXT_NORMAL => r.plainText(bytes),
             else => escape(r.buf, bytes),
@@ -1137,6 +1121,42 @@ const entities = std.StaticStringMap([*:0]const u8).initComptime(.{
     .{ "dollar", "$" }, .{ "commat", "@" }, .{ "equals", "=" }, .{ "plus", "+" }, .{ "hyphen", "‐" }, .{ "dash", "‐" },
     // zig fmt: on
 });
+
+/// What an entity stands for. md4c reports entities as they were written: decode the usual HTML
+/// ones, and leave unknown ones literal.
+fn entityText(entity: []const u8, buf: *[4]u8) []const u8 {
+    if (std.mem.startsWith(u8, entity, "&#")) {
+        const hex = entity[2] == 'x' or entity[2] == 'X';
+        const value = std.fmt.parseInt(u21, entity[if (hex) @as(usize, 3) else 2 .. entity.len - 1], if (hex) 16 else 10) catch 0xfffd;
+        return buf[0 .. std.unicode.utf8Encode(if (value < 32) 0xfffd else value, buf) catch return "�"];
+    }
+    const name = entity[1 .. entity.len - 1];
+    inline for (.{ .{ "lt", "<" }, .{ "gt", ">" }, .{ "amp", "&" }, .{ "quot", "\"" }, .{ "apos", "'" } }) |xml| {
+        if (std.mem.eql(u8, name, xml[0])) return xml[1];
+    }
+    return if (entities.get(name)) |symbol| std.mem.span(symbol) else entity;
+}
+
+/// No address longer than this is followed or loaded.
+const max_address = 4096;
+
+/// What an address, a title or a language says: md4c leaves the entities in them as written.
+/// One that is too long for `buf` stays as it is.
+fn attribute(attr: md.MD_ATTRIBUTE, buf: []u8) []const u8 {
+    if (attr.size == 0) return "";
+    if (attr.size > buf.len) return attr.text[0..attr.size];
+    var len: usize = 0;
+    var i: usize = 0;
+    while (attr.substr_offsets[i] < attr.size) : (i += 1) {
+        const part = attr.text[attr.substr_offsets[i]..attr.substr_offsets[i + 1]];
+        var symbol: [4]u8 = undefined;
+        // What an entity stands for is never longer than the entity.
+        const text = if (attr.substr_types[i] == md.MD_TEXT_ENTITY) entityText(part, &symbol) else part;
+        @memcpy(buf[len..][0..text.len], text);
+        len += text.len;
+    }
+    return buf[0..len];
+}
 
 fn tagName(tag: []const u8) []const u8 {
     if (tag.len < 3 or tag[0] != '<' or tag[tag.len - 1] != '>') return "";
@@ -1623,6 +1643,37 @@ test "Markdown GTK integration: host callbacks and shared budgets" {
     try std.testing.expectEqual(32, host.calls);
     try std.testing.expectEqual(68, images);
     try std.testing.expectEqual(@as(usize, if (colored) 68 else 100), highlights);
+}
+
+test "Markdown GTK integration: entities in an address, a title and a language are decoded" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    @import("adw").init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    const Host = struct {
+        fn show(_: ?*anyopaque, _: []const u8, source: []const u8, _: []const u8) *gtk.Widget {
+            const z = glib.strndup(@ptrCast(source.ptr), source.len).?;
+            defer glib.free(z);
+            return gtk.Label.new(z).as(gtk.Widget);
+        }
+    };
+    const page = renderWith(
+        \\[x](https://example.org/?a=1&amp;b=2 "say &quot;hi&quot;")
+        \\
+        \\![](a&amp;b&#46;png)
+        \\
+        \\```c&plus;&plus;
+        \\int a;
+        \\```
+    , .{ .media = Host.show });
+    window.setChild(page);
+    const link = page.getFirstChild().?;
+    const markup = std.mem.span(gobject.ext.cast(gtk.Label, link).?.getLabel());
+    try std.testing.expectEqualStrings("<a href=\"https://example.org/?a=1&amp;b=2\" title=\"say &amp;quot;hi&amp;quot;\">x</a>", markup);
+    const picture = link.getNextSibling().?;
+    try std.testing.expectEqualStrings("a&b.png", std.mem.span(gobject.ext.cast(gtk.Label, picture).?.getText()));
+    const lang = page.getLastChild().?.getFirstChild().?.getFirstChild().?;
+    try std.testing.expectEqualStrings("c++", std.mem.span(gobject.ext.cast(gtk.Label, lang).?.getText()));
 }
 
 test "Markdown GTK integration: a message full of math" {
