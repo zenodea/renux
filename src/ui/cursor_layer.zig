@@ -19,20 +19,16 @@ pub var current: ?*const fn () ?*TermView = null;
 var state: shader.Pane = .{};
 var tick: c_uint = 0;
 
-/// Where rip's cursor was when this last drew, in the layer's points.
+/// Where a view's stand-in for the terminal's cursor was when this last drew, in the layer's
+/// points.
 var placed: ?[4]f32 = null;
 var following = false;
-
-fn ripOf(tv: *TermView) @TypeOf(tv.rip) {
-    const r = tv.rip orelse return null;
-    return if (r.visible()) r else null;
-}
 
 // Markdown draws above the terminal, so it can move without a terminal snapshot.
 pub fn documentChanged(root: *gtk.Widget) void {
     const tv = (current orelse return)() orelse return;
-    const doc = tv.document orelse return;
-    if (doc.clamp.getChild() == root) if (termview.on_drawn) |drawn| drawn(tv);
+    const view = tv.view orelse return;
+    if (view.content() == root) if (termview.on_drawn) |drawn| drawn(tv);
 }
 
 pub const CursorLayer = extern struct {
@@ -62,26 +58,19 @@ pub const CursorLayer = extern struct {
         const w = self.as(gtk.Widget);
         var look = tv.shader_look;
         var canvas = tv.widget();
-        const doc = if (tv.document) |d| (if (d.root.getMapped() != 0) d else null) else null;
-        const editor = if (tv.editor) |e| (if (e.visible()) e else null) else null;
-        const rip = ripOf(tv);
-        const blank = if (tv.rip) |r| r.covers() and !r.visible() else false;
-        const hidden = if (tv.browser) |b| b.visible() else if (blank) true else if (rip) |r| blk: {
-            self.follow();
-            canvas = r.cursor(&look) orelse break :blk true;
-            break :blk false;
-        } else if (editor) |e| blk: {
-            canvas = e.root;
-            look = e.paint.look;
-            break :blk !look.cursor_visible;
-        } else if (doc) |d| blk: {
-            const content = d.clamp.getChild() orelse break :blk true;
-            canvas = @import("../blocks/markdown/caret.zig").shaderCursor(content, &look) orelse break :blk true;
-            break :blk false;
-        } else false;
+        const owner = if (tv.view) |b| b.cursorOwner() else .terminal;
+        const hidden = switch (owner) {
+            .terminal => false,
+            .nobody => true,
+            .view, .stand_in => blk: {
+                if (owner == .stand_in) self.follow();
+                canvas = tv.view.?.cursorIn(&look) orelse break :blk true;
+                break :blk false;
+            },
+        };
         // The prompt grace period is driven by terminal snapshots; a native
         // document can cover that canvas before it ever paints a prompt.
-        if (tv.cursor_suspended or (doc == null and editor == null and rip == null and tv.cursor_starting) or hidden) {
+        if (tv.cursor_suspended or (owner == .terminal and tv.cursor_starting) or hidden) {
             // This empty snapshot clears any trail. Don't connect the next pane to it.
             state.forgetCursor();
             placed = null;
@@ -91,14 +80,14 @@ pub const CursorLayer = extern struct {
         }
         // Under a pane's shader the pane draws the cursor's effect itself, so the shader
         // bends it with the text.
-        if (doc == null and editor == null and shader.cursorInPanes() and tv.shader_drawn) return;
+        if (owner != .view and shader.cursorInPanes() and tv.shader_drawn) return;
         if (canvas.getMapped() == 0) return;
         // The pane's cursor box, moved into this layer's points.
         var at: graphene.Point = undefined;
         if (canvas.computePoint(w, &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) return;
         look.cursor[0] = at.f_x;
         look.cursor[1] = at.f_y;
-        placed = if (rip != null) look.cursor else null;
+        placed = if (owner == .stand_in) look.cursor else null;
         const native = w.getNative() orelse return;
         const scale: f32 = if (native.getSurface()) |s| @floatCast(s.getScale()) else 1;
         shader.drawCursor(&state, @floatFromInt(w.getWidth()), @floatFromInt(w.getHeight()), scale, &look, sn);
@@ -112,8 +101,8 @@ pub const CursorLayer = extern struct {
         }
     }
 
-    /// rip's text scrolls and its parts fold and slide without being drawn again. So look where the
-    /// cursor is each time that something in the window has a new place.
+    /// A view's text scrolls and its parts fold and slide without being drawn again. So look where
+    /// its stand-in cursor is each time that something in the window has a new place.
     fn follow(self: *Self) void {
         if (following) return;
         const clock = self.as(gtk.Widget).getFrameClock() orelse return;
@@ -124,9 +113,10 @@ pub const CursorLayer = extern struct {
     fn laidOut(_: *gdk.FrameClock, self: *Self) callconv(.c) void {
         if (!shader.cursor.active()) return;
         const tv = (current orelse return)() orelse return;
-        const r = ripOf(tv) orelse return;
+        const view = tv.view orelse return;
+        if (view.cursorOwner() != .stand_in) return;
         var look = tv.shader_look;
-        const now: ?[4]f32 = if (r.cursor(&look)) |area| blk: {
+        const now: ?[4]f32 = if (view.cursorIn(&look)) |area| blk: {
             var at: graphene.Point = undefined;
             if (area.computePoint(self.as(gtk.Widget), &.{ .f_x = look.cursor[0], .f_y = look.cursor[1] }, &at) == 0) break :blk null;
             break :blk .{ at.f_x, at.f_y, look.cursor[2], look.cursor[3] };

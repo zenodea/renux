@@ -155,6 +155,46 @@ pub const View = union(enum) {
         }
     }
 
+    /// Whose cursor the window's cursor layer shows for the pane.
+    pub const CursorOwner = enum {
+        /// The terminal's, which the terminal draws.
+        terminal,
+        /// Nobody's: this view is over the terminal and shows no cursor.
+        nobody,
+        /// This view's own.
+        view,
+        /// This view's, standing in for the terminal's: a shader over the pane draws it as it
+        /// does the terminal's, and it moves when the view's text scrolls or folds, with nothing
+        /// drawn again.
+        stand_in,
+    };
+
+    pub fn cursorOwner(view: View) CursorOwner {
+        return switch (view) {
+            .web => |b| if (b.visible()) .nobody else .terminal,
+            .rip => |r| if (r.visible()) .stand_in else if (r.covers()) .nobody else .terminal,
+            .nvim => |e| if (e.visible()) .view else .terminal,
+            .markdown => |d| if (d.root.getMapped() != 0) .view else .terminal,
+        };
+    }
+
+    /// Where the cursor of a view that shows one is: fills `look` with it and returns the widget
+    /// whose points it is in. Null when there is none to show now.
+    pub fn cursorIn(view: View, look: *Look) ?*gtk.Widget {
+        switch (view) {
+            .rip => |r| return r.cursor(look),
+            .nvim => |e| {
+                look.* = e.paint.look;
+                return if (look.cursor_visible) e.root else null;
+            },
+            .markdown => |d| {
+                const page = d.clamp.getChild() orelse return null;
+                return @import("markdown/caret.zig").shaderCursor(page, look);
+            },
+            .web => return null,
+        }
+    }
+
     /// The program wrote to the terminal. True when this view is shown in its place, so the
     /// terminal is not drawn again for it.
     pub fn programWrote(view: View) bool {
