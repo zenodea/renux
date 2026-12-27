@@ -102,7 +102,7 @@ fn browserShowing(tv: *TermView, url: []const u8) ?struct { block: []const u8, p
     const session = tv.server.sessionView(tv.session_id) orelse return null;
     var it = tv.server.blocks.iterator();
     while (it.next()) |entry| {
-        const root = entry.value_ptr.web_view orelse continue;
+        const root = @import("../web/block.zig").keptPage(entry.value_ptr) orelse continue;
         if (session.windowOf(entry.key_ptr.*) == null) continue;
         const page = Page.fromWidget(root);
         if (samePage(page.url, url)) return .{ .block = entry.key_ptr.*, .page = page };

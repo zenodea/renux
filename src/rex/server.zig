@@ -83,22 +83,33 @@ pub const BlockInfo = struct {
     /// Whether the details were read from the server; events keep them current after that.
     details: enum { unread, reading, read } = .unread,
 
-    drafts: ?*@import("../blocks/markdown/drafts.zig").Store = null,
+    /// What the block's native view keeps with the block, not with a pane's card that comes and
+    /// goes.
+    kept: ?Kept = null,
     markdown_line: ?u32 = null,
-    // A local page belongs to the Rex block, not a temporary workspace card.
-    web_view: ?*@import("gtk").Widget = null,
     /// The link that a new Browser was opened for, until it goes there.
     web_link: ?[]u8 = null,
 
-    fn releasePage(b: *BlockInfo) void {
-        if (b.web_view) |w| w.as(@import("gobject").Object).unref();
-        b.web_view = null;
+    /// Something a native view keeps for as long as its block lives. The model holds it and lets
+    /// go of it; only the view knows what it is.
+    pub const Kept = struct {
+        ptr: *anyopaque,
+        /// Lets go of it: `closed` when Rex said that the block closed. Also tells whose it is.
+        release: *const fn (ptr: *anyopaque, closed: bool) void,
+        /// Let go of as soon as the block is in none of its session's windows, without waiting
+        /// for word that it closed.
+        with_view: bool = false,
+        /// What the block was opened for is known, after its view was already there.
+        opened: ?*const fn (ptr: *anyopaque) void = null,
+    };
+
+    fn letGo(b: *BlockInfo, closed: bool) void {
+        if (b.kept) |k| k.release(k.ptr, closed);
+        b.kept = null;
     }
 
     fn deinit(b: *BlockInfo) void {
-        b.releasePage();
-        if (b.drafts) |drafts| drafts.release();
-        b.drafts = null;
+        b.letGo(false);
         inline for (.{ "status_app", "status_kind", "message", "task", "program", "folder", "title", "web_link" }) |f| {
             if (@field(b, f)) |v| gpa.free(v);
             @field(b, f) = null;
@@ -611,7 +622,7 @@ pub const Server = struct {
             const id = json.str(payload, "block_id") orelse return;
             if (s.blocks.fetchRemove(id)) |e| {
                 var info = e.value;
-                if (info.drafts) |drafts| drafts.closed = true;
+                info.letGo(true);
                 info.deinit();
                 gpa.free(e.key);
             }
@@ -673,11 +684,20 @@ pub const Server = struct {
         return s.blocks.getPtr(block_id);
     }
 
+    // The Markdown block's own, here only because its callers ask the server for it.
     pub fn markdownDrafts(s: *Server, block_id: []const u8) *@import("../blocks/markdown/drafts.zig").Store {
+        const Store = @import("../blocks/markdown/drafts.zig").Store;
         const b = s.infoFor(block_id) orelse @panic("out of memory");
-        if (b.drafts == null) b.drafts = .create(s.url, block_id);
-        b.drafts.?.refs += 1;
-        return b.drafts.?;
+        if (b.kept == null) b.kept = .{ .ptr = Store.create(s.url, block_id), .release = &struct {
+            fn release(ptr: *anyopaque, closed: bool) void {
+                const drafts: *Store = @ptrCast(@alignCast(ptr));
+                if (closed) drafts.closed = true;
+                drafts.release();
+            }
+        }.release };
+        const drafts: *Store = @ptrCast(@alignCast(b.kept.?.ptr));
+        drafts.refs += 1;
+        return drafts;
     }
 
     fn infoFor(s: *Server, block_id: []const u8) ?*BlockInfo {
@@ -1229,18 +1249,18 @@ pub const Server = struct {
 
     fn dropView(s: *Server, id: []const u8) void {
         if (s.views.fetchRemove(id)) |e| {
-            s.releaseMissingPages(e.value, null);
+            s.releaseMissing(e.value, null);
             e.value.destroy();
         }
     }
 
     // A session may vanish, or a block may close while disconnected,
     // without a block_closed event reaching this client.
-    fn releaseMissingPages(s: *Server, old: *const view.SessionView, next: ?*const view.SessionView) void {
+    fn releaseMissing(s: *Server, old: *const view.SessionView, next: ?*const view.SessionView) void {
         for (old.windows) |w| for (w.layers) |layer| for (layer.blocks) |block| {
-            if (!eql(block.flavor, web_flavor)) continue;
             if (next) |v| if (v.windowOf(block.id) != null) continue;
-            if (s.blockInfo(block.id)) |info| info.releasePage();
+            const info = s.blockInfo(block.id) orelse continue;
+            if (info.kept) |k| if (k.with_view) info.letGo(false);
         };
     }
 
@@ -1317,7 +1337,7 @@ pub const Server = struct {
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
         if (entry.found_existing) {
             const old = entry.value_ptr.*;
-            s.releaseMissingPages(old, v);
+            s.releaseMissing(old, v);
             // Keep local reminders across layout changes, but not after a window closes.
             for (old.windows) |w| if (w.unread) {
                 if (v.window(w.id)) |next| next.unread = true;
@@ -2485,7 +2505,7 @@ pub const Server = struct {
             const info = p.server.infoFor(ids[0].string) orelse return;
             setStr(&info.web_link, url);
             // The pane may be there already.
-            if (info.web_view) |w| if (@import("../blocks/web/page.zig").Page.fromWidget(w).owner) |b| b.takeLink();
+            if (info.kept) |k| if (k.opened) |f| f(k.ptr);
             return;
         };
         if (r == .ok and p.target == .split and p.target.split.follow) {
@@ -3178,6 +3198,37 @@ test "an unread reminder follows its window through a fresh view and ends with i
     s.applyView(changes[2]);
     s.applyView(changes[3]);
     try std.testing.expect(!s.sessionView("s").?.window("a").?.unread);
+}
+
+test "what a view keeps with its block goes when the block closes, or leaves the windows if it asked" {
+    const Seen = struct {
+        var closed: [2]?bool = @splat(null);
+        fn release(ptr: *anyopaque, was_closed: bool) void {
+            const which: *const usize = @ptrCast(@alignCast(ptr));
+            closed[which.*] = was_closed;
+        }
+    };
+    const s = try gpa.create(Server);
+    s.* = .{ .url = try gpa.dupe(u8, ""), .client_label = try gpa.dupe(u8, "") };
+    defer s.destroy();
+    try s.sessions.append(gpa, .{ .id = try gpa.dupe(u8, "s"), .label = try gpa.dupe(u8, "") });
+    const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\[{"session_id":"s","revision":1,"windows":[{"window_id":"w","layers":[{"blocks":[{"block_id":"page"},{"block_id":"notes"}]}]}]},
+        \\ {"session_id":"s","revision":2,"windows":[{"window_id":"w","layers":[{"blocks":[]}]}]},
+        \\ {"block_id":"notes"}]
+    , .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    var which = [_]usize{ 0, 1 };
+    s.applyView(items[0]);
+    s.infoFor("page").?.kept = .{ .ptr = &which[0], .release = &Seen.release, .with_view = true };
+    s.infoFor("notes").?.kept = .{ .ptr = &which[1], .release = &Seen.release };
+    s.applyView(items[1]);
+    try std.testing.expectEqual(false, Seen.closed[0].?);
+    try std.testing.expect(Seen.closed[1] == null);
+    s.handleSessionEvent("s", "block_closed", items[2]);
+    try std.testing.expectEqual(true, Seen.closed[1].?);
+    try std.testing.expect(s.blockInfo("page").?.kept == null and s.blockInfo("notes") == null);
 }
 
 test "a standalone client ignores events from other windows in the same session" {

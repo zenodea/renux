@@ -14,13 +14,13 @@ const start_hint = "Press Ctrl+L to enter a web address or search the web.";
 pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     if (!tv.server.supportsBrowser()) return;
     const info = tv.server.blockInfo(tv.block_id) orelse return;
-    const session = if (info.web_view) |w| Page.fromWidget(w) else Page.create(tv.block_id, false) orelse {
+    const session = if (keptPage(info)) |w| Page.fromWidget(w) else Page.create(tv.block_id, false) orelse {
         tv.server.notifyMessage("Could not load the Chromium pane. Check the Renux installation and Python 3.");
         return;
     };
-    if (info.web_view == null) {
+    if (keptPage(info) == null) {
         _ = session.root.as(gobject.Object).refSink();
-        info.web_view = session.root;
+        keepPage(info, session.root);
     }
     if (session.owner != null or session.root.getParent() != null) return;
     const b = gpa.create(Browser) catch return;
@@ -537,13 +537,13 @@ pub const Browser = struct {
     }
     fn retry(b: *Browser) void {
         const info = b.term.server.blockInfo(b.term.block_id) orelse return;
-        if (info.web_view != b.page.root) return;
+        if (keptPage(info) != b.page.root) return;
         const fresh = Page.create(b.term.block_id, true) orelse return b.term.server.notifyMessage("Could not restart Chromium");
         const old = b.page;
         fresh.setViewport(old.viewport);
         _ = fresh.root.as(gobject.Object).refSink();
         old.owner = null;
-        info.web_view = fresh.root;
+        keepPage(info, fresh.root);
         b.page = fresh;
         b.opening = false;
         fresh.owner = b;
@@ -841,4 +841,26 @@ test "browser accepts web addresses and local development ports, never executabl
         .{ "8.8.8.8", "https://8.8.8.8" },
     }) |case| try std.testing.expectEqualStrings(case[1], address(&buf, case[0]).?);
     for ([_][]const u8{ "file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.org", "https://example.org/…", "https://example.org:", "", "data:text/plain,x" }) |s| try std.testing.expect(address(&buf, s) == null);
+}
+
+const BlockInfo = @import("../../rex/server.zig").BlockInfo;
+
+/// The page lives with the Rex block, not with a pane's card, which comes and goes.
+pub fn keptPage(info: *const BlockInfo) ?*gtk.Widget {
+    const kept = info.kept orelse return null;
+    return if (kept.release == &releasePage) @ptrCast(@alignCast(kept.ptr)) else null;
+}
+
+fn keepPage(info: *BlockInfo, root: *gtk.Widget) void {
+    info.kept = .{ .ptr = root, .release = &releasePage, .with_view = true, .opened = &linkCame };
+}
+
+fn releasePage(ptr: *anyopaque, _: bool) void {
+    const root: *gtk.Widget = @ptrCast(@alignCast(ptr));
+    root.as(gobject.Object).unref();
+}
+
+/// The link that the pane was opened for came after its page was there.
+fn linkCame(ptr: *anyopaque) void {
+    if (Page.fromWidget(@ptrCast(@alignCast(ptr))).owner) |b| b.takeLink();
 }
