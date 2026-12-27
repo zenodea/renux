@@ -19,7 +19,7 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
     defer arena.deinit();
     const text = withoutComments(arena.allocator(), input) catch input;
     const plan = prepare(arena.allocator(), text) catch |err| {
-        const page = markdown.renderWith(text, hooks);
+        const page = markdown.renderPart(text, hooks, markdown.compactLists(text), "");
         if (err != error.IncompleteSection) markdown.warn(page, "Markdown section limit reached. Showing without sections.");
         return page;
     };
@@ -510,11 +510,11 @@ pub fn withoutComments(a: Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
-// Ask the same Markdown parser about literal ranges instead of approximating
-// fences in nested quotes/lists, escaped delimiters, inline code and math.
 /// What md4c says about one byte: ordinary text, any text at all, or inside a
 /// list item or a quote. Bytes with the same number are in the same block.
 pub const Source = struct { prose: bool = false, shown: bool = false, contained: bool = false, block: u32 = 0 };
+/// Asks the same Markdown parser about literal ranges instead of approximating
+/// fences in nested quotes/lists, escaped delimiters, inline code and math.
 pub const Prose = struct {
     source: []const u8,
     mask: []Source,
