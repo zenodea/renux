@@ -2463,9 +2463,26 @@ pub const Server = struct {
         s.newShell(sid, .{ .split = .{ .anchor = bid, .horizontal = true, .before = false, .block = .markdown, .follow = true } }, null);
     }
 
-    /// Whether the plugin couldn't read the file it was given. Older plugins say so only in words.
+    // Rex reports these two plugin codes as `internal` and passes the message on, so the words decide.
+
+    /// Whether the plugin couldn't read the file it was given.
     fn unreadable(e: control.Failure) bool {
         return eql(e.code, "file_unreadable") or std.mem.indexOf(u8, e.message, "Cannot read file") != null;
+    }
+
+    /// Why the plugin can no longer make a block it offered, such as a program that went away.
+    fn wentAway(e: control.Failure) ?[]const u8 {
+        const said = "Block unavailable on this Rex host: ";
+        if (std.mem.indexOf(u8, e.message, said)) |at| return e.message[at + said.len ..];
+        return if (eql(e.code, "unavailable")) e.message else null;
+    }
+
+    test "a block whose program went away is recognised by what Rex passes on" {
+        // As measured: Rex 1.1 answers with the code `internal` and puts its own words first.
+        const e: control.Failure = .{ .code = "internal", .message = "creating \"dev.renux.lazygit.repository\": Block unavailable on this Rex host: lazygit not found" };
+        try std.testing.expectEqualStrings("lazygit not found", wentAway(e).?);
+        try std.testing.expect(wentAway(.{ .code = "internal", .message = "Block request failed" }) == null);
+        try std.testing.expect(unreadable(.{ .code = "internal", .message = "Cannot read file. Check the path, permissions and symlinks." }));
     }
 
     fn shellCreated(p: *NewShell, r: Result) void {
@@ -2473,11 +2490,11 @@ pub const Server = struct {
             // The plugin may have stopped since it was asked what it can make.
             p.server.forgetCreators();
             p.server.readCreators();
-            if (eql(r.err.code, "unavailable") and !p.kind().info().plugin_only) {
-                p.sayPlain(r.err.message);
+            if (!p.kind().info().plugin_only) if (wentAway(r.err)) |reason| {
+                p.sayPlain(reason);
                 p.native_flavor = null;
                 return shellSource(p);
-            }
+            };
         }
         defer if (r == .ok) p.release() else p.fail();
         if (r == .ok and p.target.cancelled()) {
