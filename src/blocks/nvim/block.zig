@@ -452,8 +452,9 @@ pub const Editor = struct {
                 } else |_| {}
             }
         }
-        // The host accepted this batch against the same attachment. Send the
-        // queued input to this pane, not through current bindings.
+        // The host wrote this batch to Neovim on the same attachment, which is all a reply
+        // says: Neovim may not have read it yet. Send the queued input to this pane, not
+        // through current bindings.
         const tv = e.term;
         for (e.queue.ready()) |item| switch (item) {
             .key => |key| tv.server.sendKey(tv.session_id, tv.block_id, key),

@@ -100,6 +100,9 @@ pub const Event = struct {
     }
 };
 
+// Keys and pastes typed after a click wait here until the host has written that click to
+// Neovim: that order is exact. The click then reaches Neovim by RPC and the keys through the
+// PTY, so a busy Neovim can still handle them in another order: that part is best effort.
 // Keep the submitted prefix until its reply. A key can arrive both while a
 // click waits for the next poll and while that poll is on its way to Rex.
 pub const Queue = struct {
