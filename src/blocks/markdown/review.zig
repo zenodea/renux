@@ -24,7 +24,7 @@ const Thread = struct {
     occurrence: u32 = 1,
     occurrences: u32 = 1,
     resolved: bool,
-    /// Unix seconds; null from a host that doesn't keep the time.
+    /// Unix seconds; null for a comment saved before the time was kept.
     created: ?i64 = null,
     replies: []const struct { text: []const u8, created: ?i64 = null },
 };

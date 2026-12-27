@@ -30,10 +30,7 @@ pub const Draft = struct {
         return next_id;
     }
     pub fn jsonStringify(d: Draft, jw: anytype) !void {
-        const note = .{ .quote = d.quote, .context = d.context, .text = d.text };
-        // Older hosts refuse fields they don't know: only a repeated quote needs its place.
-        if (d.place.occurrences == 1) return jw.write(note);
-        try jw.write(.{ .quote = note.quote, .context = note.context, .text = note.text, .occurrence = d.place.occurrence, .occurrences = d.place.occurrences });
+        try jw.write(.{ .quote = d.quote, .context = d.context, .text = d.text, .occurrence = d.place.occurrence, .occurrences = d.place.occurrences });
     }
     pub fn free(d: Draft) void {
         gpa.free(d.quote);

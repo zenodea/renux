@@ -260,16 +260,9 @@ const Load = struct {
 
     fn request(j: *Load) void {
         if (j.previous) |previous| {
-            return j.send(.{ .kind = "image", .source = j.source, .revision = j.revision, .if_generation = &previous }, checked);
+            return j.send(.{ .kind = "image", .source = j.source, .revision = j.revision, .if_generation = &previous });
         }
         j.nextChunk();
-    }
-
-    fn checked(j: *Load, result: control.Result) void {
-        // Older plugins reject the optional field. Compare their first chunk
-        // instead, still under the same revision, timer and concurrency limit.
-        if (result == .err and j.cancel.isCancelled() == 0) return j.nextChunk();
-        j.received(result);
     }
 
     fn nextChunk(j: *Load) void {
@@ -280,10 +273,10 @@ const Load = struct {
             .offset = j.offset,
             .revision = j.revision,
             .generation = @as([]const u8, if (j.offset == 0) "" else &j.generation),
-        }, received);
+        });
     }
 
-    fn send(j: *Load, args: anytype, comptime callback: fn (*Load, control.Result) void) void {
+    fn send(j: *Load, args: anytype) void {
         const owner = j.currentOwner() orelse return j.finish();
         defer owner.unref();
         const tv = j.tv;
@@ -293,7 +286,7 @@ const Load = struct {
             .block_id = tv.block_id,
             .method = "asset",
             .args = args,
-        }, control.Callback.of(Load, j, callback));
+        }, control.Callback.of(Load, j, received));
     }
 
     fn received(j: *Load, result: control.Result) void {
@@ -301,7 +294,9 @@ const Load = struct {
         if (result == .err) {
             // Typing can supersede the page before its first asset request.
             // Keep its existing picture until the next poll, not on file errors.
-            j.unchanged = j.previous != null and j.offset == 0 and std.mem.eql(u8, result.err.message, "Document changed while loading this asset");
+            // A host from before the code says it in these words.
+            const stale = std.mem.eql(u8, result.err.code, "stale") or std.mem.eql(u8, result.err.message, "Document changed while loading this asset");
+            j.unchanged = j.previous != null and j.offset == 0 and stale;
             // The host says whether Node, its packages or the figure's source is at fault.
             if (j.kind != .image) j.problem = gpa.dupeSentinel(u8, result.err.message, 0) catch null;
             return j.finish();
