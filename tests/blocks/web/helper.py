@@ -4,9 +4,11 @@ import fcntl
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 from unittest.mock import AsyncMock, Mock, patch
+import uuid
 
 root = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'scripts/rex_blocks'), str(root / 'src/blocks/web')]
@@ -99,9 +101,31 @@ def chromium_environment():
         assert tabs.environment(Path('/tmp/home'), Path('/tmp/pane/wayland')) == private | dict(LANG='C.UTF-8')
 
 
+def failed_start():
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as display:
+        chromium = Path(tmp, 'chromium')
+        chromium.write_text('#!/bin/sh\necho "No usable sandbox" >&2\nexit 1\n')
+        chromium.chmod(0o700)
+        display.bind(tmp + '/wayland')
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        env = dict(PATH=tmp + os.pathsep + os.defpath, TMPDIR=tmp, XDG_RUNTIME_DIR=tmp,
+                   RENUX_SURFACE_FD=str(theirs.fileno()))
+        helper = subprocess.Popen(
+            [sys.executable, '-IB', root / 'src/blocks/web/tabs.py', tmp + '/wayland', 'block:' + str(uuid.uuid4())],
+            env=env, pass_fds=[theirs.fileno()], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert helper.wait(10) == 0
+            assert b'exit status 1' in helper.stdout.read() and b'No usable sandbox' in helper.stderr.read()
+        finally:
+            helper.kill()
+            for end in (ours, theirs, helper.stdin, helper.stdout, helper.stderr):
+                end.close()
+
+
 if __name__ == '__main__':
     saving()
     sweeping()
     chromium_environment()
+    failed_start()
     asyncio.run(forwarding())
     asyncio.run(strangers())

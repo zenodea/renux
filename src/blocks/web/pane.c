@@ -558,8 +558,9 @@ GtkWidget *renux_chromium_pane_v5(const char *script, const char *block, bool re
         g_free(socket);
         goto fail;
     }
+    // The helper's errors go where Renux's own do, so a failed start can be read there.
     GSubprocessLauncher *launcher = g_subprocess_launcher_new(
-        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE);
     g_subprocess_launcher_set_cwd(launcher, p->dir);
     p->bridge = surface_open(launcher, p->pic, &p->target);
     if (p->bridge)

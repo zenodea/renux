@@ -59,6 +59,8 @@ Tabs in a pane share one temporary Chromium profile. Changing the layout or swit
 
 After a crash, `Ctrl+R` starts a fresh session. When available, the last web address is selected for you. Press Enter to visit it again. Renux doesn't replay requests, recover form contents or restore sign-ins. Files left in the temporary home disappear with it. If cleanup is cut short, the next browser pane removes what was left behind. This is not private browsing or protection from other programs running as your user.
 
+If Browser can't start, Renux prints why to its own error output: the helper's errors, and the last lines of a Chromium that stopped before its first page. Start `renux` from a terminal to read them.
+
 ## Uploads
 
 Use the native view with Agent set to **Private**. Activate the website's file button locally. The chooser starts in the temporary home. Type `/` to enter an absolute path, or press Escape to cancel. Chromium suppresses the file chooser below 400 × 300. When previewing a phone, switch to **Fit to pane** and enlarge the pane if needed. The chooser does not stream to Kitty or accept remote file selections. Once you return to the page, the site can display the filename or the file itself to attached clients.

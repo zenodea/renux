@@ -319,6 +319,12 @@ class Toolbar:
                 await self.send(command)
 
 
+async def last_words(stream, kept):
+    # Chromium waits when nobody reads what it says. Keep only the end of it.
+    while data := await stream.read(4096):
+        kept[:] = (kept + data)[-4096:]
+
+
 async def run(home, chrome, display, block, reader, emit, stop, *, retry):
     extension = register(home)
     # Dock native DevTools in this one embedded window. Nothing is written to
@@ -342,19 +348,28 @@ async def run(home, chrome, display, block, reader, emit, stop, *, retry):
             chrome, '--ozone-platform=wayland', '--gtk-version=4', '--no-first-run', '--no-default-browser-check',
             '--start-fullscreen', f'--load-extension={extension}', 'about:blank', cwd=home,
             env=environment(home, display), start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             preexec_fn=lambda: libc.prctl(1, signal.SIGKILL))  # PR_SET_PDEATHSIG, if this helper is killed.
         jobs = [asyncio.create_task(coro) for coro in (
             toolbar.commands(reader), toolbar.receive(server), proc.wait(), stop.wait())]
         gate = asyncio.create_task(toolbar.actions.serve(block))
+        errors = bytearray()
+        listening = asyncio.create_task(last_words(proc.stderr, errors))
         try:
             done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
             if proc.returncode:
                 raise Stopped(f'Chromium stopped unexpectedly (exit status {proc.returncode}).')
+        except Stopped as error:
+            # Explain only a start that failed. Later, Chromium's errors can name the sites that are open.
+            if toolbar.writer is None and sys.stderr:
+                await asyncio.wait([listening], timeout=.5)
+                with suppress(OSError):
+                    print(f'{error} Its last messages:\n{errors.decode(errors="replace").rstrip()}', file=sys.stderr, flush=True)
+            raise
         finally:
-            jobs.append(gate)
+            jobs += [gate, listening]
             if toolbar.mirroring:
                 jobs.append(toolbar.mirroring)
             for task in jobs:
