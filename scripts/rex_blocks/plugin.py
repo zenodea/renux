@@ -282,7 +282,8 @@ class Block:
                 doc = self.app.doc
                 if method == 'asset':
                     if isinstance(args, dict) and args.pop('revision', doc['revision']) != doc['revision']:
-                        raise common.BlockError('stale', 'Document changed while loading this asset')
+                        # One of the few codes Rex passes on. It reports the others as internal.
+                        raise common.BlockError('conflict', 'Document changed while loading this asset')
                     return await assets.asset(doc['cwd'], doc['path'], args)
                 # Comments wait for a file lock that another plugin process can hold.
                 return await asyncio.to_thread(self.threads.call, method, args, doc)

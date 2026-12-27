@@ -118,17 +118,17 @@ rex -S "$url" block call -b "$bid" highlight '{"line":42,"count":3}'
 
 `selection` is the active Visual selection. `open` accepts existing regular files up to 8 MiB under the editor's current directory. `read` returns unsaved lines, not a disk read. A timeout does not mean Neovim cancelled a command; check `state` before retrying.
 
-An error from the plugin has a `code` that stays the same and a `message` that can change. Match on the code:
+An error from the plugin has a `code` and a `message`. Rex passes on the few codes it knows and reports every other one as `internal`, with the message unchanged. So a caller can match on the first three codes below, and has only the message for the rest:
 
-| Code | Meaning |
-|---|---|
-| `invalid_input` | The arguments are wrong, or don't fit the current state of the block |
-| `not_found` | The plugin has no block with this ID |
-| `file_unreadable` | The Markdown file is missing or can't be read |
-| `stale` | The Markdown document changed while one of its images or figures was loading |
-| `unavailable` | A program, page or permission is missing, the program exited, or the block closed during the call |
-| `timeout` | System, Lazygit or Yazi did not answer in time |
-| `internal` | Anything else |
+| Plugin code | What a caller gets from Rex | Meaning |
+|---|---|---|
+| `invalid_input` | `bad_request` | The arguments are wrong, or don't fit the current state of the block |
+| `not_found` | `not_found` | The plugin has no block with this ID |
+| `conflict` | `conflict` | The Markdown document changed while one of its images or figures was loading |
+| `file_unreadable` | `internal` | The Markdown file is missing or can't be read |
+| `unavailable` | `internal` | A program, page or permission is missing, the program exited, or the block closed during the call |
+| `timeout` | `internal` | System, Lazygit or Yazi did not answer in time |
+| `internal` | `internal` | Anything else |
 
 A call that Rex cancels gets no reply. A call that is still running when its block closes gets `unavailable`. Calls to one block run in order, except graphical Nvim and rip updates, rip figures, Markdown images and figures, and Browser actions, which don't wait for other calls.
 
