@@ -2009,7 +2009,8 @@ pub const Server = struct {
             }
             switch (l.kind) {
                 .terminal => try jw.write(l.shell),
-                .markdown, .web => unreachable, // creatorsKnown reports a missing plugin before sending.
+                // Only a plugin makes these, and creatorsKnown reports a missing one before sending.
+                .markdown, .web => return error.WriteFailed,
                 .system => try jw.write(.{ .block = .{
                     .flavor = l.shell.block.flavor,
                     .label = "System",
@@ -2075,6 +2076,14 @@ pub const Server = struct {
                     }
                 },
             }
+        }
+    }
+
+    test "a split that only a plugin makes is refused without the plugin's flavor" {
+        var buf: [4096]u8 = undefined;
+        for ([_]SplitBlock{ .markdown, .web }) |kind| {
+            var w = std.Io.Writer.fixed(&buf);
+            try std.testing.expectError(error.WriteFailed, std.json.Stringify.value(SplitLayout{ .kind = kind, .shell = .{} }, .{}, &w));
         }
     }
 
