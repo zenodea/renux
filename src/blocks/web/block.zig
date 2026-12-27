@@ -133,12 +133,15 @@ fn clicked(_: *gtk.GestureClick, _: c_int, x: f64, y: f64, b: *Browser) callconv
     if (!tv.active_pane) if (tv.on_focus) |f| f.f(f.ctx, tv.block_id);
 }
 fn backward(_: *gtk.Button, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
     b.page.send(.{ .op = "back" });
 }
 fn forward(_: *gtk.Button, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
     b.page.send(.{ .op = "forward" });
 }
 fn refresh(_: *gtk.Button, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
     if (b.page.stopped) return b.retry();
     if (b.page.loading) b.page.send(.{ .op = "stop" }) else b.page.send(.{ .op = "reload" });
 }
@@ -248,9 +251,11 @@ fn selectAccess(btn: *gtk.Button, b: *Browser) callconv(.c) void {
     }
 }
 fn saveDownload(_: *gtk.Button, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
     b.page.send(.{ .op = "save", .guid = b.page.guid });
 }
 fn discardDownload(_: *gtk.Button, b: *Browser) callconv(.c) void {
+    if (b.retired) return;
     b.page.send(.{ .op = "discard", .guid = b.page.guid });
 }
 fn search(_: *gtk.Entry, b: *Browser) callconv(.c) void {
