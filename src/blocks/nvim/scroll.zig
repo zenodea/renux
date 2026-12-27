@@ -8,6 +8,7 @@ const termview = @import("../../terminal/termview.zig");
 const settings = @import("../../settings/settings.zig");
 const keys = @import("../../terminal/keys.zig");
 const Editor = @import("block.zig").Editor;
+const completion = @import("completion.zig");
 const input = @import("input.zig");
 
 pub fn attach(e: *Editor) void {
@@ -40,7 +41,7 @@ fn scroll(ctl: *gtk.EventControllerScroll, dx: f64, dy: f64, e: *Editor) callcon
     }
     const hit = e.paint.hit(e.x, e.y);
     if (hit.popup != null) {
-        e.paint.scrollMenu(listRows(e, dy, pixels));
+        completion.scrollMenu(&e.paint, listRows(e, dy, pixels));
         return 1;
     }
     e.coast_hit = .{ .button = "wheel", .mods = mods, .grid = hit.grid, .row = hit.row, .col = hit.col };
