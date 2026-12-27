@@ -413,29 +413,11 @@ fn bounded(w: u32, h: u32) bool {
 }
 
 fn raster(data: []const u8) ?*gdk.Texture {
-    const size = preview.imageSize(data) orelse webpSize(data) orelse return null;
+    const size = preview.imageSize(data) orelse preview.webpSize(data) orelse return null;
     if (!bounded(size[0], size[1])) return null;
     const bytes = glib.Bytes.new(data.ptr, data.len);
     defer bytes.unref();
     return gdk.Texture.newFromBytes(bytes, null);
-}
-
-pub fn webpSize(data: []const u8) ?[2]u32 {
-    if (data.len < 30 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WEBP")) return null;
-    const kind = data[12..16];
-    if (std.mem.eql(u8, kind, "VP8X") and data[20] & 2 == 0) return .{
-        @as(u32, std.mem.readInt(u24, data[24..27], .little)) + 1,
-        @as(u32, std.mem.readInt(u24, data[27..30], .little)) + 1,
-    };
-    if (std.mem.eql(u8, kind, "VP8L") and data[20] == 0x2f) {
-        const wh = std.mem.readInt(u32, data[21..25], .little);
-        return .{ (wh & 0x3fff) + 1, ((wh >> 14) & 0x3fff) + 1 };
-    }
-    if (std.mem.eql(u8, kind, "VP8 ") and std.mem.eql(u8, data[23..26], "\x9d\x01\x2a")) return .{
-        std.mem.readInt(u16, data[26..28], .little) & 0x3fff,
-        std.mem.readInt(u16, data[28..30], .little) & 0x3fff,
-    };
-    return null;
 }
 
 /// Whether an address in this SVG may be a `data:` one, or hide that in a CSS escape. Words
@@ -695,10 +677,10 @@ test "Markdown rejects huge images before allocation, including WebP and SVG" {
     try std.testing.expect(!bounded(0, 1));
     try std.testing.expect(!bounded(4096, 4096));
     const extended = "RIFF....WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\x00\x00\x00";
-    const size = webpSize(extended).?;
+    const size = preview.webpSize(extended).?;
     try std.testing.expectEqual(@as(u32, 1 << 24), size[0]);
     try std.testing.expect(raster(extended) == null);
-    try std.testing.expect(webpSize(extended[0..29]) == null);
+    try std.testing.expect(preview.webpSize(extended[0..29]) == null);
     const cancel = gio.Cancellable.new();
     defer cancel.unref();
     try std.testing.expect(svg("<svg width='99999999' height='20'/>", cancel) == null);

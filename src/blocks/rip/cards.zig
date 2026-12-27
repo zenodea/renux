@@ -12,6 +12,7 @@ const markdown = @import("../markdown/renderer.zig");
 const Figure = @import("../markdown/passages.zig").Figure;
 const syntax = @import("../markdown/syntax.zig");
 const media = @import("../markdown/media.zig");
+const preview = @import("../../ui/preview.zig");
 const fold = @import("fold.zig");
 const sent = @import("sent.zig");
 const theme = @import("theme.zig");
@@ -694,7 +695,7 @@ pub fn thumbnail(encoded: []const u8, caption: ?[*:0]const u8) ?*gtk.Widget {
     const data = std.heap.c_allocator.alloc(u8, decoder.calcSizeForSlice(encoded) catch return null) catch return null;
     defer std.heap.c_allocator.free(data);
     decoder.decode(data, encoded) catch return null;
-    const size = @import("../../ui/preview.zig").imageSize(data) orelse media.webpSize(data) orelse return null;
+    const size = preview.imageSize(data) orelse preview.webpSize(data) orelse return null;
     if (size[0] == 0 or size[1] == 0 or size[0] > 8192 or size[1] > 8192 or size[0] * size[1] > 4 * 1024 * 1024) return null;
     const n = size[0] * size[1];
     if (image_pixels.load(.monotonic) + n > 16 * 1024 * 1024) return null;

@@ -255,8 +255,26 @@ pub fn imageExt(data: []const u8) ?[]const u8 {
 /// Whether a picture is of a kind and size to decode here, told by its header alone. The desktop's
 /// own viewers can show more.
 pub fn canShow(data: []const u8) bool {
-    const size = imageSize(data) orelse @import("../blocks/markdown/media.zig").webpSize(data) orelse bmpSize(data) orelse icoSize(data) orelse return false;
+    const size = imageSize(data) orelse webpSize(data) orelse bmpSize(data) orelse icoSize(data) orelse return false;
     return size[0] > 0 and size[1] > 0 and size[0] <= 16384 and size[1] <= 16384 and @as(u64, size[0]) * size[1] <= 32 * 1024 * 1024;
+}
+
+pub fn webpSize(data: []const u8) ?[2]u32 {
+    if (data.len < 30 or !std.mem.eql(u8, data[0..4], "RIFF") or !std.mem.eql(u8, data[8..12], "WEBP")) return null;
+    const kind = data[12..16];
+    if (std.mem.eql(u8, kind, "VP8X") and data[20] & 2 == 0) return .{
+        @as(u32, std.mem.readInt(u24, data[24..27], .little)) + 1,
+        @as(u32, std.mem.readInt(u24, data[27..30], .little)) + 1,
+    };
+    if (std.mem.eql(u8, kind, "VP8L") and data[20] == 0x2f) {
+        const wh = std.mem.readInt(u32, data[21..25], .little);
+        return .{ (wh & 0x3fff) + 1, ((wh >> 14) & 0x3fff) + 1 };
+    }
+    if (std.mem.eql(u8, kind, "VP8 ") and std.mem.eql(u8, data[23..26], "\x9d\x01\x2a")) return .{
+        std.mem.readInt(u16, data[26..28], .little) & 0x3fff,
+        std.mem.readInt(u16, data[28..30], .little) & 0x3fff,
+    };
+    return null;
 }
 
 fn bmpSize(data: []const u8) ?[2]u32 {
