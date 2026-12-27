@@ -31,6 +31,20 @@ const Thread = struct {
 const Shared = struct { version: []const u8, comments: []const Thread };
 /// What the user asked for, named after the block's methods.
 const Action = enum { publish, reply, resolve };
+/// A request that the host has not answered yet.
+const Request = struct {
+    action: Action,
+    /// The page it was made on and the drafts it carries, by id. The answer settles which of them
+    /// were shared, even if the view has moved on or closed since.
+    page: ?*private.Page,
+    drafts: std.ArrayList(u64) = .empty,
+    /// The view shows another text since: the answer is not about what is on screen.
+    outdated: bool = false,
+
+    fn carries(q: Request, id: u64) bool {
+        return std.mem.indexOfScalar(u64, q.drafts.items, id) != null;
+    }
+};
 const Editor = private.Editor;
 
 /// A window with its own Renux process knows only its own session. A block that
@@ -77,17 +91,15 @@ pub const Review = struct {
     buffer: *gtk.TextBuffer,
     shared: ?std.json.Parsed(Shared) = null,
     showing_history: bool = false,
-    pending: ?Action = null,
-    /// The notes in the pending request and the page they are on, by draft id.
-    sent: std.ArrayList(u64) = .empty,
-    sent_from: ?*private.Page = null,
+    /// What the user asked the host for and has no answer to yet. One at a time.
+    request: ?Request = null,
     save_timer: c_uint = 0,
     /// Drafts whose passage was not in the text at the last refresh.
     lost: usize = 0,
-    stale: bool = false,
-    /// A background fetch is on its way. The user's own requests don't wait for it.
-    fetching: bool = false,
-    fetch_stale: bool = false,
+    /// A background fetch, which the user's own requests don't wait for. `outdated`: something
+    /// newer was asked since, or the view shows another text.
+    fetch: enum { none, waiting, outdated } = .none,
+    /// The widgets are gone. What is left waits for the answers still on their way.
     dead: bool = false,
     last_poll: i64 = 0,
     supported: bool = true,
@@ -233,7 +245,6 @@ pub const Review = struct {
         // A fading pane can outlive its replacement. Hand off the draft now,
         // not from a late widget-destroy signal or a stale RPC callback.
         r.park();
-        r.stale = true;
     }
     pub fn destroy(r: *Review) void {
         r.dead = true;
@@ -245,11 +256,10 @@ pub const Review = struct {
             gpa.free(r.path);
             gpa.free(r.inline_id);
         }
-        if (r.pending == null and !r.fetching) r.free();
+        if (r.request == null and r.fetch == .none) r.free();
     }
     // An answer still on its way settles which drafts were shared, so it keeps the store.
     fn free(r: *Review) void {
-        r.sent.deinit(gpa);
         r.drafts.release();
         gpa.destroy(r);
     }
@@ -327,8 +337,8 @@ pub const Review = struct {
         const new_file = page != r.page;
         const new_text = !new_file and !eql(u8, r.inline_id, inline_id);
         if (new_file or new_text) {
-            r.stale = r.pending != null;
-            r.fetch_stale = true;
+            if (r.request) |*request| request.outdated = true;
+            if (r.fetch == .waiting) r.fetch = .outdated;
             r.active = null;
             if (r.shared) |s| s.deinit();
             r.shared = null;
@@ -391,7 +401,7 @@ pub const Review = struct {
             r.active = null;
             r.refresh();
         }
-        if (!r.supported or r.fetching or r.pending != null or r.doc.len == 0) return;
+        if (!r.supported or r.fetch != .none or r.request != null or r.doc.len == 0) return;
         const now = glib.getMonotonicTime();
         if (now - r.last_poll < 2_000_000) return;
         r.last_poll = now;
@@ -399,14 +409,14 @@ pub const Review = struct {
         const tv = r.doc.term;
         const c = tv.server.control orelse return;
         const version: []const u8 = if (r.shared) |s| s.value.version else "";
-        r.fetching = true;
-        r.fetch_stale = false;
+        r.fetch = .waiting;
         c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = "comments", .args = .{ .version = version, .revision = r.revision() } }, control.Callback.of(Review, r, fetched));
     }
     fn fetched(r: *Review, result: control.Result) void {
-        r.fetching = false;
-        if (r.dead) return if (r.pending == null) r.free();
-        if (r.fetch_stale or r.doc.retired) return;
+        const outdated = r.fetch == .outdated;
+        r.fetch = .none;
+        if (r.dead) return if (r.request == null) r.free();
+        if (outdated or r.doc.retired) return;
         if (result == .err) {
             if (std.mem.indexOf(u8, result.err.code, "not_found") != null) r.supported = false;
             return;
@@ -432,59 +442,65 @@ pub const Review = struct {
     fn send(r: *Review, action: Action, args: anytype) void {
         const tv = r.doc.term;
         const c = tv.server.control orelse return tv.server.notifyMessage("Not connected");
-        if (r.pending != null) return tv.server.notifyMessage("Comments are updating. Try again.");
-        r.pending = action;
-        // The answer to a background fetch is older than what comes of this.
-        r.fetch_stale = true;
-        r.sent.clearRetainingCapacity();
-        r.sent_from = r.page;
+        if (r.request != null) return tv.server.notifyMessage("Comments are updating. Try again.");
+        r.begin(action);
+        c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = @tagName(action), .args = args }, control.Callback.of(Review, r, received));
+    }
+    /// Notes what is asked, for `received` to settle.
+    fn begin(r: *Review, action: Action) void {
+        var request: Request = .{ .action = action, .page = r.page };
         switch (action) {
-            .publish => for (r.batchNotes()) |note| r.sent.append(gpa, note.id) catch {},
+            .publish => for (r.batchNotes()) |note| request.drafts.append(gpa, note.id) catch {},
             .reply => {
-                r.sent.append(gpa, r.editing.?.note.id) catch {};
+                request.drafts.append(gpa, r.editing.?.note.id) catch {};
                 r.input.setEditable(0);
             },
             .resolve => {},
         }
-        c.call("block.method", .{ .session_id = tv.session_id, .block_id = tv.block_id, .method = @tagName(action), .args = args }, control.Callback.of(Review, r, received));
+        r.request = request;
+        // The answer to a background fetch is older than what comes of this.
+        if (r.fetch == .waiting) r.fetch = .outdated;
     }
-    fn isSent(r: *Review, id: u64) bool {
-        return std.mem.indexOfScalar(u64, r.sent.items, id) != null;
+    /// Whether the host is still to answer this, about the text that is shown.
+    fn asking(r: *Review, action: Action) bool {
+        const request = r.request orelse return false;
+        return request.action == action and !request.outdated and !r.doc.retired;
     }
     // What the host accepted is no longer a draft, even if this view has moved on or closed since.
-    fn forgetSent(r: *Review) bool {
-        const page = r.sent_from orelse return true;
+    fn forgetSent(request: Request) bool {
+        const page = request.page orelse return true;
         var i = page.notes.items.len;
         while (i > 0) {
             i -= 1;
-            if (r.isSent(page.notes.items[i].id)) page.notes.orderedRemove(i).free();
+            if (request.carries(page.notes.items[i].id)) page.notes.orderedRemove(i).free();
         }
-        if (page.editor) |e| if (r.isSent(e.note.id)) {
+        if (page.editor) |e| if (request.carries(e.note.id)) {
             e.free();
             page.editor = null;
         };
         if (page.open) |view| {
-            if (r.isSent(view.editing.?.note.id)) view.closeEditor() else view.readInput();
+            if (request.carries(view.editing.?.note.id)) view.closeEditor() else view.readInput();
         }
         return page.save();
     }
     fn received(r: *Review, result: control.Result) void {
-        const action = r.pending.?;
-        r.pending = null;
+        var request = r.request.?;
+        r.request = null;
+        defer request.drafts.deinit(gpa);
+        const action = request.action;
         const accepted = result == .ok;
-        const saved = !accepted or action == .resolve or r.forgetSent();
+        const saved = !accepted or action == .resolve or forgetSent(request);
         // A reply can arrive after the document widget has gone away.
         if (!r.dead or r.server.isLive()) {
-            if (!saved) r.server.notifyMessage(if (r.sent_from.?.state == .conflict)
+            if (!saved) r.server.notifyMessage(if (request.page.?.state == .conflict)
                 "Shared. Drafts changed in another window and were left untouched."
             else
                 "Shared, but local drafts couldn't be updated. They may reappear after restart.");
             if (!accepted) r.server.notifyMessage(result.err.message);
         }
-        if (r.dead) return if (!r.fetching) r.free();
+        if (r.dead) return if (r.fetch == .none) r.free();
         if (action == .reply) r.input.setEditable(1);
-        if (r.stale) {
-            r.stale = false;
+        if (request.outdated or r.doc.retired) {
             if (accepted and !r.doc.retired) r.refresh();
             return;
         }
@@ -781,10 +797,11 @@ pub const Review = struct {
     }
     fn compose(r: *Review, e: Editor) void {
         r.tools.setVisible(0);
-        if (r.editing != null or (r.pending == .publish and !r.stale)) {
+        if (r.editing != null or r.asking(.publish)) {
             e.free();
             return r.doc.term.server.notifyMessage("Finish the current note first");
         }
+        // Before `editing` is set: `typed` takes any change to a reply for a new one, with a new id.
         r.buffer.setText(@ptrCast(e.note.text.ptr), @intCast(e.note.text.len));
         r.editing = e;
         r.page.?.open = r;
@@ -833,7 +850,7 @@ pub const Review = struct {
         passages.restore(r.root());
     }
     fn reloadDrafts(r: *Review) void {
-        if (r.pending != null) return r.server.notifyMessage("Comments are updating. Try again.");
+        if (r.request != null) return r.server.notifyMessage("Comments are updating. Try again.");
         const page = r.page.?;
         const unreadable = page.state == .unreadable;
         if (!page.reload()) return r.server.notifyMessage("Can't reload drafts. Copy your edits and try again.");
@@ -847,7 +864,7 @@ pub const Review = struct {
         } else r.show(null);
     }
     fn cancel(r: *Review) void {
-        if (r.pending == .reply and !r.stale) return;
+        if (r.asking(.reply)) return;
         if (r.page.?.state == .conflict or r.page.?.state == .unreadable) return r.reloadDrafts();
         r.closeEditor();
         if (!r.page.?.save()) r.server.notifyMessage(if (r.page.?.state == .conflict)
@@ -1051,10 +1068,7 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     defer r.destroy();
     r.load("/a.md", "");
     r.compose(.{ .note = try Draft.init("quote", "", "sent", .{}), .reply = try gpa.dupe(u8, "thread") });
-    r.pending = .reply;
-    r.sent_from = r.page;
-    try r.sent.append(gpa, r.editing.?.note.id);
-    r.input.setEditable(0);
+    r.begin(.reply);
     r.load("/b.md", "");
     r.load("/a.md", "");
     r.buffer.setText("new text", -1);
@@ -1064,14 +1078,13 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.cancel();
 
     r.compose(.{ .note = try Draft.init("quote", "", "unchanged", .{}), .reply = try gpa.dupe(u8, "thread") });
-    r.pending = .reply;
-    r.sent.items[0] = r.editing.?.note.id;
+    r.begin(.reply);
     r.load("/b.md", "");
     r.load("/a.md", "");
     r.received(.{ .err = .{ .code = "test", .message = "Reply rejected" } });
     try std.testing.expectEqualStrings("Reply rejected", server.message.items);
     try std.testing.expectEqualStrings("unchanged", r.editing.?.note.text);
-    r.pending = .reply;
+    r.begin(.reply);
     r.load("/b.md", "");
     r.load("/a.md", "");
     r.received(.{ .ok = null });
@@ -1099,9 +1112,7 @@ test "Markdown keeps edits through late replies and failed disk updates" {
     r.cancel();
 
     // The host accepted the note. A failed cleanup must not invite another Share.
-    r.pending = .publish;
-    r.sent.clearRetainingCapacity();
-    try r.sent.append(gpa, r.local().items[0].id);
+    r.begin(.publish);
     try disk.block();
     r.received(.{ .ok = null });
     try std.testing.expect(r.local().items.len == 0 and r.page.?.state == .failed);
@@ -1144,10 +1155,7 @@ test "Markdown keeps edits through late replies and failed disk updates" {
 }
 
 fn testRetiredShare(old: *Review, box: *gtk.Box) !void {
-    old.pending = .publish;
-    old.sent_from = old.page;
-    old.sent.clearRetainingCapacity();
-    try old.sent.append(gpa, old.local().items[0].id);
+    old.begin(.publish);
     old.doc.retired = true;
     old.retire();
     var doc: Document = .{ .term = old.doc.term, .root = box.as(gtk.Widget), .path = undefined, .scroll = gtk.ScrolledWindow.new(), .clamp = @import("adw").Clamp.new() };
