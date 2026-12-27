@@ -4638,6 +4638,16 @@ pub const PaneCursor = struct {
     }
 };
 
+/// Panes without the keyboard, or every pane while the window isn't active, fade back to `bg`.
+pub fn fadeInactive(v: *TermView, sn: *gtk.Snapshot, bg: u32, w: f64, h: f64) void {
+    const prefs = &settings.current;
+    const window_active = if (v.widget().getRoot()) |r| gtk.Window.isActive(@ptrCast(@alignCast(r))) != 0 else true;
+    var fade: f64 = 0;
+    if (!v.active_pane) fade = prefs.fade_inactive;
+    if (prefs.fade_inactive_window and !window_active) fade = @max(fade, if (prefs.fade_inactive > 0) prefs.fade_inactive else 0.35);
+    if (fade > 0) fillRect(sn, bg, fade, 0, 0, w, h);
+}
+
 pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
     if (perf_log and echo_at != 0) {
         const now = glib.getMonotonicTime();
@@ -4889,15 +4899,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
         fillRect(sn, f.fg, 1, px, py + v.cell_h - 1, width, 1);
     };
 
-    // Panes without the keyboard, or every pane while the window isn't active, fade back.
-    {
-        const prefs = &settings.current;
-        const window_active = if (v.widget().getRoot()) |r| gtk.Window.isActive(@ptrCast(@alignCast(r))) != 0 else true;
-        var fade: f64 = 0;
-        if (!v.active_pane) fade = prefs.fade_inactive;
-        if (prefs.fade_inactive_window and !window_active) fade = @max(fade, if (prefs.fade_inactive > 0) prefs.fade_inactive else 0.35);
-        if (fade > 0) fillRect(sn, f.bg, fade, 0, 0, w, h);
-    }
+    fadeInactive(v, sn, f.bg, w, h);
     if (f.bg != v.last_bg) {
         v.last_bg = f.bg;
         if (v.on_bg) |cb| cb.f(cb.ctx, v.block_id, f.bg);

@@ -851,6 +851,8 @@ pub const Paint = struct {
         p.look.cursor_visible = false;
         defer if (!p.look.cursor_visible) p.stopBlink();
         defer if (termview.on_drawn) |drawn| drawn(p.term);
+        // Default cells are clear, so what shows behind the text is the pane's own background.
+        defer termview.fadeInactive(p.term, sn, termview.theme_bg, px(widget_w), px(widget_h));
         // Leave the default background clear so the Renux pane shows through.
         p.fitPadding(widget_w, widget_h);
         const width = px(widget_w) - p.pad_x - p.pad_right;
