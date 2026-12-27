@@ -71,7 +71,10 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
         const notes = gtk.Box.new(.vertical, 10);
         notes.as(gtk.Widget).addCssClass("md-footnotes");
         notes.append(gtk.Separator.new(.horizontal).as(gtk.Widget));
-        notes.append(markdown.renderWith("### Footnotes", hooks));
+        // The title and the links back are in no line of the file.
+        var added = hooks;
+        added.jump = null;
+        notes.append(markdown.renderWith("### Footnotes", added));
         for (plan.notes.items, 1..) |note, number| {
             // As with list items, measure nested tables at the body column's width.
             const row = gtk.Grid.new();
@@ -85,11 +88,13 @@ pub fn render(input: []const u8, hooks: Hooks, previous: ?*gtk.Widget) *gtk.Widg
             n.as(gtk.Widget).setValign(.start);
             n.as(gtk.Widget).setMarginTop(5);
             row.attach(n.as(gtk.Widget), 0, 0, 1, 1);
-            const body = markdown.renderPart(note.body, hooks, compact, plan.linksFor(note.body));
+            var note_hooks = hooks;
+            note_hooks.first_line += note.line;
+            const body = markdown.renderPart(note.body, note_hooks, compact, plan.linksFor(note.body));
             body.setHexpand(1);
             row.attach(body, 1, 0, 1, 1);
             if (note.backlink) |link| {
-                const back = markdown.renderWith(link, hooks);
+                const back = markdown.renderWith(link, added);
                 back.setValign(.start);
                 row.attach(back, 2, 0, 1, 1);
             }
@@ -230,7 +235,8 @@ const Frame = struct {
 };
 
 const Part = struct { start: usize, text: []const u8, after: union(enum) { open: Summary, close, done } };
-const Note = struct { anchor: [:0]const u8, body: []const u8, backlink: ?[]const u8 = null, number: usize = 0 };
+/// `line`: how many lines of the document are before its definition.
+const Note = struct { anchor: [:0]const u8, body: []const u8, line: usize, backlink: ?[]const u8 = null, number: usize = 0 };
 const Plan = struct {
     metadata: ?[:0]const u8 = null,
     parts: std.ArrayList(Part) = .empty,
@@ -253,6 +259,8 @@ fn prepare(a: Allocator, text: []const u8) !Plan {
     const body = try a.dupe(u8, raw);
     const source = try Prose.scan(a, body, .sections);
     var notes = try definitions(a, body, source);
+    const skipped = std.mem.countScalar(u8, text[0..start], '\n');
+    for (notes.values()) |*note| note.line += skipped;
     plan.links = try linkDefinitions(a, body, source);
     var chunk: std.ArrayList(u8) = .empty;
     var depth: usize = 0;
@@ -407,7 +415,7 @@ fn definitions(a: Allocator, body: []u8, source: []const Source) !std.StringArra
             lines = look;
         }
         const anchor = try std.fmt.allocPrintSentinel(a, "fn-{s}", .{id}, 0);
-        try notes.put(a, anchor[3..], .{ .anchor = anchor, .body = note.items });
+        try notes.put(a, anchor[3..], .{ .anchor = anchor, .body = note.items, .line = std.mem.countScalar(u8, body[0..pos], '\n') });
         for (body[pos .. lines.index orelse body.len]) |*c| if (c.* != '\n') {
             c.* = ' ';
         };
@@ -780,6 +788,27 @@ test "Markdown source links map through markup, repeated lines, sections and cod
         try std.testing.expectEqualStrings(case.prefix, value[0..jump.byte]);
         try std.testing.expect(std.mem.startsWith(u8, value[jump.byte..], case.at));
     }
+}
+
+test "Markdown source links reach the line of a footnote that was asked for" {
+    if (std.c.getenv("RENUX_MARKDOWN_TEST") == null) return error.SkipZigTest;
+    @import("adw").init();
+    const window = gtk.Window.new();
+    defer window.destroy();
+    var jump: @import("hooks.zig").SourceJump = .{ .line = 7 };
+    window.setChild(render(
+        \\---
+        \\title: Test
+        \\---
+        \\Text[^a].
+        \\
+        \\[^a]: one
+        \\    two
+        \\    three
+        \\    four
+    , .{ .jump = &jump }, null));
+    const value = std.mem.span((jump.label orelse return error.NoLabel).getText());
+    try std.testing.expect(std.mem.startsWith(u8, value[jump.byte..], "two"));
 }
 
 test "Markdown GTK sections: reload, nested navigation, note previews and backlinks" {
