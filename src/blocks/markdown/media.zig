@@ -437,14 +437,43 @@ pub fn webpSize(data: []const u8) ?[2]u32 {
     return null;
 }
 
+/// Whether an address in this SVG may be a `data:` one, or hide that in a CSS escape. Words
+/// between tags are only shown, unless a style sheet can be among them.
+fn embedsData(text: []const u8) bool {
+    const sheet = std.ascii.findIgnoreCase(text, "<style") != null or std.ascii.findIgnoreCase(text, ":style") != null;
+    const scheme = "data:";
+    var matched: usize = 0;
+    var tag = false;
+    var quote: u8 = 0;
+    for (text) |c| {
+        if (!tag) {
+            tag = c == '<';
+            if (!tag and !sheet) continue;
+        } else if (quote != 0) {
+            if (c == quote) quote = 0;
+        } else if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '>') tag = false;
+        if (c == '\\') return true;
+        // As librsvg reads an address: in any case, without its tabs and line ends.
+        if (c == '\t' or c == '\n' or c == '\r') continue;
+        const lower = std.ascii.toLower(c);
+        matched = if (lower == scheme[matched]) matched + 1 else @intFromBool(lower == scheme[0]);
+        if (matched == scheme.len) return true;
+    }
+    return false;
+}
+
 fn svg(data: []const u8, cancel: *gio.Cancellable) ?*gdk.Texture {
-    // No base URI: librsvg cannot resolve files or network references. Allow
-    // local fragments (MathJax glyphs) but not embedded raster images or SVGZ.
+    // No base URI: librsvg resolves nothing but data: addresses, which can hold another picture.
+    // Allow local fragments (MathJax glyphs) but not embedded raster images or SVGZ.
     if (std.mem.startsWith(u8, data, "\x1f\x8b") or std.mem.findScalar(u8, data, 0) != null or !std.unicode.utf8ValidateSlice(data)) return null;
-    // The host drops harmless extras first; see the SVG policy in markdown/assets.py.
-    for ([_][]const u8{ "<!doctype", "<!entity", "<image", ":image", "feimage", "\"data:", "'data:", "(data:", "@import", "<script", "foreignobject" }) |tag| {
+    // The host drops harmless extras first; see the SVG policy in markdown/assets.py. It sends no
+    // declaration, comment or character reference, which could spell what is looked for here.
+    for ([_][]const u8{ "<?", "<!", "&#", "<image", ":image", "feimage", "@import", "<script", "foreignobject" }) |tag| {
         if (std.ascii.findIgnoreCase(data, tag) != null) return null;
     }
+    if (embedsData(data)) return null;
     const handle = rsvg.Handle.newFromData(data.ptr, data.len, null) orelse return null;
     defer handle.as(gobject.Object).unref();
     handle.setCancellableForRendering(cancel);
@@ -678,4 +707,26 @@ test "Markdown rejects huge images before allocation, including WebP and SVG" {
     defer texture.as(gobject.Object).unref();
     try std.testing.expectEqual(@as(c_int, 100), texture.getWidth());
     try std.testing.expectEqual(@as(c_int, 40), texture.getHeight());
+}
+
+test "Markdown SVG pictures cannot bring another picture in a data: address" {
+    const cancel = gio.Cancellable.new();
+    defer cancel.unref();
+    const open = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'>";
+    const nested = "image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnLz4=#x";
+    inline for (.{
+        "<use href=\" data:" ++ nested ++ "\"/>",
+        "<use href=\" data:;base64,PHN2Zy8+\"/>",
+        "<use href=\"&#100;ata:" ++ nested ++ "\"/>",
+        "<rect width='4' height='4' fill=\"url( DATA:" ++ nested ++ ")\"/>",
+        "<rect width='4' height='4' fill=\"url(\\64 ata:" ++ nested ++ ")\"/>",
+        "<style>rect{fill:url(\"da\tta:" ++ nested ++ "\")}</style>",
+        "<style>rect{fill:url(da<![CDATA[ta:" ++ nested ++ ")]]>}</style>",
+        "<s:style xmlns:s='http://www.w3.org/2000/svg'>rect{fill:url(\\64 ata:" ++ nested ++ ")}</s:style>",
+    }) |body| try std.testing.expect(svg(open ++ body ++ "</svg>", cancel) == null);
+    // Another encoding could spell any of it in bytes that say nothing here.
+    try std.testing.expect(svg("<?xml version='1.0' encoding='ISO-2022-JP'?>" ++ open ++ "</svg>", cancel) == null);
+    // The words of a label are only shown.
+    const plain = svg(open ++ "<rect id='a' width='4' height='4'/><use href='#a'/><text>data: C:\\tmp</text></svg>", cancel) orelse return error.MissingImage;
+    plain.as(gobject.Object).unref();
 }
