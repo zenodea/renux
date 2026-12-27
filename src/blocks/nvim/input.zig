@@ -80,6 +80,11 @@ pub fn copyLocal(e: *Editor, primary: bool) bool {
     return true;
 }
 
+// The host rejects a whole poll beyond these. scripts/rex_blocks/nvim/ui.py has the same numbers.
+pub const max_cols = 1000;
+pub const max_rows = 500;
+pub const max_cells = 200_000;
+
 pub const Event = struct {
     button: []const u8 = "",
     action: []const u8 = "",
@@ -96,7 +101,8 @@ pub const Event = struct {
         if (ev.tab) |id| return jw.write(.{ "tab", id });
         if (ev.popup) |i| return jw.write(.{ "popup", i });
         const names = [_][]const u8{ "", "S", "C", "SC", "A", "SA", "CA", "SCA", "D", "SD", "CD", "SCD", "AD", "SAD", "CAD", "SCAD" };
-        return jw.write(.{ "mouse", ev.button, ev.action, names[ev.mods], ev.grid, ev.row, ev.col });
+        // A grid can be larger than any view, such as ui2's 10,000-column scratch floats.
+        return jw.write(.{ "mouse", ev.button, ev.action, names[ev.mods], ev.grid, @min(ev.row, max_rows - 1), @min(ev.col, max_cols - 1) });
     }
 };
 
@@ -211,6 +217,12 @@ pub const Queue = struct {
         q.sent = 0;
     }
 };
+
+test "a click far into an oversized grid stays within what the host accepts" {
+    const text = try std.json.Stringify.valueAlloc(std.testing.allocator, Event{ .button = "left", .action = "press", .grid = 7, .row = 4000, .col = 9999 }, .{});
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("[\"mouse\",\"left\",\"press\",\"\",7,499,999]", text);
+}
 
 test "hover never delays typing, even when it follows a click" {
     var q: Queue = .{};

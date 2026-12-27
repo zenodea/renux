@@ -118,8 +118,8 @@ pub const Editor = struct {
 
     pub fn size(e: *Editor, width: c_int, height: c_int) Size {
         const fit = e.paint.size(@max(width, 0), @max(height, 0));
-        const cols: usize = @min(fit.cols, 1000);
-        const limit = @min(500, 200000 / @max(cols, 1));
+        const cols: usize = @min(fit.cols, input.max_cols);
+        const limit = @min(input.max_rows, input.max_cells / @max(cols, 1));
         return .{
             .cols = cols,
             .rows = @min(fit.rows -| (e.chrome.top_rows + e.chrome.bottom_rows), limit),

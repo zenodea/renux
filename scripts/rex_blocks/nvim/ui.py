@@ -9,6 +9,7 @@ except ImportError:
     msgpack = None
 
 
+# src/blocks/nvim/input.zig has the same limits on a view's size and on a mouse position.
 PROPERTIES = {
     'client': {'type': 'string', 'minLength': 1, 'maxLength': 96},
     'seq': {'type': 'integer', 'minimum': 0, 'maximum': 2147483647},
