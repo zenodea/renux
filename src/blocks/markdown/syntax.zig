@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
 const glib = @import("glib");
+const gobject = @import("gobject");
 const pango = @import("pango");
 const ts = @import("tree_sitter");
 const Rgb = @import("../../theme/theme.zig").Rgb;
@@ -20,10 +21,17 @@ var next_recent: usize = 0;
 
 /// `own`: colors that go before the app's.
 pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8, own: ?*const Colors) void {
+    highlightPart(label, source, 0, lang, own);
+}
+
+/// The same for a label that shows `source` from byte `start` on. A long fence is in several
+/// labels, and is read as one file so that each knows what it begins in the middle of.
+pub fn highlightPart(label: *gtk.Label, source: []const u8, start: usize, lang: []const u8, own: ?*const Colors) void {
     if (source.len == 0 or source.len > 16 * 1024) return;
     const index = language(lang) orelse return;
     const ranges = colored(index, source) orelse return;
     if (ranges.len == 0) return;
+    const end = start + std.mem.len(label.getText());
     var colors = palette(label.as(gtk.Widget).getStyleContext());
     if (own) |o| for (o.values, &colors.values) |chosen, *c| {
         if (chosen) |rgb| c.* = rgb;
@@ -31,14 +39,17 @@ pub fn highlight(label: *gtk.Label, source: []const u8, lang: []const u8, own: ?
     const attrs = pango.AttrList.copy(label.getAttributes()) orelse pango.AttrList.new();
     defer attrs.unref();
     for (ranges) |range| {
+        const from = @max(range.start, start);
+        const to = @min(range.end, end);
+        if (from >= to) continue;
         const rgb = colors.get(range.kind).pack();
         const attr = pango.attrForegroundNew(
             @intCast((rgb >> 16) * 257),
             @intCast(((rgb >> 8) & 255) * 257),
             @intCast((rgb & 255) * 257),
         );
-        attr.f_start_index = range.start;
-        attr.f_end_index = range.end;
+        attr.f_start_index = @intCast(from - start);
+        attr.f_end_index = @intCast(to - start);
         attrs.insert(attr);
     }
     label.setAttributes(attrs);
@@ -454,4 +465,20 @@ test "Markdown GTK integration: Tree-sitter colors byte ranges without replacing
     var buf: [48]u8 = undefined;
     try std.testing.expect(std.mem.find(u8, std.mem.span(all), "0 3 foreground") != null);
     try std.testing.expect(std.mem.find(u8, std.mem.span(all), try std.fmt.bufPrint(&buf, "{d} {d} foreground", .{ last, last + 6 })) != null);
+
+    // A fence too long for one label is still read as one file: a comment goes on in the next label.
+    var fence: std.ArrayList(u8) = .empty;
+    defer fence.deinit(a);
+    try fence.appendSlice(a, "```c\n");
+    for (0..510) |i| try fence.print(a, "int f{d};\n", .{i});
+    try fence.appendSlice(a, "/* one\ntwo\nthree\nfour */\nint n = 42;\n```");
+    const page = @import("renderer.zig").render(fence.items);
+    window.setChild(page);
+    const second = gobject.ext.cast(gtk.Label, page.getFirstChild().?.getLastChild().?.getLastChild().?).?;
+    try std.testing.expectEqualStrings("three\nfour */\nint n = 42;", std.mem.span(second.getText()));
+    const rest = second.getAttributes().?.toString();
+    defer glib.free(rest);
+    try std.testing.expect(std.mem.find(u8, std.mem.span(rest), "14 17 foreground") != null);
+    // The basic colors know no comment of several lines.
+    if (load(language("c").?) != null) try std.testing.expect(std.mem.find(u8, std.mem.span(rest), "0 13 foreground") != null);
 }

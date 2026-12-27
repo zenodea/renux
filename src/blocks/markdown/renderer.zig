@@ -1292,9 +1292,11 @@ fn codePanel(r: *Renderer, text: [*:0]const u8, lang: []const u8) *gtk.Widget {
     // Only a fence that can have colors counts, and only once.
     if (syntax.available(lang) and take(&r.syntax_left, r.hooks.syntax_left)) {
         var next = code.getFirstChild();
+        var start: usize = 0;
         while (next) |child| : (next = child.getNextSibling()) {
             const l = gobject.ext.cast(gtk.Label, child).?;
-            syntax.highlight(l, std.mem.span(l.getText()), lang, r.hooks.syntax);
+            syntax.highlightPart(l, std.mem.span(text), start, lang, r.hooks.syntax);
+            start += std.mem.len(l.getText()) + 1;
         }
     }
     code.addCssClass("md-source");
