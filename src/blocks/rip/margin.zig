@@ -248,7 +248,7 @@ pub const Margin = struct {
         _ = gtk.EventControllerMotion.signals.leave.connect(motion, *Margin, &left, self, .{});
         self.gutter.as(Widget).addController(motion.as(gtk.EventController));
         // The cards stand over the empty side of the messages, which would scroll them there.
-        for ([_]*Widget{ self.cards, self.pins }) |w| scrolling.attachAround(&self.tv.rip.?.team, w);
+        for ([_]*Widget{ self.cards, self.pins }) |w| scrolling.attachAround(&Agent.of(self.tv).?.team, w);
     }
 
     pub fn deinit(self: *Margin) void {
@@ -343,7 +343,7 @@ pub const Margin = struct {
             const e = self.entries.orderedRemove(i);
             self.fade(e);
             // Take the prompt's text field back before its card goes.
-            if (e.card.field.as(Widget).getFirstChild() != null) if (self.tv.rip) |r| r.composer.lend(null);
+            if (e.card.field.as(Widget).getFirstChild() != null) if (Agent.of(self.tv)) |r| r.composer.lend(null);
             free(e);
         }
         self.ease = true;
@@ -353,7 +353,7 @@ pub const Margin = struct {
     /// Another text is open. Its cards are there with it, and those of the last one are gone.
     fn leaveSource(self: *Margin, source: u64) void {
         self.source = source;
-        if (self.tv.rip) |r| r.composer.lend(null);
+        if (Agent.of(self.tv)) |r| r.composer.lend(null);
         fold.set(self.below, false, false);
         for (self.entries.items) |e| free(e);
         self.entries.clearRetainingCapacity();
@@ -365,7 +365,7 @@ pub const Margin = struct {
 
     fn opened(_: *gdk.FrameClock, self: *Margin) callconv(.c) void {
         self.laid_out.stop();
-        if (self.tv.rip) |r| r.reading.arrange(false);
+        if (Agent.of(self.tv)) |r| r.reading.arrange(false);
     }
 
     /// Whether it is decided where the comments go.
@@ -392,7 +392,7 @@ pub const Margin = struct {
 
     /// Put the text field where the comment is, and the cards where they fit.
     pub fn arrange(self: *Margin) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         self.cards.setVisible(@intFromBool(self.wide and (self.entries.items.len != 0 or self.leaving.items.len != 0)));
         const open = self.current();
         const closes = self.below.getRevealChild() != 0 and (open == null or self.wide);
@@ -419,7 +419,7 @@ pub const Margin = struct {
     }
 
     fn openBelow(self: *Margin, e: *Entry) void {
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         const obj = e.at.get() orelse return r.composer.lend(null);
         defer obj.unref();
         var after = gobject.ext.cast(Widget, obj) orelse return;
@@ -470,7 +470,7 @@ pub const Margin = struct {
     }
 
     fn place(overlay: *gtk.Overlay, child: *Widget, rect: *gdk.Rectangle, self: *Margin) callconv(.c) c_int {
-        const r = self.tv.rip orelse return 0;
+        const r = Agent.of(self.tv) orelse return 0;
         const page = Page.of(r);
         const all = overlay.as(Widget).getWidth();
         var x: f64 = 0;
@@ -500,7 +500,7 @@ pub const Margin = struct {
     fn resized(data: ?*anyopaque) callconv(.c) c_int {
         const self: *Margin = @ptrCast(@alignCast(data.?));
         self.changed = 0;
-        if (self.tv.rip) |r| r.reading.arrange(true);
+        if (Agent.of(self.tv)) |r| r.reading.arrange(true);
         return 0;
     }
 
@@ -540,7 +540,7 @@ pub const Margin = struct {
         }
         // A card that would run off the end of the text stands a little higher, wherever
         // the page is scrolled to. So it never moves against its passage.
-        const page = Page.of(self.tv.rip.?);
+        const page = Page.of(Agent.of(self.tv).?);
         const adj = page.scroll.getVadjustment();
         var limit = @as(f64, @floatFromInt(height)) - 8 + adj.getUpper() - adj.getPageSize() - adj.getValue();
         i = if (self.current() != null) @min(fixed + 1, items.len) else items.len;
@@ -627,13 +627,13 @@ pub const Margin = struct {
     }
 
     fn pageY(self: *Margin, w: *Widget, y: f64) ?f64 {
-        const r = self.tv.rip orelse return null;
+        const r = Agent.of(self.tv) orelse return null;
         var out: f64 = 0;
         return if (r.document().translateCoordinates(w, 0, y, null, &out) != 0) out else null;
     }
 
     fn moved(_: *gtk.EventControllerMotion, x: f64, y: f64, self: *Margin) callconv(.c) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         const page = Page.of(r);
         const list = page.text;
         var lx: f64 = 0;
@@ -670,7 +670,7 @@ pub const Margin = struct {
     }
 
     fn comment(_: *gtk.Button, self: *Margin) callconv(.c) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         const h = self.hover orelse return;
         _ = self.tv.widget().grabFocus();
         const label = passages.pickedPassage(r.document(), h.x, h.y) orelse return;

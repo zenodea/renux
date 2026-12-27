@@ -11,6 +11,7 @@ const json = @import("../../util/json.zig");
 const passages = @import("../markdown/passages.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const Rgb = @import("../../theme/theme.zig").Rgb;
+const Agent = @import("block.zig").Agent;
 const gpa = std.heap.c_allocator;
 const Widget = gtk.Widget;
 
@@ -219,7 +220,7 @@ fn clicked(controller: *gtk.EventControllerLegacy, event: *gdk.Event, tv: *TermV
     }
     const content = controller.as(gtk.EventController).getWidget() orelse return 0;
     const start = from orelse return 0;
-    const r = tv.rip orelse return 0;
+    const r = Agent.of(tv) orelse return 0;
     // A drag selects.
     if (r.retired or @max(@abs(to.x - start.x), @abs(to.y - start.y)) >= 4) return 0;
     const p = to.relative(content) orelse return 0;

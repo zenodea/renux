@@ -9,6 +9,7 @@ const terms = @import("terms.zig");
 const links = @import("links.zig");
 const cards = @import("cards.zig");
 const parts = @import("parts.zig");
+const Agent = @import("block.zig").Agent;
 const Value = json.Value;
 const Widget = gtk.Widget;
 const label = parts.label;
@@ -51,7 +52,7 @@ pub fn render(tv: *TermView, row: Value, syntax: *usize, media: *usize) *Widget 
     // Rows of a channel have the number of replies. The others are the thread itself.
     const replies = json.int(row, "replies");
     const text = string(row, "text");
-    const theme = &tv.rip.?.theme;
+    const theme = &Agent.of(tv).?.theme;
     var inside = body;
     const task = json.str(row, "task");
     const state = string(row, "state");

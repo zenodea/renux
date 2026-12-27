@@ -310,6 +310,14 @@ pub const Agent = struct {
     heard: bool = false,
     asked_at: i64 = 0,
 
+    /// The rip view of a pane, when that is the view it has.
+    pub fn of(tv: *const TermView) ?*Agent {
+        return switch (tv.view orelse return null) {
+            .rip => |r| r,
+            else => null,
+        };
+    }
+
     pub fn visible(r: *const Agent) bool {
         return !r.dead and r.root.getVisible() != 0 and !r.parting;
     }
@@ -790,7 +798,7 @@ pub const Agent = struct {
 
     pub fn media(ctx: ?*anyopaque, kind: []const u8, source: []const u8, alt: []const u8) *gtk.Widget {
         const tv: *TermView = @ptrCast(@alignCast(ctx.?));
-        return assets.widget(tv, &tv.rip.?.cache, kind, source, alt);
+        return assets.widget(tv, &Agent.of(tv).?.cache, kind, source, alt);
     }
 
     fn render(r: *Agent, i: usize, item: json.Value, animate: bool) void {

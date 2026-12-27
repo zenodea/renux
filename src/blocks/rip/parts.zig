@@ -8,6 +8,7 @@ const TermView = @import("../../terminal/termview.zig").TermView;
 const json = @import("../../util/json.zig");
 const icons = @import("../../icons/icons.zig");
 const theme = @import("theme.zig");
+const Agent = @import("block.zig").Agent;
 const gpa = std.heap.c_allocator;
 const Value = json.Value;
 const Widget = gtk.Widget;
@@ -23,7 +24,7 @@ pub fn sync(box: *gtk.Box, rows: *std.ArrayList(Row), items: []const Value, make
     next.ensureTotalCapacity(gpa, items.len) catch return 0;
     var made: usize = 0;
     for (items) |item| {
-        const row = Row{ .key = maker.key(item), .hash = fingerprint(item, maker.tv.rip.?.theme.revision), .at = number(item, "at"), .widget = undefined };
+        const row = Row{ .key = maker.key(item), .hash = fingerprint(item, Agent.of(maker.tv).?.theme.revision), .at = number(item, "at"), .widget = undefined };
         next.appendAssumeCapacity(row);
     }
     for (rows.items) |old| {
@@ -146,7 +147,7 @@ pub const Click = struct {
         if (w.getMapped() == 0 or w.isSensitive() == 0 or data.len == 0) return;
         const call = data.*;
         _ = call.tv.widget().grabFocus();
-        const rip = call.tv.rip orelse return;
+        const rip = Agent.of(call.tv) orelse return;
         const arg = call.arg orelse rip.team.place(w) orelse return;
         rip.team.pressed(call.name[0..call.len]);
         rip.composer.dispatch(call.name[0..call.len], arg);

@@ -25,6 +25,7 @@ const Value = json.Value;
 const Widget = gtk.Widget;
 const label = parts.label;
 const Columns = @import("columns.zig").Columns;
+const Agent = @import("block.zig").Agent;
 const line = parts.line;
 const append = parts.append;
 const number = parts.number;
@@ -308,7 +309,7 @@ pub const Team = struct {
         box.insertChildAfter(self.idle.root, prompt);
         // As low as the prompt is in a low or narrow pane.
         for ([_]Idle{ self.idle, self.left_idle }) |idle| compact.addSetters(idle.tools.line.as(gobject.Object), "height-request", @as(c_int, 24), @as(?*anyopaque, null));
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         self.motion = &self.motions[0];
         self.beside.motion = &self.motions[1];
         for ([_]*gtk.ScrolledWindow{ gobject.ext.cast(gtk.ScrolledWindow, self.sidebar.root).?, self.choices }) |scroll| scrolling.attachPart(r, scroll, null);
@@ -323,7 +324,7 @@ pub const Team = struct {
     fn selectionChanged(data: ?*anyopaque) void {
         const content: *gtk.Box = @ptrCast(@alignCast(data.?));
         const tv: *TermView = @ptrCast(@alignCast(content.as(gobject.Object).getData("rip-column").?));
-        const r = tv.rip orelse return;
+        const r = Agent.of(tv) orelse return;
         if (!r.retired and r.document() != r.list.as(Widget)) r.reading.selectionChanged(content.as(Widget));
     }
 
@@ -363,7 +364,7 @@ pub const Team = struct {
 
     /// With `scroll` and `motion`, what a scroll beside the messages needs to move them.
     pub fn zoom(self: *Team, steps: f64) void {
-        self.tv.rip.?.zoom(steps);
+        Agent.of(self.tv).?.zoom(steps);
     }
 
     /// Where the row of this button is in rip's list now.
@@ -411,7 +412,7 @@ pub const Team = struct {
             if (self.is_open) self.close();
             return;
         };
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         const team = data.?;
         const side = json.get(frame, "sidebar");
         const modern = json.isObject(side);
@@ -487,7 +488,7 @@ pub const Team = struct {
         self.is_open = false;
         self.has_beside = false;
         self.idle.show(false);
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         const header = r.composer.header;
         if (header.getParent() == self.slot.as(Widget)) {
             _ = header.as(gobject.Object).ref();
@@ -528,7 +529,7 @@ pub const Team = struct {
         const clamp = self.clamp.?;
         const around = self.around.?;
         around.setVisible(@intFromBool(!only_places));
-        if (self.tv.rip) |r| r.reading.words.setVisible(@intFromBool(!beside));
+        if (Agent.of(self.tv)) |r| r.reading.words.setVisible(@intFromBool(!beside));
         // It comes and goes a frame late. The thread's column does without it,
         // so that nothing shifts when a thread opens or closes.
         const roomy = team and self.split;
@@ -598,13 +599,13 @@ pub const Team = struct {
         else if (agent != null) string(agent, "about")
         else if (preview) string(beside, "about") else if (p == .watch) string(team, "detail") else string(team, "about");
         parts.setLabel(self.about, about);
-        self.tv.rip.?.theme.members(self.about);
+        Agent.of(self.tv).?.theme.members(self.about);
         @memset(&self.prompt, 0);
         _ = std.fmt.bufPrint(&self.prompt, "{s}{s}", if (thread) .{ "Reply…", "" } else .{ "Message ", title[0..@min(title.len, 256)] }) catch {};
         if (thread) {
             parts.setLabel(self.left_title, string(beside, "title"));
             parts.setLabel(self.left_about, string(beside, "about"));
-            self.tv.rip.?.theme.members(self.left_about);
+            Agent.of(self.tv).?.theme.members(self.left_about);
             self.left_idle.set("close-thread", 0, string(beside, "title"), flag(beside, "draft"));
         }
         const worker = agent != null and !flag(agent, "lead") and (p == .watch or (p == .thread and !thread));
@@ -921,7 +922,7 @@ pub const Team = struct {
         const glide = self.glide or motion.tick != 0;
         self.glide = false;
         self.settling = false;
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         const writing = if (r.margin.growing()) |w| (if (w.isAncestor(self.content.as(Widget)) != 0) w else null) else null;
         if (writing) |w| {
             // As in rip's own conversation: the page only moves once the comment reaches the end of it.
@@ -963,7 +964,7 @@ pub const Team = struct {
         const motion = self.motion;
         const adj = self.scroll.getVadjustment();
         const value = adj.getValue();
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         const end = if (composing) @min(r.pageEnd(adj), r.finalEnd(adj)) else r.pageEnd(adj);
         defer if (composing) r.moved() else r.reading.moved();
         self.returning = false;

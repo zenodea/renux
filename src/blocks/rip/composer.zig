@@ -28,6 +28,7 @@ const scrolling = @import("../shared/scroll.zig");
 const Meter = @import("meter.zig").Meter;
 const Pages = @import("pages.zig").Chip;
 const Vocabulary = @import("vocabulary.zig").Vocabulary;
+const Agent = @import("block.zig").Agent;
 const gpa = std.heap.c_allocator;
 
 pub const css = @embedFile("composer.css");
@@ -397,7 +398,7 @@ pub const Composer = struct {
         self.preparing = glib.timeoutAdd(20, &prepare, self);
         // What lies behind an open card stays where it is, also when the list is at its end.
         for ([_]*gtk.Widget{ self.reveal.as(gtk.Widget), self.pages.reveal.as(gtk.Widget), self.frame.as(gtk.Widget) }) |w| scrolling.contain(w);
-        const rip = self.tv.rip.?;
+        const rip = Agent.of(self.tv).?;
         for ([_]*gtk.ScrolledWindow{ self.list, self.pages.list.scroll, self.field }) |area| scrolling.attachPart(rip, area, null);
         scrolling.attachPart(rip, self.ask.scroll, &self.ask.motion);
         _ = gtk.Adjustment.signals.changed.connect(self.ask.scroll.getVadjustment(), *Composer, &reflow, self, .{});
@@ -466,7 +467,7 @@ pub const Composer = struct {
         self.commenting = comment;
         self.foot.as(gtk.Widget).setCanTarget(@intFromBool(!comment));
         // A comment changes nothing down here.
-        if (!comment) self.foot.setVisibleChild(if (reading) self.tv.rip.?.reading.bar else self.tools);
+        if (!comment) self.foot.setVisibleChild(if (reading) Agent.of(self.tv).?.reading.bar else self.tools);
         const free = kind == .none and !reading;
         const conversation = team.len == 0 and !reading;
         const own = team.len == 0;
@@ -476,9 +477,9 @@ pub const Composer = struct {
         // The words go into the box that dictation began in.
         const here = listening and (conversation or json.boolean(panel, "listening") == true);
         const notes = json.boolean(frame, "hasNotes") == true;
-        fold.set(self.frame, team.len == 0 or words != null or json.boolean(panel, "editable") == true, self.tv.rip.?.team.steady);
+        fold.set(self.frame, team.len == 0 or words != null or json.boolean(panel, "editable") == true, Agent.of(self.tv).?.team.steady);
         const page = json.str(panel, "page") orelse "";
-        visible(self.back, team.len != 0 and !self.tv.rip.?.team.modern);
+        visible(self.back, team.len != 0 and !Agent.of(self.tv).?.team.modern);
         self.back.as(gtk.Widget).setSensitive(@intFromBool(!comment));
         // Dictation still targets the main prompt when a panel or a note is
         // open. Keep it visible and stoppable without implying a new target.
@@ -508,7 +509,7 @@ pub const Composer = struct {
         visible(self.mention, offered(tools, "mention"));
         self.mention.as(gtk.Widget).setSensitive(@intFromBool(free));
         // They keep their place under an open menu, so the prompt keeps its own.
-        visible(self.shortcuts, conversation and !busy and !notes and self.tv.rip.?.rows.items.len == 0);
+        visible(self.shortcuts, conversation and !busy and !notes and Agent.of(self.tv).?.rows.items.len == 0);
         self.shortcuts.setSensitive(@intFromBool(free));
         self.commands.as(gtk.Widget).setSensitive(@intFromBool(prompt.len == 0));
         self.shell.as(gtk.Widget).setSensitive(@intFromBool(prompt.len == 0));
@@ -529,8 +530,8 @@ pub const Composer = struct {
             const placeholder = json.str(panel, "placeholder") orelse "";
             if (eql(page, "direct")) break :blk "Agent name";
             if (eql(page, "channel")) break :blk "Channel name, then @members";
-            if (eql(placeholder, "Send a direct message") and !self.tv.rip.?.team.modern) break :blk "Send a direct message";
-            if (self.tv.rip.?.team.modern) break :blk self.tv.rip.?.team.placeholder();
+            if (eql(placeholder, "Send a direct message") and !Agent.of(self.tv).?.team.modern) break :blk "Send a direct message";
+            if (Agent.of(self.tv).?.team.modern) break :blk Agent.of(self.tv).?.team.placeholder();
             break :blk if (eql(page, "thread")) "Reply to thread" else "Send a message";
         } else if (busy) "Steer rip (Enter) or queue a follow-up (Alt+Enter)" else "Ask rip anything";
         self.showText(draft, index(source, "cursor") orelse draft.len);
@@ -607,7 +608,7 @@ pub const Composer = struct {
         }
         // The line keeps its place, so that "typing…" and "Working…" never move the messages.
         // A low pane has no room to spare for that.
-        const rip = self.tv.rip.?;
+        const rip = Agent.of(self.tv).?;
         const team = &rip.team;
         const talking = !team.is_open and rip.rows.items.len > 0 and (rip.root.getHeight() == 0 or rip.root.getHeight() > 420);
         if (all.items.len == 0 and (team.keepsLine() or talking)) all.append(gpa, ' ') catch return;
@@ -650,7 +651,7 @@ pub const Composer = struct {
         self.count.as(gtk.Widget).setMarginEnd(if (asks) 10 else 0);
         if (asks) self.countRest() else _ = set(self.count, if (rows.len != 0) count else if (kind.filter() or kind == .completion) "No matches" else "", "");
         // In the chat Escape closes the names, and the button would leave the page.
-        visible(self.close, !self.tv.rip.?.team.is_open and kind != .permission and kind != .setup);
+        visible(self.close, !Agent.of(self.tv).?.team.is_open and kind != .permission and kind != .setup);
         const help = json.str(menu, "hint") orelse "";
         visible(self.help, help.len != 0);
         if (help.len != 0) _ = set(self.help, help, "");
@@ -706,7 +707,7 @@ pub const Composer = struct {
             height = @min(height - self.promptTop(), @divTrunc(page.getHeight(), 2));
             self.room.getChild().?.getFirstChild().?.setSizeRequest(-1, @max(0, height));
         }
-        fold.set(self.room, open, self.tv.rip.?.team.steady);
+        fold.set(self.room, open, Agent.of(self.tv).?.team.steady);
     }
 
     fn addRow(self: *Composer) bool {
@@ -752,7 +753,7 @@ pub const Composer = struct {
         // draft or on a different row that appeared underneath the pointer.
         const pressed = self.pressed orelse self.control;
         self.pressed = null;
-        const rip = tv.rip orelse return;
+        const rip = Agent.of(tv) orelse return;
         if (pressed != self.control or !self.fresh or tv.preedit != null or rip.root.getMapped() == 0 or rip.retired) return;
         if (name.len == 0 or name.len > 120) return;
         for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return;
@@ -765,7 +766,7 @@ pub const Composer = struct {
         var buf: [192]u8 = undefined;
         const event = std.fmt.bufPrint(&buf, "\x1b]777;rip;{d};{s};{d}\x07", .{ self.control, name, arg }) catch return;
         self.tv.server.writeText(self.tv.session_id, self.tv.block_id, event);
-        self.tv.rip.?.hurry();
+        Agent.of(self.tv).?.hurry();
     }
 
     fn focus(_: *gtk.GestureClick, n: c_int, x: f64, y: f64, self: *Composer) callconv(.c) void {

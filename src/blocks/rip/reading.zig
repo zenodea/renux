@@ -147,10 +147,10 @@ pub const Reading = struct {
             if (writing) passages.clear(holder_);
             self.selectionChanged(holder_);
         }
-        caret.select(self.tv.rip.?.document(), selecting);
+        caret.select(Agent.of(self.tv).?.document(), selecting);
         self.paint(marks, active, reading);
         self.updateMargin(notes, marks, if (writing) index(data, "number") else null);
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         if (!reading) r.margin.leave();
         if (self.later) |*later| {
             const there = chat and r.team.destination == later.destination;
@@ -164,7 +164,7 @@ pub const Reading = struct {
     /// A key that does so goes there with what is in the middle of this one. False
     /// for any other key.
     pub fn begin(self: *Reading, key: u32) bool {
-        const r = self.tv.rip.?;
+        const r = Agent.of(self.tv).?;
         if (!self.normal or key > 127) return false;
         const char: u8 = @intCast(key);
         if (std.mem.findScalar(u8, if (r.composer.placeholder) "[]{}()hjkl" else "[]{}", char) == null) return false;
@@ -189,11 +189,11 @@ pub const Reading = struct {
     }
 
     pub fn holder(self: *Reading) *gtk.Widget {
-        return self.selected_in orelse self.tv.rip.?.document();
+        return self.selected_in orelse Agent.of(self.tv).?.document();
     }
 
     fn updateMargin(self: *Reading, notes: []const json.Value, marks: []const json.Value, writing: ?usize) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         var wanted: std.ArrayList(beside.Wanted) = .empty;
         defer wanted.deinit(gpa);
         var rows = Rows.init(r);
@@ -225,7 +225,7 @@ pub const Reading = struct {
 
     /// Comments with room beside the conversation need no bar above the prompt.
     pub fn arrange(self: *Reading, glide: bool) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         // Or the bar would open for a page that has room, and close again.
         if (!r.margin.measured()) return r.margin.arrange();
         fold.set(self.frame, self.shown.notes and !r.margin.wide, glide);
@@ -234,13 +234,13 @@ pub const Reading = struct {
 
     /// The message that holds this text, if it can be commented on.
     pub fn message(self: *Reading, w: *gtk.Widget) ?usize {
-        var rows = Rows.init(self.tv.rip orelse return null);
+        var rows = Rows.init(Agent.of(self.tv) orelse return null);
         while (rows.next()) |row| if (w.isAncestor(row.widget) != 0) return row.item;
         return null;
     }
 
     pub fn selectionChanged(self: *Reading, document: *gtk.Widget) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         const selected = passages.selected(document);
         if (self.selected_in != document) {
             if (selected == null) return;
@@ -263,7 +263,7 @@ pub const Reading = struct {
     }
 
     pub fn place(all: *gtk.Overlay, child: *gtk.Widget, rect: *gdk.Rectangle, self: *Reading) callconv(.c) c_int {
-        const r = self.tv.rip orelse return 0;
+        const r = Agent.of(self.tv) orelse return 0;
         if (child != self.on_selection) return 0;
         const page = self.holder();
         const view = if (r.team.messagesIn(page)) |s| s.view else r.transcript;
@@ -324,7 +324,7 @@ pub const Reading = struct {
     }
 
     fn paint(self: *Reading, marks: []const json.Value, active: ?usize, reading: bool) void {
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         var rows = Rows.init(r);
         const content = rows.content();
         if (active) |i| {
@@ -390,7 +390,7 @@ pub const Reading = struct {
 
     fn reveal(_: *gdk.FrameClock, self: *Reading) callconv(.c) void {
         self.laid_out.stop();
-        const r = self.tv.rip orelse return;
+        const r = Agent.of(self.tv) orelse return;
         if (self.focus_hash != 0 and r.visible()) {
             const rows = Rows.init(r);
             if (caret.current(rows.content())) |box| {
@@ -492,7 +492,7 @@ pub fn button(tv: *TermView, parent: ?*gtk.Box, comptime action: []const u8, ico
     if (number != 0) b.as(gobject.Object).setData("rip-note", @ptrFromInt(number));
     const Hook = struct {
         fn clicked(sender: *gtk.Button, term: *TermView) callconv(.c) void {
-            const r = term.rip orelse return;
+            const r = Agent.of(term) orelse return;
             if (comptime eq(u8, action, "selection")) {
                 const page = r.reading.holder();
                 return comment(term, page, passages.selected(page) orelse return r.reading.selectionChanged(page));
@@ -566,7 +566,7 @@ fn compactPlace(widget: *gtk.Widget, s: passages.Selection, length: usize, check
 }
 
 pub fn comment(tv: *TermView, page: *gtk.Widget, selected: passages.Selection) void {
-    const r = tv.rip orelse return;
+    const r = Agent.of(tv) orelse return;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const selection = passages.quoted(arena.allocator(), page, selected) catch return;

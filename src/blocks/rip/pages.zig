@@ -12,6 +12,7 @@ const draw = @import("../../util/draw.zig");
 const icons = @import("../../icons/icons.zig");
 const TermView = @import("../../terminal/termview.zig").TermView;
 const parts = @import("parts.zig");
+const Agent = @import("block.zig").Agent;
 const gpa = std.heap.c_allocator;
 
 pub const css = @embedFile("pages.css");
@@ -157,7 +158,7 @@ const Press = struct {
     }
 
     fn clicked(b: *gtk.Button, press: *Press) callconv(.c) void {
-        const rip = press.tv.rip orelse return;
+        const rip = Agent.of(press.tv) orelse return;
         rip.composer.pressed = null;
         rip.composer.dispatch(press.name[0..press.len], 0);
         if (b.as(gtk.Widget).isAncestor(rip.composer.pages.reveal.as(gtk.Widget)) != 0) _ = rip.composer.pages.close();
@@ -196,7 +197,7 @@ pub const Chip = struct {
             list.reveal.setRevealChild(@intFromBool(open));
             parts.style(list.button.as(gtk.Widget), "rip-on", open);
             const tv = list.tv orelse return;
-            const rip = tv.rip orelse return;
+            const rip = Agent.of(tv) orelse return;
             parts.style(rip.composer.root, "under-menu", open or rip.composer.menu != .none);
             rip.reading.selectionChanged(rip.reading.holder());
         }

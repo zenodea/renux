@@ -12,6 +12,7 @@ const syntax = @import("../markdown/syntax.zig");
 const scrolling = @import("../shared/scroll.zig");
 const SoftEnd = @import("../shared/soft.zig").SoftEnd;
 const parts = @import("parts.zig");
+const Agent = @import("block.zig").Agent;
 
 const gpa = std.heap.c_allocator;
 const Widget = gtk.Widget;
@@ -56,7 +57,7 @@ pub const Ask = struct {
         self.scroll.getVadjustment().setValue(0);
         if (command.len != 0) {
             const l = self.add(command, "rip-command");
-            if (!turnsAround(command) and syntax.available("bash")) syntax.highlight(l, std.mem.span(l.getText()), "bash", &tv.rip.?.theme.syntax);
+            if (!turnsAround(command) and syntax.available("bash")) syntax.highlight(l, std.mem.span(l.getText()), "bash", &Agent.of(tv).?.theme.syntax);
         }
         for (lines) |line| if (line == .string and line.string.len != 0) {
             const l = self.add(line.string, "rip-reason");

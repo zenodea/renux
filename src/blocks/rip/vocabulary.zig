@@ -16,6 +16,7 @@ const media = @import("../markdown/media.zig");
 const parts = @import("parts.zig");
 const cards = @import("cards.zig");
 const row_gap = @import("composer.zig").row_gap;
+const Agent = @import("block.zig").Agent;
 const Value = json.Value;
 const Widget = gtk.Widget;
 const gpa = std.heap.c_allocator;
@@ -523,7 +524,7 @@ pub const Vocabulary = struct {
 
     fn press(v: *Vocabulary, name: []const u8, arg: usize) void {
         _ = v.tv.widget().grabFocus();
-        const rip = v.tv.rip orelse return;
+        const rip = Agent.of(v.tv) orelse return;
         if (v.reveal.getRevealChild() != 0) rip.composer.dispatch(name, arg);
     }
 
@@ -549,7 +550,7 @@ pub const Vocabulary = struct {
 
     /// As in the terminal, Enter then no longer follows a link that may be out of view.
     fn movedByHand(_: *gtk.EventControllerScroll, _: f64, _: f64, v: *Vocabulary) callconv(.c) c_int {
-        if (v.focus != null) if (v.tv.rip) |rip| rip.composer.dispatch("vocab-rest", 0);
+        if (v.focus != null) if (Agent.of(v.tv)) |rip| rip.composer.dispatch("vocab-rest", 0);
         return 0;
     }
 };
