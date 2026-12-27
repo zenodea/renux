@@ -165,7 +165,6 @@ test {
     _ = @import("ui/board_git.zig");
     _ = @import("ui/reorder.zig");
     _ = @import("ui/sidebar_tools.zig");
-    _ = @import("ui/block_picker.zig");
     _ = @import("ui/filterdialog.zig");
     _ = @import("ui/workspace.zig");
     _ = @import("settings/settings.zig");

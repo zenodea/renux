@@ -23,6 +23,10 @@ const most_rows_behind = 8.0;
 const most_gaps = 4;
 const rest_px = 0.5;
 const rest_px_per_second = 5.0;
+/// How long the first wheel step may wait for the program to show how far one step moves.
+const learning_us = 50_000;
+/// How fast the last fraction of a step eases onto a row boundary, per second.
+const settle_rate = 20.0;
 
 pub const Direction = enum { up, down, either };
 
@@ -40,7 +44,7 @@ pub const Wheel = struct {
         // Don't stall programs whose redraw we can't recognize.
         w.buffered += rows;
         if (w.learning and w.pending != 0) {
-            if (now - w.asked_us < 50_000) return 0;
+            if (now - w.asked_us < learning_us) return 0;
             w.learning = false;
         }
         const take = if (w.learning) std.math.clamp(w.buffered, -1, 1) else w.buffered;
@@ -72,7 +76,7 @@ pub const Wheel = struct {
     /// Ease the last fraction of a step onto the program's actual row boundary.
     pub fn settle(w: *Wheel, seconds: f64, cell_h: f64) void {
         if (w.pending != 0 or w.buffered != 0) return;
-        w.rest *= @exp(-20 * seconds);
+        w.rest *= @exp(-settle_rate * seconds);
         if (@abs(w.rest) * cell_h < rest_px) w.rest = 0;
     }
 
