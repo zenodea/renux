@@ -172,6 +172,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     };
     _ = std.fmt.bufPrint(&r.client, "{x:0>8}{x:0>8}", .{ glib.randomInt(), glib.randomInt() }) catch unreachable;
     tv.rip = r;
+    tv.view = .{ .rip = r };
     const page = gtk.Box.new(.vertical, 0);
     page.append(r.team.root);
     page.append(r.transcript);
@@ -1088,6 +1089,7 @@ pub const Agent = struct {
         r.retire();
         r.dead = true;
         r.term.rip = null;
+        r.term.view = null;
         r.truncate(0);
         r.rows.deinit(gpa);
         r.composer.deinit();

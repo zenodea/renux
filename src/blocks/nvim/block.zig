@@ -23,6 +23,7 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     e.* = .{ .term = tv, .root = root };
     _ = std.fmt.bufPrint(&e.client, "{x:0>8}{x:0>8}", .{ glib.randomInt(), glib.randomInt() }) catch unreachable;
     tv.editor = e;
+    tv.view = .{ .nvim = e };
     root.as(gtk.Accessible).updateProperty(.label, @as([*:0]const u8, "Neovim editor"), @as(c_int, -1));
     root.addCssClass("renux-nvim");
     root.setVisible(0);

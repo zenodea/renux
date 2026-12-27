@@ -1074,8 +1074,8 @@ pub const TermView = struct {
     own_font: ?Font = null,
     im: *gtk.IMMulticontext = undefined,
     title_label: ?*gtk.Label = null,
-    /// The native view over the terminal, if its block has one: at most one of these. Code
-    /// that treats them alike asks `BlockView`.
+    /// The native view over the terminal, if its block has one.
+    view: ?BlockView = null,
     document: ?*@import("../blocks/markdown/block.zig").Document = null,
     editor: ?*@import("../blocks/nvim/block.zig").Editor = null,
     rip: ?*@import("../blocks/rip/block.zig").Agent = null,

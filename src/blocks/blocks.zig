@@ -31,11 +31,7 @@ pub const View = union(enum) {
     web: *web.Browser,
 
     pub fn of(tv: *const TermView) ?View {
-        if (tv.editor) |e| return .{ .nvim = e };
-        if (tv.rip) |r| return .{ .rip = r };
-        if (tv.document) |d| return .{ .markdown = d };
-        if (tv.browser) |b| return .{ .web = b };
-        return null;
+        return tv.view;
     }
 
     /// Whether the pane shows this now, and not the terminal under it.
