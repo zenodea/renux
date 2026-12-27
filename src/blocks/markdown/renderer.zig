@@ -19,6 +19,13 @@ pub const anchor_key = "renux-anchor";
 /// Every cell is a widget. A wider table is shown as source.
 pub const max_columns = 32;
 
+/// Whether a table gets its widgets. One that is too wide, or would use up the blocks of the rest
+/// of the document and replace all of it with source, is shown as source and costs one block.
+pub fn tableFits(detail: *const md.MD_BLOCK_TABLE_DETAIL, blocks_left: usize) bool {
+    const needed = (@as(usize, detail.col_count) + 1) * (@as(usize, detail.head_row_count) + detail.body_row_count);
+    return detail.col_count <= max_columns and needed + needed / 8 + 2 <= blocks_left;
+}
+
 pub fn render(text: []const u8) *gtk.Widget {
     return renderWith(text, .{});
 }
@@ -291,11 +298,7 @@ const Renderer = struct {
             md.MD_BLOCK_CODE => r.code = true,
             md.MD_BLOCK_TABLE => {
                 const detail = detailAs(md.MD_BLOCK_TABLE_DETAIL, info);
-                const cols = detail.col_count;
-                // One huge table must not use up the blocks of the rest of the
-                // document, which would replace all of it with source.
-                const needed = (@as(usize, cols) + 1) * (@as(usize, detail.head_row_count) + detail.body_row_count);
-                if (cols > max_columns or needed + needed / 8 + 2 > r.blocks_left) {
+                if (!tableFits(detail, r.blocks_left)) {
                     r.raw_table = .{};
                     return 0;
                 }
@@ -303,7 +306,7 @@ const Renderer = struct {
                 r.row = 0;
                 // The grid negotiates height for width directly. Only wide
                 // tables need a horizontal viewport with stable cell widths.
-                r.wide_table = cols >= 4;
+                r.wide_table = detail.col_count >= 4;
                 @memset(&r.widths, 3);
                 const widget = r.table.as(gtk.Widget);
                 widget.addCssClass("md-table");

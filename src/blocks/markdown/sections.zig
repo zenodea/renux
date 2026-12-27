@@ -513,7 +513,8 @@ pub const Prose = struct {
     blocks_left: usize = 2048,
     items_left: usize = markdown.max_items,
     containers: usize = 0,
-    wide_table: bool = false,
+    /// Inside a table that the renderer shows as source.
+    raw_table: bool = false,
     link_depth: usize = 0,
     block: u32 = 0,
     /// Looking for math, md4c must not know about it: this shows what the text is without.
@@ -549,21 +550,18 @@ pub const Prose = struct {
         // Splitting the file must not grant every section a fresh widget budget.
         const p: *Prose = @ptrCast(@alignCast(data.?));
         p.block += 1;
-        if (p.wide_table) return 0; // Shown as source, in a single block.
-        if (kind == md.MD_BLOCK_TABLE) {
-            const table: *const md.MD_BLOCK_TABLE_DETAIL = @ptrCast(@alignCast(info.?));
-            p.wide_table = table.col_count > markdown.max_columns;
-        }
+        if (p.raw_table) return 0; // A single block.
         if (kind == md.MD_BLOCK_LI or kind == md.MD_BLOCK_QUOTE) p.containers += 1;
         const left = if (kind == md.MD_BLOCK_LI) &p.items_left else &p.blocks_left;
         if (left.* == 0) return 1;
         left.* -= 1;
+        if (kind == md.MD_BLOCK_TABLE) p.raw_table = !markdown.tableFits(@ptrCast(@alignCast(info.?)), p.blocks_left);
         return 0;
     }
     fn leaveBlock(kind: md.MD_BLOCKTYPE, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
         const p: *Prose = @ptrCast(@alignCast(data.?));
         p.block += 1;
-        if (kind == md.MD_BLOCK_TABLE) p.wide_table = false;
+        if (kind == md.MD_BLOCK_TABLE) p.raw_table = false;
         if (kind == md.MD_BLOCK_LI or kind == md.MD_BLOCK_QUOTE) p.containers -= 1;
         return 0;
     }
@@ -695,6 +693,20 @@ test "Markdown comments hide entire sections and notes, not literal examples" {
     const plan = try prepare(a, text);
     try std.testing.expectEqual(1, plan.parts.items.len);
     try std.testing.expectEqual(0, plan.notes.items.len);
+}
+
+test "Markdown keeps sections, notes and hidden comments beside a table that is shown as source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input: std.ArrayList(u8) = .empty;
+    try input.appendSlice(a, "<!-- hidden -->\n<details><summary>More</summary>\n\nA note[^n].\n\n</details>\n\n[^n]: Text.\n\n|a|b|c|d|e|\n|-|-|-|-|-|\n");
+    for (0..450) |_| try input.appendSlice(a, "|1|2|3|4|5|\n");
+    const text = try withoutComments(a, input.items);
+    try std.testing.expect(std.mem.find(u8, text, "hidden") == null);
+    const plan = try prepare(a, text);
+    try std.testing.expectEqual(3, plan.parts.items.len);
+    try std.testing.expectEqual(1, plan.notes.items.len);
 }
 
 test "Markdown GTK sections: long changelog keeps headings, inline styles and source jumps" {
