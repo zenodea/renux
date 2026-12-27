@@ -3,16 +3,9 @@ import asyncio
 import json
 import os
 
+import common
+from common import method as _method
 from . import ui
-
-
-def _method(description, required=(), **properties):
-    return {
-        "description": description,
-        "input_schema": {"type": "object", "properties": properties,
-                         "required": list(required), "additionalProperties": False},
-        "output_schema": {"type": "object"},
-    }
 
 
 _LINE = {"type": "integer", "minimum": 1, "maximum": 2147483647}
@@ -158,33 +151,17 @@ class Integration:
 
 async def call(socket_path: str, method: str, args: dict) -> dict:
     """Use only the private socket selected by the plugin, never a caller-supplied address."""
-    if not isinstance(method, str) or method not in METHODS or method == 'gui' or not isinstance(args, dict):
-        raise ValueError("Invalid editor request")
-    schema = METHODS[method]["input_schema"]
-    props = schema["properties"]
-    if not args.keys() <= props.keys() or not args.keys() >= set(schema["required"]):
-        raise ValueError("Invalid editor arguments")
-    for key, value in args.items():
-        if key == "path":
-            if not isinstance(value, str) or not 1 <= len(value) <= 4096 or not value.isprintable():
-                raise ValueError("Invalid file path")
-        elif type(value) is not int or not 1 <= value <= props[key]["maximum"]:
-            raise ValueError("Invalid line or count")
-
+    common.check('editor', METHODS, method, args)
+    if not args.get('path', '').isprintable():
+        raise ValueError('Invalid file path')
     return await _rpc(socket_path, method, args)
 
 
 async def _eval(socket_path, expr):
     if ui.msgpack is None:
-        proc = await asyncio.create_subprocess_exec(
-            'nvim', '--server', socket_path, '--remote-expr', expr,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        try:
-            raw, _ = await proc.communicate()
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        # The Lua above answers with 256 KiB at most.
+        raw, _ = await common.run(('nvim', '--server', socket_path, '--remote-expr', expr), 512 * 1024,
+                                  'Neovim unavailable or request failed')
         return raw
     # The same request as --remote-expr, without starting another Neovim to send it.
     reader, writer = await asyncio.open_unix_connection(socket_path)
