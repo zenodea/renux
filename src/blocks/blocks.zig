@@ -1,6 +1,9 @@
 //! Attach one native view to a supported Rex block. Other panes keep the terminal.
 const std = @import("std");
 const gtk = @import("gtk");
+const gdk = @import("gdk");
+const gio = @import("gio");
+const keys = @import("../terminal/keys.zig");
 const TermView = @import("../terminal/termview.zig").TermView;
 const Look = @import("../terminal/shader.zig").Look;
 const catalog = @import("catalog.zig");
@@ -21,6 +24,12 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
         .markdown => markdown.attach(body, tv),
         else => {},
     }
+}
+
+/// Opens a web page in a Browser beside the pane. False when the link is no web page, or there
+/// can be no Browser here.
+pub fn openBeside(tv: *TermView, url: []const u8) bool {
+    return @import("web/link.zig").beside(tv, url);
 }
 
 /// The native view over a pane's terminal: what a pane asks of any of them. A new kind of view
@@ -90,7 +99,7 @@ pub const View = union(enum) {
             },
             .markdown => |d| d.search.open(false),
             .rip => |r| if (r.visible()) r.search.open(false) else return false,
-            .web => |b| _ = b.key('f', 0, @import("../terminal/keys.zig").ctrl),
+            .web => |b| _ = b.key('f', 0, keys.ctrl),
         }
         return true;
     }
@@ -207,6 +216,165 @@ pub const View = union(enum) {
         }
     }
 
+    /// Where what is typed in the pane goes while this view is there.
+    pub const Typing = enum {
+        /// To the program in the terminal.
+        program,
+        /// Not to the program, which this view covers. A key bound in Rex still reaches it.
+        bindings,
+        /// To this view, which has the keyboard. Nothing reaches the program.
+        view,
+    };
+
+    pub fn typing(view: View) Typing {
+        return switch (view) {
+            .web => |b| if (b.visible()) .view else .program,
+            .markdown => |d| if (d.visible()) .bindings else .program,
+            .nvim, .rip => .program,
+        };
+    }
+
+    /// Something was typed in the pane: a key that Rex has no binding for, or text from the
+    /// input method.
+    pub fn keyed(view: View) void {
+        switch (view) {
+            .nvim => |e| e.wake(),
+            .rip, .markdown, .web => {},
+        }
+    }
+
+    /// A key that Rex has no binding for. True when this view took it.
+    pub fn key(view: View, keyval: c_uint, mods: u4) bool {
+        switch (view) {
+            .nvim => |e| {
+                if (mods != 0 or e.chrome.page_size == 0) return false;
+                const page: i32 = @intCast(e.chrome.page_size);
+                const delta: i32 = switch (keyval) {
+                    gdk.KEY_Page_Up => -page,
+                    gdk.KEY_Page_Down => page,
+                    else => 0,
+                };
+                return e.pageMessages(delta) and (delta != 0 or keyval == gdk.KEY_Escape);
+            },
+            .markdown => |d| return d.key(keyval, mods),
+            .rip => |r| return r.key(keyval, mods),
+            .web => return false,
+        }
+    }
+
+    /// Text that came with no key press behind it, as from an input method. True when this view
+    /// took it as a key of its own.
+    pub fn text(view: View, typed: []const u8) bool {
+        switch (view) {
+            .rip => |r| return typed.len == 1 and r.key(typed[0], 0),
+            .markdown => |d| {
+                // A jump target can be one non-ASCII character committed by GTK.
+                const n = std.unicode.utf8ByteSequenceLength(typed[0]) catch 0;
+                if (n != typed.len) return false;
+                // Text that is no character goes nowhere.
+                const cp = std.unicode.utf8Decode(typed) catch return true;
+                return d.key(gdk.unicodeToKeyval(cp), 0);
+            },
+            .nvim, .web => return false,
+        }
+    }
+
+    /// The input method's unfinished text changed.
+    pub fn composing(view: View) void {
+        switch (view) {
+            .rip => |r| if (r.visible()) r.composer.preedit(),
+            .nvim, .markdown, .web => {},
+        }
+    }
+
+    /// Something is on its way from the pane to the program.
+    pub fn sending(view: View, what: enum { key, paste, files }) void {
+        switch (view) {
+            .nvim => |e| if (what == .key) e.typing(),
+            .rip => |r| r.wake(),
+            .markdown, .web => {},
+        }
+    }
+
+    /// Takes a key that is for the program, to send it in order with the view's own input.
+    /// False sends it now.
+    pub fn holdKey(view: View, held: keys.Key) bool {
+        switch (view) {
+            .nvim => |e| return e.queue.hold(held) catch {
+                e.term.server.notifyMessage("Not enough memory to queue Nvim input");
+                return true;
+            },
+            .rip, .markdown, .web => return false,
+        }
+    }
+
+    /// Whether the program under this is an agent, which takes Ctrl+V to attach what was copied.
+    pub fn isAgent(view: View) bool {
+        return view == .rip;
+    }
+
+    /// A paste's place among the keys that a view holds for the program.
+    pub const Paste = @import("nvim/input.zig").Queue.Paste;
+
+    /// Text for the program is about to be read from the clipboard: keeps its place among the
+    /// keys this view holds. Null when it holds none.
+    pub fn reservePaste(view: View) !?Paste {
+        return switch (view) {
+            .nvim => |e| e.queue.reservePaste(),
+            .rip, .markdown, .web => null,
+        };
+    }
+
+    /// The text of a paste with a place arrived. False leaves it to the terminal to send.
+    pub fn completePaste(view: View, paste: Paste, pasted: []const u8) !bool {
+        return switch (view) {
+            .nvim => |e| e.queue.completePaste(paste, pasted),
+            .rip, .markdown, .web => false,
+        };
+    }
+
+    /// Files were dropped on the pane. Null leaves them to the terminal, which gives the program
+    /// their paths; otherwise whether this view took them.
+    pub fn drop(view: View, files: []const *gio.File) ?bool {
+        switch (view) {
+            .nvim => |e| {
+                const v = e.term;
+                if (v.onRemoteHost()) {
+                    v.server.notifyMessage("Open a file on the remote host instead of dropping a local file");
+                    return false;
+                }
+                if (!e.openDropped(files)) return false;
+                if (!v.active_pane) if (v.on_focus) |f| f.f(f.ctx, v.block_id);
+                return true;
+            },
+            .rip, .markdown, .web => return null,
+        }
+    }
+
+    /// Copies what is selected in this view. False when the selection to copy is the terminal's.
+    pub fn copy(view: View) bool {
+        switch (view) {
+            .nvim => |e| {
+                if (!e.visible()) return false;
+                e.copySelection();
+            },
+            .rip => |r| {
+                if (!r.visible()) return false;
+                _ = r.copy();
+            },
+            .markdown, .web => return false,
+        }
+        return true;
+    }
+
+    /// The keyboard left the pane's terminal.
+    pub fn keyboardLeft(view: View) void {
+        switch (view) {
+            .nvim => |e| e.root.setCursor(null),
+            .rip, .markdown, .web => {},
+        }
+    }
+
     /// The pane is leaving the screen: stop, but stay drawn while its card fades out.
     pub fn retire(view: View) void {
         switch (view) {
@@ -221,6 +389,19 @@ pub const View = union(enum) {
         }
     }
 };
+
+test "Nvim rejects local drops on a remote host instead of uploading or typing a path" {
+    var url = "ssh://example".*;
+    var server: @import("../rex/server.zig").Server = .{ .url = &url, .client_label = &.{} };
+    defer server.message.deinit(std.heap.c_allocator);
+    var v: TermView = .{ .canvas = undefined, .server = &server, .session_id = "", .block_id = "" };
+    var editor: nvim.Editor = .{ .term = &v, .root = undefined };
+    const file = gio.File.newForPath("/tmp/local-file");
+    defer file.unref();
+    const view: View = .{ .nvim = &editor };
+    try std.testing.expectEqual(false, view.drop(&.{file}).?);
+    try std.testing.expect(std.mem.indexOf(u8, server.message.items, "remote host") != null);
+}
 
 test {
     _ = @import("catalog.zig");

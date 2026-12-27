@@ -31,7 +31,8 @@ const peek = @import("../ui/peek.zig");
 pub const ScreenLink = struct { url: [:0]u8, cell: [2]u16 };
 const glide_mod = @import("glide.zig");
 const copyview = @import("copyview.zig");
-const BlockView = @import("../blocks/blocks.zig").View;
+const blocks = @import("../blocks/blocks.zig");
+const BlockView = blocks.View;
 
 const gpa = std.heap.c_allocator;
 
@@ -1615,15 +1616,16 @@ pub const TermView = struct {
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
         // The reader covers the program, which gets no typing meanwhile. A key bound to a Lua
         // function isn't typing: the server runs it, so `chord` sends it from a reader too.
-        if (v.document) |d| if (d.visible()) return;
+        if (v.view) |b| if (b.typing() == .bindings) return;
         v.sendPressAfter(key, keycode, &.{});
     }
 
     /// As `sendPress`, for a key that ends a sequence: `prefix` is the keys typed before it.
     fn sendPressAfter(v: *TermView, key: keys.Key, keycode: c_uint, prefix: []const []const u8) void {
-        if (v.browser) |b| if (b.visible()) return;
-        if (v.editor) |e| e.typing();
-        if (v.rip) |r| r.wake();
+        if (v.view) |b| {
+            if (b.typing() == .view) return;
+            b.sending(.key);
+        }
         const now = glib.getMonotonicTime();
         if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
         last_press = now;
@@ -1642,9 +1644,7 @@ pub const TermView = struct {
     }
 
     fn sendProgramKey(v: *TermView, key: keys.Key) void {
-        if (v.editor) |e| {
-            if (e.queue.hold(key) catch return v.server.notifyMessage("Not enough memory to queue Nvim input")) return;
-        }
+        if (v.view) |b| if (b.holdKey(key)) return;
         v.server.sendKey(v.session_id, v.block_id, key);
     }
 
@@ -1759,28 +1759,18 @@ pub const TermView = struct {
         if (keys.rexName(&name_buf, keyval, gdk.keyvalToUnicode(keyval), mods)) |name| {
             if (v.chord(name, keyval, mods)) return 1;
         }
-        // A failed Rex chord must never send web input to the covered PTY.
-        if (v.browser) |b| if (b.visible()) return 1;
-        if (v.editor) |e| {
-            e.wake();
-            if (mods == 0 and e.chrome.page_size != 0) {
-                const page: i32 = @intCast(e.chrome.page_size);
-                const delta: i32 = switch (keyval) {
-                    gdk.KEY_Page_Up => -page,
-                    gdk.KEY_Page_Down => page,
-                    else => 0,
-                };
-                if (e.pageMessages(delta) and (delta != 0 or keyval == gdk.KEY_Escape)) return 1;
-            }
+        if (v.view) |b| {
+            // A failed Rex chord must never send web input to the covered PTY.
+            if (b.typing() == .view) return 1;
+            b.keyed();
+            if (b.key(keyval, mods)) return 1;
         }
-        if (v.document) |doc| if (doc.key(keyval, mods)) return 1;
-        if (v.rip) |r| if (r.key(keyval, mods)) return 1;
         // Agents use Ctrl+V for attachments; shells still need it for literal-next. A file or
         // a picture is Renux's to hand over. Text the agent fetches itself, from the clipboard
         // of the computer it runs on: on another computer that is not where the person copied,
         // so there Renux pastes its own clipboard and the agent never looks at the other one.
         if (mods == keys.ctrl and (keyval == 'v' or keyval == 'V')) if (v.server.blockInfo(v.block_id)) |info| {
-            if (v.rip != null or programs.isAgent(info.program) or programs.isAgent(info.status_app)) {
+            if ((if (v.view) |b| b.isAgent() else false) or programs.isAgent(info.program) or programs.isAgent(info.status_app)) {
                 const clipboard = v.widget().getClipboard();
                 if (v.onRemoteHost() or clipboardKind(clipboard.getFormats()) != .text) {
                     v.pasteFrom(clipboard);
@@ -2009,14 +1999,16 @@ pub const TermView = struct {
         const text = std.mem.span(str);
         if (v.preedit) |old| gpa.free(old);
         v.preedit = if (text.len == 0) null else gpa.dupeSentinel(u8, text, 0) catch null;
-        if (v.rip) |r| if (r.visible()) r.composer.preedit();
+        if (v.view) |b| b.composing();
         v.widget().queueDraw();
     }
 
     /// Text from the input method: plain typing, a composed é, or a word from an input method.
     fn onCommit(_: *gtk.IMContext, text: [*:0]const u8, v: *TermView) callconv(.c) void {
-        if (v.browser) |b| if (b.visible()) return;
-        if (v.editor) |e| e.wake();
+        if (v.view) |b| {
+            if (b.typing() == .view) return;
+            b.keyed();
+        }
         const t = std.mem.span(text);
         if (v.copy_mode != null) {
             const view = std.unicode.Utf8View.init(t) catch return;
@@ -2048,15 +2040,7 @@ pub const TermView = struct {
             rest = rest[n..];
         }
         if (rest.len == 0) return;
-        if (v.rip) |r| if (rest.len == 1 and r.key(rest[0], 0)) return;
-        if (v.document) |doc| {
-            // A jump target can be one non-ASCII character committed by GTK.
-            const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
-            if (n == rest.len) {
-                const cp = std.unicode.utf8Decode(rest) catch return;
-                if (doc.key(gdk.unicodeToKeyval(cp), 0)) return;
-            }
-        }
+        if (v.view) |b| if (b.text(rest)) return;
         v.scrollToBottom();
         if (v.term()) |tm| tm.clearSelection();
         const view = std.unicode.Utf8View.init(rest) catch return v.server.paste(v.session_id, v.block_id, rest);
@@ -2080,34 +2064,11 @@ pub const TermView = struct {
         const list = if (value.f_g_type == gdk.FileList.getGObjectType()) listedFiles(value) catch return 0 else null;
         defer if (list) |files| gpa.free(files);
         const files = list orelse &[_]*gio.File{@ptrCast(value.getObject() orelse return 0)};
-        if (v.editor) |e| {
-            if (v.onRemoteHost()) {
-                v.server.notifyMessage("Open a file on the remote host instead of dropping a local file");
-                return 0;
-            }
-            if (!e.openDropped(files)) return 0;
-            if (!v.active_pane) if (v.on_focus) |f| f.f(f.ctx, v.block_id);
-        } else if (!v.insertFiles(files, false)) return 0;
-        if (v.rip) |r| r.wake();
+        const taken = if (v.view) |b| b.drop(files) else null;
+        if (!(taken orelse v.insertFiles(files, false))) return 0;
+        if (v.view) |b| b.sending(.files);
         _ = v.widget().grabFocus();
         return 1;
-    }
-
-    test "Nvim rejects local drops on a remote host instead of uploading or typing a path" {
-        var url = "ssh://example".*;
-        var server: Server = .{ .url = &url, .client_label = &.{} };
-        defer server.message.deinit(gpa);
-        var v: TermView = .{ .canvas = undefined, .server = &server, .session_id = "", .block_id = "" };
-        var editor: @import("../blocks/nvim/block.zig").Editor = .{ .term = &v, .root = undefined };
-        v.editor = &editor;
-        const file = gio.File.newForPath("/tmp/local-file");
-        defer file.unref();
-        var value = std.mem.zeroes(gobject.Value);
-        _ = value.init(gio.File.getGObjectType());
-        defer value.unset();
-        value.setObject(file.as(gobject.Object));
-        try std.testing.expectEqual(0, onDrop(undefined, &value, 0, 0, &v));
-        try std.testing.expect(std.mem.indexOf(u8, server.message.items, "remote host") != null);
     }
 
     /// Gives the program the files: on another host by sending them, after which Rex pastes
@@ -2202,9 +2163,10 @@ pub const TermView = struct {
 
     /// Files and images become paths; ordinary text keeps the usual paste safeguards.
     fn pasteFrom(v: *TermView, clipboard: *gdk.Clipboard) void {
-        if (v.browser) |b| if (b.visible()) return;
-        if (v.document) |d| if (d.visible()) return;
-        if (v.rip) |r| r.wake();
+        if (v.view) |b| {
+            if (b.typing() != .program) return;
+            b.sending(.paste);
+        }
         // The view or host could be gone when the clipboard read finishes.
         const ids = gpa.create(PasteTarget) catch return;
         const session_id = gpa.dupe(u8, v.session_id) catch return gpa.destroy(ids);
@@ -2218,8 +2180,8 @@ pub const TermView = struct {
             .files => clipboard.readValueAsync(gdk.FileList.getGObjectType(), 0, null, &pastedFiles, ids),
             .image => clipboard.readTextureAsync(null, &pastedImage, ids),
             .text => {
-                if (v.editor) |e| {
-                    ids.paste = e.queue.reservePaste() catch {
+                if (v.view) |b| {
+                    ids.paste = b.reservePaste() catch {
                         ids.destroy();
                         return v.server.notifyMessage("Couldn't paste: there isn't enough memory");
                     };
@@ -2234,7 +2196,7 @@ pub const TermView = struct {
         session_id: []u8,
         block_id: []u8,
         widget: gobject.WeakRef,
-        paste: ?@import("../blocks/nvim/input.zig").Queue.Paste = null,
+        paste: ?BlockView.Paste = null,
         confirm_text: ?[]u8 = null,
 
         fn deliver(t: *PasteTarget, text: []const u8) void {
@@ -2243,8 +2205,8 @@ pub const TermView = struct {
                 defer obj.unref();
                 const canvas: *Canvas = @ptrCast(@alignCast(obj));
                 const v = canvas.view orelse return;
-                const e = v.editor orelse return;
-                if (e.queue.completePaste(p, text) catch return t.server.notifyMessage("Couldn't paste: there isn't enough memory")) return;
+                const b = v.view orelse return;
+                if (b.completePaste(p, text) catch return t.server.notifyMessage("Couldn't paste: there isn't enough memory")) return;
             }
             t.server.paste(t.session_id, t.block_id, text);
         }
@@ -2935,7 +2897,7 @@ pub const TermView = struct {
     }
 
     /// Whether the pane shows another computer: anything not reached through a socket here.
-    fn onRemoteHost(v: *const TermView) bool {
+    pub fn onRemoteHost(v: *const TermView) bool {
         return !std.mem.startsWith(u8, v.server.url, "unix://");
     }
 
@@ -3365,7 +3327,7 @@ pub const TermView = struct {
     /// Web, mail and file links open at once; one that opens an app, such as
     /// vscode:, asks first unless its scheme was trusted with Always Open.
     fn openLink(v: *TermView, url: [:0]const u8, action: LinkAction) void {
-        if (action == .open and @import("../blocks/web/link.zig").beside(v, url)) return;
+        if (action == .open and blocks.openBeside(v, url)) return;
         if (std.mem.startsWith(u8, url, paths.prefix)) return v.openFileLink(url[paths.prefix.len..], action);
         if (std.mem.startsWith(u8, url, "file://")) {
             // OSC 8 file links belong to this pane's host, not the desktop's filesystem.
@@ -3442,11 +3404,7 @@ pub const TermView = struct {
 
     /// Copies the selection to the clipboard, or to the primary selection that middle-click pastes.
     pub fn copySelection(v: *TermView, primary: bool) void {
-        if (v.editor) |e| if (!primary and e.visible()) return e.copySelection();
-        if (v.rip) |r| if (!primary and r.visible()) {
-            _ = r.copy();
-            return;
-        };
+        if (!primary) if (v.view) |b| if (b.copy()) return;
         const t = v.term() orelse return;
         const text = t.selectionText() orelse return;
         defer gpa.free(text);
@@ -3549,7 +3507,7 @@ pub const TermView = struct {
         if (v.preedit) |p| gpa.free(p);
         v.preedit = null;
         v.server.sendFocus(v.session_id, v.block_id, false);
-        if (v.editor) |e| e.root.setCursor(null);
+        if (v.view) |b| b.keyboardLeft();
         v.widget().queueDraw();
     }
 };
