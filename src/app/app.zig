@@ -41,7 +41,7 @@ const gpa = std.heap.c_allocator;
 /// The window's corner radius while see-through, which the Mac's frosted glass matches.
 const window_radius = 12;
 
-const css = @embedFile("../blocks/markdown/style.css") ++ @import("../blocks/rip/block.zig").css ++
+const css = @import("../blocks/blocks.zig").css ++
     \\window.renux, window.renux .sidebar-pane { background-color: @renux_shell; }
     \\*, *:focus-visible, *:focus-within { outline: none; outline-width: 0; }
     \\.native-block-setup button:focus { outline: 2px solid @window_fg_color; outline-offset: -3px; }
@@ -691,7 +691,7 @@ pub const App = struct {
             const name: ?[:0]u8 = gpa.dupeSentinel(u8, if (std.c.getenv("RENUX_FONT")) |f| std.mem.span(f) else settings.current.font, 0) catch null;
             defer if (name) |z| gpa.free(z);
             termview.font = termview.Font.init(name orelse "Monospace 11");
-            @import("../blocks/blocks.zig").rip.useFont();
+            @import("../blocks/blocks.zig").useFont();
         }
         const provider = gtk.CssProvider.new();
         provider.loadFromString(css);
@@ -1415,11 +1415,12 @@ pub const App = struct {
 
     // A newly restored browser can still have focus in the sidebar. Apply the
     // same shortcut rules there as when the page already owns keyboard focus.
-    fn browserKey(a: *App, tv: *termview.TermView, keyval: c_uint, keycode: c_uint, mods: u4) bool {
-        const b = tv.browser orelse return false;
+    fn viewKey(a: *App, tv: *termview.TermView, keyval: c_uint, keycode: c_uint, mods: u4) bool {
+        const b = tv.view orelse return false;
+        if (!b.ownsKeyboard()) return false;
         const reserved = termview.chordPending() or termview.key_mode_len > 0 or a.board.shown() or a.overview.shown();
         if (b.visible() and (reserved or a.beginsBinding(keyval, mods))) return tv.handleKey(keyval, mods) != 0;
-        return !reserved and b.key(keyval, keycode, mods);
+        return !reserved and b.shortcut(keyval, keycode, mods);
     }
 
     fn strayKey(ctl: *gtk.EventControllerKey, keyval: c_uint, keycode: c_uint, state: gdk.ModifierType, a: *App) callconv(.c) c_int {
@@ -1429,7 +1430,7 @@ pub const App = struct {
             .left => return 0,
             .to_pane => {
                 const tv = (a.workspace orelse return 0).focusedView() orelse return 0;
-                if (a.browserKey(tv, keyval, keycode, mods)) return 1;
+                if (a.viewKey(tv, keyval, keycode, mods)) return 1;
                 const pane = tv.focusTarget();
                 _ = pane.grabFocus();
                 return ctl.forward(pane);
@@ -1465,11 +1466,11 @@ pub const App = struct {
             if (!chord and a.board.handleKey(keyval, mods)) return .taken;
             if (!keys.isModifier(keyval) and !chord and !a.beginsBinding(keyval, mods)) return .taken;
         }
-        if (tv.browser) |b| if (!a.board.shown() and !a.overview.shown()) {
-            if (a.window.as(gtk.Root).getFocus()) |f| if (f == pane or f.isAncestor(b.root) != 0) {
-                if (a.browserKey(tv, keyval, keycode, mods)) return .taken;
-                if (b.visible()) {
-                    if (f == pane) _ = b.focusTarget().grabFocus();
+        if (tv.view) |b| if (b.ownsKeyboard() and !a.board.shown() and !a.overview.shown()) {
+            if (a.window.as(gtk.Root).getFocus()) |f| if (f == pane or b.holdsFocus(f)) {
+                if (a.viewKey(tv, keyval, keycode, mods)) return .taken;
+                if (b.focusTarget()) |own| {
+                    if (f == pane) _ = own.grabFocus();
                     return .left;
                 }
             };
@@ -1486,13 +1487,13 @@ pub const App = struct {
             inline for (.{ gtk.Text, gtk.TextView }) |T| {
                 if (f.getAncestor(T.getGObjectType()) != null) return .left;
             }
-            if (tv.document) |doc| if (!termview.chordPending() and f.isAncestor(doc.root) != 0) {
+            if (tv.view) |b| if (!b.ownsKeyboard() and !termview.chordPending() and b.holdsFocus(f)) {
                 if (keyval == gdk.KEY_Tab or keyval == gdk.KEY_ISO_Left_Tab) return .left;
                 if (keyval == gdk.KEY_Return or keyval == gdk.KEY_space) {
                     if (f.getAncestor(gtk.Button.getGObjectType()) != null or f.getAncestor(gtk.Expander.getGObjectType()) != null) return .left;
                 }
                 // Preserve text selection: do not transfer focus to the hidden terminal.
-                if (doc.key(keyval, mods)) return .taken;
+                if (b.key(keyval, mods)) return .taken;
             };
         }
         if (keys.isModifier(keyval)) return .left;
@@ -1939,7 +1940,7 @@ pub const App = struct {
             if (a.theme_for) |old| if (std.meta.eql(old, colors.?)) return;
         }
         a.theme_for = colors;
-        @import("../blocks/markdown/block.zig").theme_generation +%= 1;
+        @import("../blocks/blocks.zig").themeChanged();
         // A forced scheme that the theme doesn't match uses a plain palette of that brightness.
         var source = colors orelse @import("../rex/stream.zig").Colors{};
         const theme_dark = theme.Palette.from(source).dark;
@@ -5387,7 +5388,7 @@ pub const App = struct {
     fn openFind(a: *App) void {
         if (a.workspace) |ws| {
             _ = ws.cancelPicker();
-            if (ws.focusedView()) |tv| if (@import("../blocks/blocks.zig").View.of(tv)) |b| if (b.openFind()) return;
+            if (ws.focusedView()) |tv| if (tv.view) |b| if (b.openFind()) return;
         }
         if (a.focusedFind()) |f| f.open();
     }
@@ -5432,7 +5433,7 @@ pub const App = struct {
         // it drew with the old one.
         var old = termview.font;
         termview.font = termview.Font.init(name);
-        @import("../blocks/blocks.zig").rip.useFont();
+        @import("../blocks/blocks.zig").useFont();
         if (old) |*f| f.deinit();
         for (a.hosts.items) |h| h.workspace.fontChanged();
     }
@@ -5714,7 +5715,7 @@ pub const App = struct {
                 while (it.next()) |st| st.*.hostColorsChanged();
             }
         }
-        @import("../blocks/blocks.zig").rip.useFont();
+        @import("../blocks/blocks.zig").useFont();
         if (!std.meta.eql(a.applied_text, TextSetup.now())) a.metricsChanged();
         a.redrawAll();
     }

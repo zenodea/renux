@@ -26,6 +26,19 @@ pub fn attach(body: *gtk.Overlay, tv: *TermView) void {
     }
 }
 
+/// The styles of the native views, for the app's one style sheet.
+pub const css = @embedFile("markdown/style.css") ++ rip.css;
+
+/// The terminals' font or its features changed: views that set their text in it follow.
+pub fn useFont() void {
+    rip.useFont();
+}
+
+/// The window took new colors: views that colored their text from the old ones do it again.
+pub fn themeChanged() void {
+    markdown.theme_generation +%= 1;
+}
+
 /// Opens a web page in a Browser beside the pane. False when the link is no web page, or there
 /// can be no Browser here.
 pub fn openBeside(tv: *TermView, url: []const u8) bool {
@@ -428,6 +441,15 @@ pub const View = union(enum) {
             .web => |b| w.isAncestor(b.root) != 0,
             .markdown => |d| w.isAncestor(d.root) != 0,
             .nvim, .rip => false,
+        };
+    }
+
+    /// A key pressed while the keyboard is elsewhere in the window, for a view that owns the
+    /// keyboard. True when it was one of this view's shortcuts.
+    pub fn shortcut(view: View, keyval: c_uint, keycode: c_uint, mods: u4) bool {
+        return switch (view) {
+            .web => |b| b.key(keyval, keycode, mods),
+            .nvim, .rip, .markdown => false,
         };
     }
 
