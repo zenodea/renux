@@ -799,6 +799,11 @@ pub const Paint = struct {
             if (l.slide) |*s| s.move(p, g) else l.slide = .{ .col = g.col, .row = g.row, .remaining = p.position_time };
             moving = moving or l.slide.?.x != 0 or l.slide.?.y != 0;
         };
+        // Paging messages repaints with no new redraw, which must not queue this scroll again.
+        for (p.model.grids.items) |*g| {
+            g.scroll_rows = 0;
+            g.far_jump = false;
+        }
         return moving;
     }
 
@@ -1531,6 +1536,21 @@ test "far jumps replace queued scrolling; a zero length never leaves a stale off
     g.far_jump = false;
     layer.queue(&g, 1);
     try std.testing.expectEqual(22, layer.pending);
+}
+
+test "a repaint with no new redraw doesn't scroll the last frame again" {
+    var model = grid.Model.init(std.testing.allocator);
+    defer model.deinit();
+    try redraw(&model, "[[\"grid_resize\",[1,4,6]], [\"flush\",[]]]");
+    var p: Paint = .{ .model = &model, .cell_w = 10, .cell_h = 10 };
+    defer p.deinit();
+    const layer = p.layerFor(model.grid(1).?).?;
+    try redraw(&model, "[[\"grid_scroll\",[1,0,6,0,4,2,0]], [\"flush\",[]]]");
+    try std.testing.expect(p.updateLayers(true));
+    try std.testing.expectEqual(2, layer.pending);
+    // What paging the messages or pressing a key does.
+    _ = p.updateLayers(true);
+    try std.testing.expectEqual(2, layer.pending);
 }
 
 test "GUI preferences support zero durations and preserve local zoom during live changes" {
